@@ -19,77 +19,59 @@ class SurveyIdentityTests(unittest.TestCase):
                 "standard database",
                 (2, "customName"),
                 "Actors.json",
-                None,
-                False,
                 'Actors.json:2:"[\\"customName\\"].text[0]"',
             ),
             (
                 "common event command",
                 (1, "list", 0, "parameters", 3, "text"),
                 "CommonEvents.json",
-                (1, "list", 0),
-                False,
-                'CommonEvents.json:1:list:1:"[\\"parameters\\"][3][\\"text\\"].text[0]"',
+                'CommonEvents.json:1:list:1:parameters:4:"[\\"text\\"].text[0]"',
             ),
             (
                 "troop event command",
                 (2, "pages", 0, "list", 0, "parameters", 0, "text"),
                 "Troops.json",
-                (2, "pages", 0, "list", 0),
-                False,
-                'Troops.json:2:pages:1:list:1:"[\\"parameters\\"][0][\\"text\\"].text[0]"',
+                'Troops.json:2:pages:1:list:1:parameters:1:"[\\"text\\"].text[0]"',
             ),
             (
                 "canonical map command",
                 ("events", 1, "pages", 0, "list", 0, "parameters", 3, "text"),
                 "Map001.json",
-                ("events", 1, "pages", 0, "list", 0),
-                False,
-                'Map001.json:event1:page1:command1:"[\\"parameters\\"][3][\\"text\\"].text[0]"',
+                'Map001.json:events:1:pages:1:list:1:parameters:4:"[\\"text\\"].text[0]"',
             ),
             (
                 "canonical map fallback",
                 ("events", 2, "custom", 0, "name"),
                 "Map001.json",
-                None,
-                False,
                 'Map001.json:events:2:custom:1:"[\\"name\\"].text[0]"',
             ),
             (
                 "custom data file",
                 (2, "entries", 0, "name"),
                 "QuestData.json",
-                None,
-                False,
                 'QuestData.json:3:entries:1:"[\\"name\\"].text[0]"',
             ),
             (
                 "noncanonical map file",
                 ("events", 1, "pages", 0, "list", 0, "parameters", 3, "text"),
                 "Map01.json",
-                ("events", 1, "pages", 0, "list", 0),
-                False,
-                'Map01.json:events:2:pages:1:list:1:"[\\"parameters\\"][3][\\"text\\"].text[0]"',
+                'Map01.json:events:2:pages:1:list:1:parameters:4:"[\\"text\\"].text[0]"',
             ),
             (
                 "zero map file",
                 ("events", 1, "pages", 0, "list", 0, "parameters", 3, "text"),
                 "Map000.json",
-                ("events", 1, "pages", 0, "list", 0),
-                False,
-                'Map000.json:events:2:pages:1:list:1:"[\\"parameters\\"][3][\\"text\\"].text[0]"',
+                'Map000.json:events:2:pages:1:list:1:parameters:4:"[\\"text\\"].text[0]"',
             ),
         ]
 
-        for name, path, source_file, command_steps, path_has_index, expected in cases:
+        for name, path, source_file, expected in cases:
             with self.subTest(name=name):
                 self.assertEqual(
                     rule_manual_id(
                         path,
                         (),
                         source_file=source_file,
-                        command_group_steps=command_steps,
-                        command_path_has_index=path_has_index,
                     ),
                     expected,
                 )

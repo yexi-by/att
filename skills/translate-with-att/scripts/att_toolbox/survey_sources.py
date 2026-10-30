@@ -17,7 +17,6 @@ from .rpg import (
     discover_game,
     is_builtin_data_path,
     iter_string_leaves,
-    normalized_path,
     parse_plugins,
     require_game_root,
 )
@@ -193,7 +192,7 @@ def scan_game(game_path: Path) -> SurveyBundle:
                 )
                 continue
             rule, rule_evidence = rule_proposal(
-                {"file": path.name, "path": normalized_path(leaf.path)},
+                {"file": path.name, "path": actual_path(leaf.path)},
                 leaf.value,
             )
             locations.append(
@@ -216,7 +215,7 @@ def scan_game(game_path: Path) -> SurveyBundle:
                 )
             )
 
-    # 事件命令参数具有独立 Rules 来源；跳过 Builtin 已拥有的精确槽。
+    # 同编号命令可以具有不同参数形状；审核后的规则只选择当前物理槽。
     for event in events:
         for parameter, value in enumerate(event.parameters):
             for leaf in iter_string_leaves(value):
@@ -274,13 +273,10 @@ def scan_game(game_path: Path) -> SurveyBundle:
                     )
                     continue
                 base_rule: dict[str, JsonValue] = {
-                    "code": event.code,
-                    "parameter": parameter,
+                    "file": event.source_file,
+                    "path": actual_path(physical_path),
                 }
-                if leaf.path:
-                    base_rule["path"] = normalized_path(leaf.path)
                 rule, rule_evidence = rule_proposal(base_rule, leaf.value)
-                command_path = (*event.command_steps, "parameters", parameter, *leaf.path)
                 locations.append(
                     LocationFact(
                         source=source,
@@ -292,11 +288,9 @@ def scan_game(game_path: Path) -> SurveyBundle:
                         decode_positions=decode_positions,
                         rule=rule,
                         expected_manual_id=rule_manual_id(
-                            command_path,
+                            physical_path,
                             decode_positions,
                             source_file=event.source_file,
-                            command_group_steps=event.command_steps,
-                            command_path_has_index=any(isinstance(step, int) for step in leaf.path),
                         ),
                         roles={"unknown"},
                         evidence=[*rule_evidence, *lexical_suggestion(leaf.value)],

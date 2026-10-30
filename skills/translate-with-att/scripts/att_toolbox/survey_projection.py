@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import re
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import cast
 
 from att_skill_tools import JsonValue, fail, read_json_object, validate_object_keys
 
+from .rpg import actual_path
 from .rpg_control_codes import PLAIN_TEXT, is_structural_blank
+from .survey_identity import rule_key
+from .survey_suggestions import requires_explicit_pattern
 
 
 def read_rules_manifest(path: Path) -> list[dict[str, JsonValue]]:
@@ -121,6 +125,29 @@ def _rule_control_contract(location: Mapping[str, JsonValue]) -> dict[str, JsonV
     return dict(explicit) if isinstance(explicit, dict) else PLAIN_TEXT.json()
 
 
+def _rule_scope_index(
+    locations_by_id: Mapping[str, Mapping[str, JsonValue]],
+) -> dict[str, set[str]]:
+    scopes: dict[str, set[str]] = defaultdict(set)
+    for candidate_id, location in locations_by_id.items():
+        if not isinstance(location.get("rule"), dict):
+            continue
+        source = cast(str, location["source"])
+        physical_path = tuple(cast(list[str | int], location["json_path"]))
+        if source.startswith("plugin:") and source.endswith(":parameters"):
+            selector: dict[str, JsonValue] = {
+                "plugin": source.removeprefix("plugin:").removesuffix(":parameters"),
+                "path": actual_path(physical_path[2:]),
+            }
+        else:
+            selector = {
+                "file": Path(cast(str, location["physical_file"])).name,
+                "path": actual_path(physical_path),
+            }
+        scopes[rule_key(selector)].add(candidate_id)
+    return scopes
+
+
 def project_rule_units(
     manifest: Sequence[Mapping[str, JsonValue]],
     locations_by_id: Mapping[str, Mapping[str, JsonValue]],
@@ -129,12 +156,28 @@ def project_rule_units(
 ) -> list[dict[str, JsonValue]]:
     projection: list[dict[str, JsonValue]] = []
     seen_candidates: set[str] = set()
+    scopes = _rule_scope_index(locations_by_id)
     for manifest_item in manifest:
         rule = cast(dict[str, JsonValue], manifest_item["rule"])
         raw_candidate_ids = cast(list[JsonValue], manifest_item["candidate_ids"])
         rule_number = cast(int, manifest_item["rule_number"])
+        selector = {key: value for key, value in rule.items() if key != "pattern"}
+        if scopes.get(rule_key(selector)) != set(cast(list[str], raw_candidate_ids)):
+            fail(
+                "rules-manifest.json",
+                f"第 {rule_number} 条 Rule 的实际来源范围与审核位置不一致",
+                "重新运行 scan/finalize；生成规则只允许精确文件或插件路径，不得扩大到其他位置",
+            )
         pattern = rule.get("pattern")
+        if "pattern" in rule and (not isinstance(pattern, str) or not pattern.strip()):
+            fail("rules-manifest.json", f"第 {rule_number} 条 pattern 无效", "填写非空正文捕获表达式")
         compiled = _python_extract_pattern(pattern) if isinstance(pattern, str) else None
+        if compiled is not None and set(compiled.groupindex) != {"text"}:
+            fail(
+                "rules-manifest.json",
+                f"第 {rule_number} 条 pattern 必须且只能包含 text 命名捕获",
+                "修正 rules 审核决定的 pattern 后重新运行 finalize",
+            )
         item_ids: list[str] = []
         item_locations: list[str] = []
         for raw_candidate_id in raw_candidate_ids:
@@ -145,12 +188,6 @@ def project_rule_units(
             seen_candidates.add(raw_candidate_id)
             item_ids.append(raw_candidate_id)
             location = locations_by_id[raw_candidate_id]
-            if location.get("rule") != rule:
-                fail(
-                    "rules-manifest.json",
-                    f"第 {rule_number} 条 Rule 与 {raw_candidate_id} 的 Survey 方案不一致",
-                    "使用同一次 scan/finalize 的 Survey 与 Rules manifest",
-                )
             natural_location = location.get("location")
             manual_id = location.get("expected_manual_id")
             source_text = location.get("source_text")
@@ -162,19 +199,26 @@ def project_rule_units(
                 fail("locations.jsonl", f"{raw_candidate_id} 缺少 Rules 投影事实", "重新运行 scan")
             item_locations.append(natural_location)
             if compiled is None:
-                projected_texts = [source_text]
-            else:
-                if "text" not in compiled.groupindex:
+                if requires_explicit_pattern(source_text):
                     fail(
                         "rules-manifest.json",
-                        f"第 {rule_number} 条 pattern 缺少 text 捕获",
-                        "重新运行 finalize",
+                        f"{natural_location} 含混合标签，不能按整串投影",
+                        "在 rules 审核决定中明确填写正文 pattern 后重新运行 finalize",
                     )
-                projected_texts = [
-                    match.group("text")
-                    for match in compiled.finditer(source_text)
-                    if match.group("text") is not None and not is_structural_blank(match.group("text"))
-                ]
+                projected_texts = [source_text]
+            else:
+                projected_texts: list[str] = []
+                for match in compiled.finditer(source_text):
+                    start, end = match.span("text")
+                    if not match.start() <= start < end <= match.end():
+                        fail(
+                            "rules-manifest.json",
+                            f"第 {rule_number} 条 pattern 的 text 捕获为空或超出完整匹配",
+                            "修正 rules 审核决定的 pattern 后重新运行 finalize",
+                        )
+                    text = match.group("text")
+                    if not is_structural_blank(text):
+                        projected_texts.append(text)
                 if not projected_texts:
                     fail(
                         "rules-manifest.json",
@@ -183,7 +227,7 @@ def project_rule_units(
                     )
             contract = _rule_control_contract(location)
             for unit_index, projected_text in enumerate(projected_texts):
-                projected_id = re.sub(r"text\[0\]\Z", f"text[{unit_index}]", manual_id)
+                projected_id = re.sub(r'text\[0\](?="?\Z)', f"text[{unit_index}]", manual_id)
                 if projected_id == manual_id and unit_index != 0:
                     fail("locations.jsonl", f"{manual_id} 不能表达多个 Rules Unit", "重新运行 scan")
                 projection.append(

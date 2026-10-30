@@ -29,7 +29,6 @@ from .rpg import (
     PluginInfo,
     actual_path,
     iter_string_leaves,
-    normalized_path,
     plugin_script_path,
     resolve_main_html,
 )
@@ -905,7 +904,7 @@ def scan_code_sources(
                     continue
                 if plugin.status:
                     rule, rule_evidence = rule_proposal(
-                        {"plugin": plugin.name, "path": normalized_path(leaf.path)},
+                        {"plugin": plugin.name, "path": actual_path(leaf.path)},
                         leaf.value,
                     )
                     expected_manual_id = rule_manual_id(

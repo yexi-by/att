@@ -9,8 +9,9 @@ from att_skill_tools import JsonValue
 
 from .rpg import looks_like_player_text
 
-_ANGLE_WRAPPER = re.compile(r"\A(<[A-Za-z][^<>\r\n]{0,60}>)([\s\S]+)(</[A-Za-z][^<>\r\n]{0,60}>)\Z")
-_ANGLE_LABEL = re.compile(r"\A(<[A-Za-z][^<>:\r\n]{0,40}:)([\s\S]+)(>)\Z")
+_ANGLE_WRAPPER = re.compile(r"\A(<[A-Za-z][^<>\r\n]{0,60}>)([^<>]+)(</[A-Za-z][^<>\r\n]{0,60}>)\Z")
+_ANGLE_LABEL = re.compile(r"\A(<[A-Za-z][^<>:\r\n]{0,40}:)([^<>]+)(>)\Z")
+_ANGLE_MARKUP = re.compile(r"<[^<>:\r\n]+:[^<>]*>|</[A-Za-z][^<>\r\n]*>")
 _PUNCTUATION_WRAPPER = re.compile(
     r"\A([^\w\u3040-\u30ff\u3400-\u9fff]*)([\s\S]*?[\w\u3040-\u30ff\u3400-\u9fff])([^\w\u3040-\u30ff\u3400-\u9fff]*)\Z"
 )
@@ -84,3 +85,7 @@ def rule_proposal(
     if pattern is not None:
         rule["pattern"] = pattern
     return rule, [] if evidence is None else [evidence]
+
+
+def requires_explicit_pattern(value: str) -> bool:
+    return _ANGLE_MARKUP.search(value) is not None and capture_pattern(value)[0] is None

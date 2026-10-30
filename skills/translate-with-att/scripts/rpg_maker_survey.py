@@ -47,6 +47,7 @@ from att_toolbox.survey import (
     verify_source_baseline,
 )
 from att_toolbox.survey_projection import project_builtin_units, project_rule_units, read_rules_manifest
+from att_toolbox.survey_suggestions import requires_explicit_pattern
 
 _OWNERS = {"rules", "generic", "exclude", "unresolved"}
 
@@ -261,7 +262,7 @@ def _decision_rows(
         validate_object_keys(
             row,
             f"{path} 第 {line_number} 行",
-            {"target", "game_root", "members", "owner", "groups"},
+            {"target", "game_root", "members", "owner", "groups", "pattern"},
         )
         target = row.get("target")
         owner = row.get("owner")
@@ -295,6 +296,10 @@ def _decision_rows(
             fail(str(path), f"{target} 出现重复决定", "每个目标只保留一条决定")
         if not isinstance(owner, str) or owner not in _OWNERS:
             fail(str(path), f"{target} 的 owner 无效", "使用 rules、generic、exclude 或 unresolved")
+        if "pattern" in row and (
+            owner != "rules" or not isinstance(row["pattern"], str) or not row["pattern"].strip()
+        ):
+            fail(str(path), f"{target} 的 pattern 无效", "仅为 rules 决定填写非空正文捕获表达式")
         output[target] = row
     for group_id, candidate_ids in group_members.items():
         group_target = f"group:{group_id}"
@@ -460,6 +465,15 @@ def _finalize(args: argparse.Namespace) -> int:
                             str(decisions_path),
                             f"{target} 没有可证明且可物化的 Rules 方案",
                             "改为 unresolved，或完成 Generic 的全部证据",
+                        )
+                    rule = dict(rule)
+                    if "pattern" in row:
+                        rule["pattern"] = row["pattern"]
+                    elif requires_explicit_pattern(cast(str, location["source_text"])):
+                        fail(
+                            str(decisions_path),
+                            f"{location['location']} 含混合标签，缺少明确的正文捕获",
+                            "在 rules 审核决定的 pattern 中只捕获已确认的显示正文",
                         )
                     key = json.dumps(rule, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
                     accumulator = accumulated_rules.setdefault(

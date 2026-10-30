@@ -8,6 +8,7 @@ from collections.abc import Iterable, Mapping, Sequence
 
 from att_skill_tools import JsonValue
 
+from .rpg import normalized_path
 from .survey_dsu import DisjointSet
 from .survey_identity import rule_key, source_name_for_rule
 from .survey_model import LocationFact
@@ -43,13 +44,15 @@ def _semantic_field_family(path: object) -> str:
     if not isinstance(path, str) or not path:
         return "root"
     tail = path.rsplit(".", 1)[-1]
-    return re.sub(r"\[\]", "[]", tail)
+    return re.sub(r"\[\d*\]", "[]", tail)
 
 
 def _review_packet_key(fact: LocationFact) -> str:
     """把相关事实装成阅读 packet；packet 自身不充当 owner 决定。"""
 
     if fact.rule is not None:
+        if fact.source.startswith("event-command:"):
+            return f"rules-source:{fact.source}"
         plugin = fact.rule.get("plugin")
         if isinstance(plugin, str):
             match = _PLUGIN_INDEX.match(fact.location)
@@ -57,8 +60,7 @@ def _review_packet_key(fact: LocationFact) -> str:
             return f"rules-plugin:{index}:{plugin}"
         file_name = fact.rule.get("file")
         if isinstance(file_name, str) and _CANONICAL_MAP.fullmatch(file_name) is not None:
-            path = fact.rule.get("path")
-            family = path if isinstance(path, str) else "root"
+            family = normalized_path(fact.json_path)
             return f"rules-canonical-map:{family}"
         return f"rules-source:{source_name_for_rule(fact.rule)}"
     role = "display" if "display_candidate" in fact.roles else "unknown"
@@ -77,6 +79,9 @@ def _decision_group_key(fact: LocationFact) -> str:
     role = _role_key(fact)
     fingerprint = _consumer_fingerprint(fact)
     if fact.rule is not None:
+        if fact.source.startswith("event-command:"):
+            family = _semantic_field_family(normalized_path(fact.json_path))
+            return f"rules-source:{fact.source}:{family}:{role}"
         plugin = fact.rule.get("plugin")
         if isinstance(plugin, str):
             match = _PLUGIN_INDEX.match(fact.location)
@@ -95,7 +100,7 @@ def _decision_group_key(fact: LocationFact) -> str:
         path = fact.rule.get("path")
         family = _semantic_field_family(path)
         if isinstance(file_name, str) and _CANONICAL_MAP.fullmatch(file_name) is not None:
-            full_family = path if isinstance(path, str) else "root"
+            full_family = normalized_path(fact.json_path)
             return f"rules-canonical-map:{full_family}:{role}"
         return f"rules-source:{source_name_for_rule(fact.rule)}:{family}:{role}"
     if fact.generic_kind == "javascript_literal":

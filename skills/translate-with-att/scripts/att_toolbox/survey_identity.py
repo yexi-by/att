@@ -119,19 +119,14 @@ def rule_manual_id(
     *,
     source_file: str,
     plugin: PluginInfo | None = None,
-    command_group_steps: Sequence[str | int] | None = None,
-    command_path_has_index: bool = False,
 ) -> str:
     steps = _steps_with_decodes(fact_path, decode_positions)
-    if command_group_steps is not None and not command_path_has_index:
-        group_steps: tuple[str | int | None, ...] = tuple(command_group_steps)
+    non_decode = [index for index, step in enumerate(steps) if step is not None]
+    if not non_decode:
+        group_steps: tuple[str | int | None, ...] = ()
     else:
-        non_decode = [index for index, step in enumerate(steps) if step is not None]
-        if not non_decode:
-            group_steps = tuple(command_group_steps or ())
-        else:
-            last = non_decode[-1]
-            group_steps = steps if isinstance(steps[last], int) else steps[:last]
+        last = non_decode[-1]
+        group_steps = steps if isinstance(steps[last], int) else steps[:last]
     relative = steps[len(group_steps) :]
     role_parts: list[str] = []
     for step in relative:
@@ -173,7 +168,7 @@ def rule_manual_id(
         source_kind=_data_source_kind(source_file),
         source_file=source_file,
         group_steps=group_steps,
-        kind="event_command" if command_group_steps is not None else "database_entry",
+        kind="database_entry",
         role="".join(role_parts),
     )
 

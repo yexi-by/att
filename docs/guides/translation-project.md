@@ -63,6 +63,8 @@ python skills/translate-with-att/scripts/rpg_maker_survey.py finalize `
 
 省略 `--decisions` 时读取调查目录中的 `ownership-decisions.jsonl`；重新生成既有计划目录时加 `--replace`。计划目录由工具生成，不要手工直接修改其中的 `rules.toml`。自行按[规则规格](../rpg-maker/rules.md)编写的 Rules 或 Placeholder 文件作为独立项目输入维护。
 
+Rules 决定的精确范围与可选 `pattern` 见[Survey 生成规则规格](../rpg-maker/rules.md#412-survey-生成规则的范围与正文边界)。混合备注标签先核对实际显示消费者，再在审核决定中填写正文捕获，例如 `"pattern":"<desc:(?<text>[^<>]+)>"`；不要把技术标签或条件表达式作为正文。生成器要求重新调查时，从 `scan` 重建决定与计划，不手改旧的机器产物。
+
 ## 3. 建立项目所有权
 
 ### 3.1 MV/MZ 按原生能力顺序判断

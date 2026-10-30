@@ -4,6 +4,7 @@ import json
 import subprocess
 import sys
 import unittest
+from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -16,7 +17,7 @@ from att_toolbox.coverage import coverage_projection
 from att_toolbox.js import scan_javascript, static_code_targets
 from att_toolbox.rpg import discover_game, parse_plugins
 from att_toolbox.survey_io import load_survey, verify_source_baseline
-from att_toolbox.survey_projection import read_rules_manifest
+from att_toolbox.survey_projection import project_rule_units, read_rules_manifest
 from att_toolbox.survey_sources import scan_game
 
 
@@ -387,6 +388,162 @@ class CoverageProjectionTests(unittest.TestCase):
             )
 
             self.assertFalse(complete)
+
+
+class SurveyRuleScopeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.game = self.root / "game"
+        self.survey = self.root / "survey"
+        self.plan = self.root / "plan"
+        self.mixed_note = "<HP表示条件:false>\n<desc:第一段说明>\n<desc:第二段说明>"
+        _write_mz_game(self.game)
+        for name in ("Actors", "Armors", "Classes", "Items", "Skills", "States", "Troops", "Weapons"):
+            _write_json(self.game / f"data/{name}.json", [None])
+        _write_json(
+            self.game / "data/Enemies.json",
+            [
+                None,
+                {"name": "敌人甲", "note": self.mixed_note},
+                {"name": "敌人乙", "note": "独立说明"},
+                {"name": "敌人丙", "note": "不应进入提取的备注"},
+            ],
+        )
+        _write_json(
+            self.game / "data/CommonEvents.json",
+            [
+                None,
+                {
+                    "list": [
+                        {"code": 111, "parameters": [4, 1, 1, "阿莉丝"]},
+                        {"code": 111, "parameters": [4, 2, 0]},
+                        {"code": 111, "parameters": [0, 1, 0]},
+                        {"code": 111, "parameters": [4, 3, 1, "不应进入提取的姓名"]},
+                        {"code": 357, "parameters": [{"title": "任务标题", "key": "任务内部键"}]},
+                    ]
+                },
+            ],
+        )
+        plugins = [
+            {
+                "name": "MenuLabels",
+                "status": True,
+                "description": "",
+                "parameters": {"Buttons": json.dumps(["确认！", "取消", "内部标识"], ensure_ascii=False)},
+            }
+        ]
+        (self.game / "js/plugins.js").write_text(
+            "var $plugins = " + json.dumps(plugins, ensure_ascii=False) + ";\n", encoding="utf-8"
+        )
+        (self.game / "js/plugins").mkdir()
+        (self.game / "js/plugins/MenuLabels.js").write_text(
+            "/*:\n * @param Buttons\n * @type string[]\n */\n", encoding="utf-8"
+        )
+        result = self._run("scan", "--game", self.game, "--output", self.survey)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.metadata, self.locations, _groups, _baseline = load_survey(self.survey)
+
+    def _run(self, *arguments: str | Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(ROOT / "skills/translate-with-att/scripts/rpg_maker_survey.py"),
+                *map(str, arguments),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+
+    def _finalize(self, selected: dict[str, str | None]) -> subprocess.CompletedProcess[str]:
+        rows = []
+        for location in self.locations:
+            if location["classification"] != "review":
+                continue
+            text = location["source_text"]
+            row = {
+                "target": f"candidate:{location['candidate_id']}",
+                "game_root": self.metadata["game_root"],
+                "owner": "rules" if text in selected else "exclude",
+            }
+            if selected.get(text) is not None:
+                row["pattern"] = selected[text]
+            rows.append(row)
+        decisions = self.root / "decisions.jsonl"
+        decisions.write_text(
+            "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8"
+        )
+        return self._run("finalize", "--survey", self.survey, "--decisions", decisions, "--output", self.plan)
+
+    def test_generated_rules_keep_selected_event_data_and_plugin_positions(self) -> None:
+        result = self._finalize(
+            {
+                self.mixed_note: r"<desc:(?<text>[^<>]+)>",
+                "独立说明": None,
+                "阿莉丝": None,
+                "确认！": None,
+                "取消": None,
+            }
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        manifest = read_rules_manifest(self.plan / "rules-manifest.json")
+        self.assertEqual(
+            {(row["rule"].get("file", row["rule"].get("plugin")), row["rule"]["path"]) for row in manifest},
+            {
+                ("Enemies.json", "[1].note"),
+                ("Enemies.json", "[2].note"),
+                ("CommonEvents.json", "[1].list[0].parameters[3]"),
+                ("MenuLabels", "Buttons[0]"),
+                ("MenuLabels", "Buttons[1]"),
+            },
+        )
+        projected = project_rule_units(manifest, {row["candidate_id"]: row for row in self.locations})
+        self.assertCountEqual(
+            [row["source_text"] for row in projected],
+            ["第一段说明", "第二段说明", "独立说明", "阿莉丝", "确认", "取消"],
+        )
+        self.assertTrue(
+            any(row["manual_id"] == 'CommonEvents.json:1:list:1:parameters:4:"text[0]"' for row in projected)
+        )
+        nested_fields = [row for row in self.locations if row["source"] == "event-command:357:parameter:0"]
+        self.assertEqual(len({row["review_group_id"] for row in nested_fields}), 2)
+
+    def test_projection_rejects_broadened_selectors_even_when_proposals_agree(self) -> None:
+        result = self._finalize({"独立说明": None, "阿莉丝": None})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        manifest = read_rules_manifest(self.plan / "rules-manifest.json")
+        replacements = {
+            "Enemies.json": {"file": "Enemies.json", "path": "[].note"},
+            "CommonEvents.json": {"code": 111, "parameter": 3},
+        }
+        for source, replacement in replacements.items():
+            with self.subTest(source=source):
+                altered = deepcopy(manifest)
+                locations = {row["candidate_id"]: deepcopy(row) for row in self.locations}
+                for row in altered:
+                    if row["rule"].get("file") == source:
+                        row["rule"] = replacement
+                        for candidate_id in row["candidate_ids"]:
+                            locations[candidate_id]["rule"] = replacement
+                with self.assertRaisesRegex(ToolError, "实际来源范围与审核位置不一致"):
+                    project_rule_units(altered, locations)
+
+    def test_mixed_tags_require_reviewed_text_boundaries_before_publication(self) -> None:
+        result = self._finalize({self.mixed_note: None})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("缺少明确的正文捕获", result.stderr)
+        self.assertFalse(self.plan.exists())
+
+    def test_invalid_capture_does_not_publish_a_plan(self) -> None:
+        for pattern in ["", "正文", "(?<other>.+)", "(?<text>)", "(?=(?<text>.+))", "(?<text>不存在)"]:
+            with self.subTest(pattern=pattern):
+                result = self._finalize({"独立说明": pattern})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(self.plan.exists())
 
 
 class MzSpeakerTests(unittest.TestCase):
