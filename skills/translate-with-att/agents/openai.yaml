@@ -1,4 +1,0 @@
-interface:
-  display_name: "ATT 翻译任务"
-  short_description: "用 ATT 完成游戏文本调查、翻译、QA、写回、中文字体与封包"
-  default_prompt: "使用 $translate-with-att，按调查、Extract、术语、Translate、QA、WriteBack、字体与封包完成游戏翻译，并交付人工实机检查项。"

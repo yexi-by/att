@@ -1,2 +1,0 @@
-{"id":"opening-scene","kind":"dialogue","units":[{"id":"speaker","text":"アリス"},{"id":"body","text":"こんにちは。\n一緒に行きませんか？"},{"id":"prompt","text":"一緒に行きますか？"},{"id":"accept","text":"はい"},{"id":"decline","text":"いいえ"}]}
-{"id":"settings-menu","kind":"menu","units":[{"id":"title","text":"設定"},{"id":"volume","text":"音量"}]}
