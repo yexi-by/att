@@ -6,7 +6,7 @@
 
 同一嵌套插件参数或自定义 JSON 文件中，界面标题、说明常与内部编号、资源路径并存：
 
-1. 先运行 `att scan --emit-scaffold .\scaffold --json` 获取候选结构，再核对各字段在插件源码中实际由哪些读取、绘制或查找操作使用。
+1. 先运行 `uv run python scripts/inspect_rpg_maker.py --game-dir <ORIG_GAME_DIR> --emit-rules-seed .\extract-rules.seed.toml --json` 获取候选结构，再核对各字段在插件源码中实际由哪些读取、绘制或查找操作使用。
 2. 确认属于纯显示文本的参数通过 [`extract-rules.toml`](../rpg-maker/rules.md#3-extract-rulestoml-v2扩展提取规则) 精确提取，内部键、开关名与资源路径一律排除；需要复杂动态拆分的结构交给外部脚本转换为 [`jsonl`](../jsonl.md)。
 
 ## 2. 姓名藏在内联控制码中

@@ -1,8 +1,8 @@
 pub mod extract;
 pub mod init;
+pub mod mine;
 pub mod patch;
 pub mod query;
-pub mod scan;
 pub mod status;
 pub mod translate;
 pub mod write_back;
@@ -19,8 +19,8 @@ use crate::error::{AttError, AttResult, EXIT_SUCCESS, EXIT_VALIDATION_OR_CONFLIC
 
 pub const KNOWN_COMMANDS: [&str; 8] = [
     "init",
-    "scan",
     "extract",
+    "mine",
     "translate",
     "query",
     "patch",
@@ -63,10 +63,10 @@ pub struct Cli {
 pub enum Commands {
     /// 初始化新的 ATT 2.0 项目数据库
     Init(init::InitArgs),
-    /// 静态扫描 RPG Maker MV/MZ 项目
-    Scan(scan::ScanArgs),
     /// 从源资产提取 IR 单元并写入 SQLite
     Extract(extract::ExtractArgs),
+    /// 调用 LLM 并发挖掘全项目术语与角色卡候选（支持断点续跑）
+    Mine(mine::MineArgs),
     /// 使用已配置的 LLM 配置档翻译待处理单元
     Translate(translate::TranslateArgs),
     /// 按条件查询单元并附带同 Scope 上下文窗口
@@ -84,8 +84,8 @@ impl Commands {
     pub const fn as_str(&self) -> &'static str {
         match self {
             Self::Init(_) => "init",
-            Self::Scan(_) => "scan",
             Self::Extract(_) => "extract",
+            Self::Mine(_) => "mine",
             Self::Translate(_) => "translate",
             Self::Query(_) => "query",
             Self::Patch(_) => "patch",
@@ -191,6 +191,15 @@ pub async fn execute_cli(cli: &Cli, cancel: CancellationToken) -> AttResult<Comm
         return res;
     }
 
+    if let Commands::Mine(args) = &cli.command {
+        let res = mine::run(cli, args, cancel.clone()).await;
+        if cancel.is_cancelled() && !matches!(res, Err(AttError::Cancelled)) {
+            mark_cancelled_runs(&cli.db);
+            return Err(AttError::Cancelled);
+        }
+        return res;
+    }
+
     let fut = dispatch_command(cli);
     tokio::select! {
         biased;
@@ -212,8 +221,8 @@ pub async fn execute_cli(cli: &Cli, cancel: CancellationToken) -> AttResult<Comm
 async fn dispatch_command(cli: &Cli) -> AttResult<CommandOutput> {
     match &cli.command {
         Commands::Init(args) => init::run(cli, args),
-        Commands::Scan(args) => scan::run(cli, args),
         Commands::Extract(args) => extract::run(cli, args),
+        Commands::Mine(_) => unreachable!("handled cooperatively in execute_cli"),
         Commands::Translate(_) => unreachable!("handled cooperatively in execute_cli"),
         Commands::Query(args) => query::run(cli, args),
         Commands::Patch(args) => patch::run(cli, args),

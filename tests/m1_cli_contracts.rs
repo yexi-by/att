@@ -61,19 +61,19 @@ fn cli_help_exits_zero_and_rejects_legacy_subcommands_with_json_exit_2() {
 }
 
 #[test]
-fn cli_scan_without_source_on_uninitialized_db_exits_1() {
+fn cli_mine_on_uninitialized_db_exits_1() {
     let tmp = TempDir::new().unwrap();
     let db_path = tmp.path().join("missing.db");
 
     let out = Command::new(att_bin())
-        .args(["--db", db_path.to_str().unwrap(), "--json", "scan"])
+        .args(["--db", db_path.to_str().unwrap(), "--json", "mine"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert!(!db_path.exists());
     let env: Value = serde_json::from_str(String::from_utf8(out.stdout).unwrap().trim()).unwrap();
     assert_eq!(env["ok"], false);
-    assert_eq!(env["command"], "scan");
+    assert_eq!(env["command"], "mine");
     assert_eq!(env["exit_code"], 1);
     assert_eq!(env["error"]["code"], "db_not_found");
 }
@@ -1215,7 +1215,7 @@ fn cli_patch_accepts_shared_wrapper_delimiters_and_opaque_containing_wrapper_del
 }
 
 #[test]
-fn cli_explicit_invalid_or_missing_config_exits_1_across_init_scan_query_patch() {
+fn cli_explicit_invalid_or_missing_config_exits_1_across_init_mine_query_patch() {
     let tmp = TempDir::new().unwrap();
     let src_dir = tmp.path().join("src");
     std::fs::create_dir_all(&src_dir).unwrap();
@@ -1266,26 +1266,24 @@ fn cli_explicit_invalid_or_missing_config_exits_1_across_init_scan_query_patch()
         assert_eq!(init_env["exit_code"], 1);
         assert_eq!(init_env["error"]["code"], expected_code);
 
-        let scan_out = Command::new(att_bin())
+        let mine_out = Command::new(att_bin())
             .args([
                 "--db",
                 init_db.to_str().unwrap(),
                 "--config",
                 cfg_path.to_str().unwrap(),
                 "--json",
-                "scan",
-                "--source",
-                src_dir.to_str().unwrap(),
+                "mine",
             ])
             .output()
             .unwrap();
-        assert_eq!(scan_out.status.code(), Some(1));
-        let scan_env: Value =
-            serde_json::from_str(String::from_utf8(scan_out.stdout).unwrap().trim()).unwrap();
-        assert_eq!(scan_env["ok"], false);
-        assert_eq!(scan_env["command"], "scan");
-        assert_eq!(scan_env["exit_code"], 1);
-        assert_eq!(scan_env["error"]["code"], expected_code);
+        assert_eq!(mine_out.status.code(), Some(1));
+        let mine_env: Value =
+            serde_json::from_str(String::from_utf8(mine_out.stdout).unwrap().trim()).unwrap();
+        assert_eq!(mine_env["ok"], false);
+        assert_eq!(mine_env["command"], "mine");
+        assert_eq!(mine_env["exit_code"], 1);
+        assert_eq!(mine_env["error"]["code"], expected_code);
 
         let query_out = Command::new(att_bin())
             .args([

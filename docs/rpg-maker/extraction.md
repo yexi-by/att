@@ -9,19 +9,19 @@
 | **MV (`mv`)** | 优先 `<game_root>/www/`（`www/data/` 与 `www/js/plugins.js`）；若无 `www/` 且根部存在 `data/` 则取 `<game_root>/` | `js/rpg_core.js` | `att write-back --out <TARGET_DIR>` 隔离目录 |
 | **MZ (`mz`)** | 直接取 `<game_root>/data/` 与 `<game_root>/js/plugins.js` | `js/rmmz_core.js` | `att write-back --out <TARGET_DIR>` 隔离目录 |
 
-## 2. 内置扫描（`att scan`）
+## 2. 无状态结构侦察（`scripts/inspect_rpg_maker.py`）
 
-在执行正式提取前，可先运行内置确定性静态扫描排查自定义 JSON 与插件文本：
+在执行正式提取前，如需排查自定义 `data/*.json`、插件参数或事件指令结构，可运行只读 Python 侦察脚本（不建库、不修改游戏目录）：
 
 ```powershell
-att scan --source D:\games\my-game --flavor mv --emit-scaffold .\scaffold --json
+uv run python scripts/inspect_rpg_maker.py --game-dir D:\games\my-game --flavor mv --emit-rules-seed .\extract-rules.seed.toml --json
 ```
 
-已在初始化项目内运行时，可搭配 `--save-to-db` 省略 `--source` 与 `--flavor`（自动读取 `projects` 表元数据）。`att scan` 扫描：
-- `data/` 下全部 `.json` 文件，区分 14 个标准数据库文件与自定义数据文件；
-- `js/plugins.js` 中 `status === true` 的活动插件 `parameters`（自动过滤纯技术键如 `switchId`、`variableId`、`se`、`bgm`、`image`、`color`、`opacity`、`x`、`y`、`width`、`height` 等）；
-- 事件指令中的 `356`、`357`、`108/408`、`355/655` 文本参数，以及 MV 首行 `401` 常见姓名模式（`\N<...>`、`【...】`、`[...]`）；
-- 数据库与高频说话人中的专名候选，并在 `--emit-scaffold <DIR>` 生成 `extract-rules.seed.toml`（`version = 2`）、`terms.seed.json`（`version = 1`）与 `character-cards.seed.json`（`version = 1`）。
+`scripts/inspect_rpg_maker.py` 侦察：
+- `data/` 下全部 `.json` 文件，区分 14 个标准数据库文件与自定义数据文件，输出自然语言路径候选；
+- `js/plugins.js` 中 `status === true` 的活动插件 `parameters`（自动递归展开嵌套 JSON 字符串并过滤纯技术键如 `switchId`、`variableId`、`se`、`bgm`、`image`、`color`、`opacity`、`x`、`y`、`width`、`height` 等）；
+- 事件指令中的 `356`、`357`、`108/408`、`355/655` 文本参数，以及 MV 首行 `401` 常见姓名模式（`\N<...>`、`【...】`、`[...]`、`<...>`）；
+- 传 `--emit-rules-seed <FILE>` 时生成带注释候选条目的合法 v2 `extract-rules.toml` 脚手架（不生成静态术语种子；术语与角色卡统一在 `att extract` 后通过全引擎 LLM 命令 `att mine` 挖掘）。
 
 ## 3. 14 个标准数据库文件与地图文件
 

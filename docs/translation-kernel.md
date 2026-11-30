@@ -51,7 +51,8 @@ ATT 2.0 所有翻译请求统一采用结构化 JSON 响应契约：
 
 1. **TaskBlock 装箱**：按 `(scope_ordinal, group_ordinal, unit_ordinal)` 读取同一 Scope 内含 `pending` Unit 的完整 Group，累加 `masked_source` 字符数直至 `target_task_user_message_characters`（默认 `16000`）。完整 Group 不可拆散，严禁跨 Scope 装箱；组内已为 `translated`/`patched`/`skipped` 的兄弟 Unit 作为无 `unit_id` 只读上下文发送。
 2. **跨块滑动上文**：同 Scope 内后续块携带前一块末尾 `sliding_window_groups`（默认 `3` 个）完整 Group 到 `previous_context`（无 `unit_id`）；切换 Scope 时立即归零。
-3. **角色卡与术语表（`version: 1`）**：
+3. **全引擎语义挖掘（`att mine`）与角色卡/术语表（`version: 1`）**：
+   - `att mine` 面向已提取入库的所有引擎（`rpg_maker` 与 `jsonl`），在同 Scope 内按 `mine.target_chunk_characters`（默认 `24000`）装箱完整 Group，并发调用 LLM（使用 [`prompts/mine.md`](../prompts/mine.md) 与结构化输出 Schema `att_mine_batch`，支持 Tier 1 诊断重试与 Tier 2 二分拆块），在 SQLite `resources(resource_kind = 'mine_state')` 持久化分块断点缓存；汇总阶段用 Aho-Corasick 自动机对全库原文执行精确重叠子串计数以剔除模型幻觉，并按角色 ID / 重叠别名跨块归并角色画像，输出 `terms.candidates.json` 与 `characters.candidates.json` 供审校定稿。
    - `character-cards.json`：`{"version": 1, "characters": [{"id", "source_names", "zh_name", ...}]}`（可选 `gender`、`first_person`、`speech_style`、`personality`、`relationships`、`nsfw_register_notes`）。
    - `terms.json`：`{"version": 1, "terms": [{"source", "target", "note"}]}`。
    - 示例见 [`terms.json`](rpg-maker/examples/terms.json) 与 [`character-cards.json`](rpg-maker/examples/character-cards.json)。

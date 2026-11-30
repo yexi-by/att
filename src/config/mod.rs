@@ -13,9 +13,33 @@ pub struct AppConfig {
     #[serde(default)]
     pub translation: TranslationConfig,
     #[serde(default)]
+    pub mine: MineConfig,
+    #[serde(default)]
     pub write_back: WriteBackConfig,
     #[serde(default)]
     pub llm: LlmConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MineConfig {
+    #[serde(default)]
+    pub default_profile: Option<String>,
+    #[serde(default = "default_mine_chunk_chars")]
+    pub target_chunk_characters: usize,
+}
+
+impl Default for MineConfig {
+    fn default() -> Self {
+        Self {
+            default_profile: None,
+            target_chunk_characters: default_mine_chunk_chars(),
+        }
+    }
+}
+
+fn default_mine_chunk_chars() -> usize {
+    24_000
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -222,6 +246,12 @@ impl AppConfig {
                 "`translation.target_task_user_message_characters` must be > 0",
             ));
         }
+        if self.mine.target_chunk_characters == 0 {
+            return Err(AttError::fatal(
+                "invalid_config",
+                "`mine.target_chunk_characters` must be > 0",
+            ));
+        }
         for (id, profile) in &self.llm.profiles {
             if id.trim().is_empty() {
                 return Err(AttError::fatal(
@@ -308,6 +338,19 @@ impl AppConfig {
 
     pub fn profile(&self, requested: Option<&str>) -> AttResult<(String, &LlmProfileConfig)> {
         let id = requested.unwrap_or(&self.translation.default_profile);
+        let profile = self.llm.profiles.get(id).ok_or_else(|| {
+            AttError::fatal(
+                "profile_not_found",
+                format!("LLM profile `{id}` not found in `att.toml`"),
+            )
+        })?;
+        Ok((id.to_string(), profile))
+    }
+
+    pub fn mine_profile(&self, requested: Option<&str>) -> AttResult<(String, &LlmProfileConfig)> {
+        let id = requested
+            .or(self.mine.default_profile.as_deref())
+            .unwrap_or(&self.translation.default_profile);
         let profile = self.llm.profiles.get(id).ok_or_else(|| {
             AttError::fatal(
                 "profile_not_found",

@@ -263,7 +263,7 @@ pub enum ResourceKind {
     ExtractRules,
     PlaceholderRules,
     LayoutRules,
-    ScanReport,
+    MineState,
 }
 
 impl ResourceKind {
@@ -274,7 +274,7 @@ impl ResourceKind {
             Self::ExtractRules => "extract_rules",
             Self::PlaceholderRules => "placeholder_rules",
             Self::LayoutRules => "layout_rules",
-            Self::ScanReport => "scan_report",
+            Self::MineState => "mine_state",
         }
     }
 }
@@ -294,7 +294,7 @@ impl FromStr for ResourceKind {
             "extract_rules" => Ok(Self::ExtractRules),
             "placeholder_rules" => Ok(Self::PlaceholderRules),
             "layout_rules" => Ok(Self::LayoutRules),
-            "scan_report" => Ok(Self::ScanReport),
+            "mine_state" => Ok(Self::MineState),
             _ => Err(AttError::validation(
                 "invalid_resource_kind",
                 format!("unsupported resource kind `{s}`"),
@@ -307,8 +307,8 @@ impl FromStr for ResourceKind {
 #[serde(rename_all = "snake_case")]
 pub enum RunCommand {
     Init,
-    Scan,
     Extract,
+    Mine,
     Translate,
     Patch,
     #[serde(rename = "write-back")]
@@ -319,8 +319,8 @@ impl RunCommand {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Init => "init",
-            Self::Scan => "scan",
             Self::Extract => "extract",
+            Self::Mine => "mine",
             Self::Translate => "translate",
             Self::Patch => "patch",
             Self::WriteBack => "write-back",
@@ -339,8 +339,8 @@ impl FromStr for RunCommand {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "init" => Ok(Self::Init),
-            "scan" => Ok(Self::Scan),
             "extract" => Ok(Self::Extract),
+            "mine" => Ok(Self::Mine),
             "translate" => Ok(Self::Translate),
             "patch" => Ok(Self::Patch),
             "write-back" => Ok(Self::WriteBack),

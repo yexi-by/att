@@ -91,7 +91,7 @@ CREATE TABLE IF NOT EXISTS resources (
     project_id     INTEGER NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
     resource_kind  TEXT NOT NULL CHECK (resource_kind IN (
         'terms', 'character_cards', 'extract_rules',
-        'placeholder_rules', 'layout_rules', 'scan_report'
+        'placeholder_rules', 'layout_rules', 'mine_state'
     )),
     content_json   TEXT NOT NULL CHECK (json_valid(content_json)),
     content_hash   TEXT NOT NULL CHECK (length(content_hash) = 64 AND content_hash NOT GLOB '*[^0-9a-f]*'),
@@ -104,7 +104,7 @@ CREATE TABLE IF NOT EXISTS translation_runs (
     run_id         INTEGER PRIMARY KEY,
     project_id     INTEGER NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
     command        TEXT NOT NULL CHECK (command IN (
-        'init', 'scan', 'extract', 'translate', 'patch', 'write-back'
+        'init', 'extract', 'mine', 'translate', 'patch', 'write-back'
     )),
     profile_id     TEXT,
     model_id       TEXT,

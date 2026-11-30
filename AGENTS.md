@@ -6,8 +6,8 @@ ATT 2.0（`att`）以单一内核实现游戏本地化流水线，对外提供�
 
 - **单一内核 IR**：所有格式适配器（`rpg_maker`、`jsonl`）在提取后均规范化为 `Scope -> Group -> Unit`，全局全序由非负整数三元组 `(scope_ordinal, group_ordinal, unit_ordinal)` 唯一确定；Unit 原文摘要采用 `SHA256(unit_key + "\0" + role + "\0" + source_text)`。
 - **唯一 6 表 SQLite 存储**：项目数据库仅包含 `projects`、`scopes`、`groups`、`units`、`resources`、`translation_runs` 六张表，启用 `PRAGMA foreign_keys = ON`、`PRAGMA journal_mode = WAL` 与 `PRAGMA user_version = 2`，不创建序列辅助表。
-- **8 子命令与统一退出码**：CLI 仅提供 `init`、`scan`、`extract`、`translate`、`query`、`patch`、`write-back`、`status` 八个子命令；全局支持 `--db`、`--config`、`--json`、`-q/--quiet`、`-v/--verbose`。退出码严格遵循 `0`（成功）、`1`（致命错误/传输耗尽/`--fail-on-rejected`）、`2`（校验或乐观锁冲突，整批零写入回滚）、`130`（`SIGINT` 受控取消）。
-- **只读基线与隔离写回**：原版游戏目录始终保持只读；项目数据库（默认 `.att/att.db`）、扫描脚手架、字体备份与 `att write-back --out <TARGET_DIR>` 均输出到隔离目标目录。
+- **8 子命令与统一退出码**：CLI 仅提供 `init`、`extract`、`mine`、`translate`、`query`、`patch`、`write-back`、`status` 八个子命令（全部引擎无关）；全局支持 `--db`、`--config`、`--json`、`-q/--quiet`、`-v/--verbose`。退出码严格遵循 `0`（成功）、`1`（致命错误/传输耗尽/`--fail-on-rejected`）、`2`（校验或乐观锁冲突，整批零写入回滚）、`130`（`SIGINT` 受控取消）。
+- **只读基线与隔离写回**：原版游戏目录始终保持只读；项目数据库（默认 `.att/att.db`）、规则与挖掘候选目录、字体备份与 `att write-back --out <TARGET_DIR>` 均输出到隔离目标目录。
 
 ## 2. 工程与验证规范
 

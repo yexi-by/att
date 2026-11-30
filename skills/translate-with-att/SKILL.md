@@ -1,19 +1,19 @@
 ---
 name: translate-with-att
-description: 使用 ATT 2.0（att）完成 RPG Maker MV/MZ 原生项目与外部引擎 jsonl 项目的 5 阶段本地化闭环（init/scan -> extract -> translate -> query/patch -> write-back/字体与运行验收），涵盖规则制作、短占位符保护、Prompt Caching、核查修补及人工实机返修。
+description: 使用 ATT 2.0（att）完成 RPG Maker MV/MZ 原生项目与外部引擎 jsonl 项目的 5 阶段本地化闭环（init/extract -> mine -> translate -> query/patch -> write-back/字体与运行验收），涵盖规则制作、全引擎 LLM 术语与角色卡挖掘、短占位符保护、Prompt Caching、核查修补及人工实机返修。
 ---
 
 # 使用 ATT 2.0 完成游戏本地化
 
 按照 ATT 2.0 的 **5 阶段闭环** 交付可直接游玩的汉化版本，保持原版游戏目录全程只读：
 
-`Phase 1 初始化与扫描 (init -> scan) → Phase 2 提取与语料 (extract) → Phase 3 内核翻译与自愈 (translate) → Phase 4 核查与原子修补 (query -> patch) → Phase 5 排版写回与运行验收 (write-back -> scripts)`
+`Phase 1 初始化与提取 (init -> extract) → Phase 2 全引擎术语与角色挖掘 (mine) → Phase 3 内核翻译与自愈 (translate) → Phase 4 核查与原子修补 (query -> patch) → Phase 5 排版写回与运行验收 (write-back -> scripts)`
 
 ## 全局契约与执行原则
 
 - **全局参数**：`--db <PATH>`（默认 `.att/att.db`）、`--config <PATH>`（按 `./att.toml` → `~/.config/att/att.toml` → `<exe_dir>/att.toml` 查找）、`--json`（stdout 单行 `JsonEnvelope`，诊断日志走 stderr）、`-q/--quiet`、`-v/--verbose`。
 - **退出码**：`0`（成功；`translate` 存在 `rejected` 且未传 `--fail-on-rejected` 仍返回 `0`）、`1`（致命/配置/IO/传输耗尽或 `--fail-on-rejected`）、`2`（校验或乐观锁冲突，**整批零写入回滚**）、`130`（`SIGINT` 受控中断）。
-- **只读基线与隔离输出**：原版游戏目录严禁修改；`.att/att.db`、扫描脚手架、JSONL 中间件、字体备份及 `att write-back --out <TARGET_DIR>` 全部置于隔离目录。
+- **只读基线与隔离输出**：原版游戏目录严禁修改；`.att/att.db`、规则与挖掘候选目录、JSONL 中间件、字体备份及 `att write-back --out <TARGET_DIR>` 全部置于隔离目录。
 - **严禁删减译文**：不得为适配文本框长度而删改或压缩译文内容；超长不可断行片段通过扩容游戏侧布局或 `layout_overflow` 告警后人工处理。
 
 ## 引擎与专题参考索引
@@ -37,40 +37,47 @@ description: 使用 ATT 2.0（att）完成 RPG Maker MV/MZ 原生项目与外部
 
 ---
 
-## Phase 1: 初始化与扫描（`att init` → `att scan` / `jsonl_tool.py`）
+## Phase 1: 初始化与提取（`att init` → `att extract`）
 
 1. **前置连通性核验**：确保工作目录或默认位置存在有效 `att.toml`（可从 `att.example.toml` 复制并设置环境变量密钥如 `ATT_LLM_API_KEY`），执行：
    ```powershell
    att status --check-llm --json
    ```
-2. **RPG Maker MV / MZ 原生接入**：
+2. **RPG Maker MV / MZ 原生接入与结构侦察**：
+   如需排查自定义 `data/*.json`、活动 `js/plugins.js` 参数、事件指令 `356`/`357` 或 MV 首行 `401` 说话人格式，先运行无状态只读脚本侦察：
    ```powershell
+   uv run python scripts/inspect_rpg_maker.py --game-dir <ORIG_GAME_DIR> --emit-rules-seed .\extract-rules.seed.toml --json
    att init --name <NAME> --adapter rpg_maker --flavor <mv|mz> --source-lang ja --target-lang zh-Hans --source <ORIG_GAME_DIR> --json
-   att scan --emit-scaffold .\scaffold --save-to-db --json
    ```
-   检查 `scan_report` 与 `.\scaffold\extract-rules.seed.toml`（`version = 2`），顺着插件 JS 读取/绘制链区分显示文案与内部协议键，删除或修正未确认条目后再用于提取。
+   顺着插件 JS 读取/绘制链核对 `.\extract-rules.seed.toml`（`version = 2`），确认显示文案与内部协议键，删除或修正未确认条目后再用于提取。
 3. **外部引擎（`jsonl` 适配器）**：
    编写无状态脚本将外部资源提取为 2.0 JSONL（每行一个 Group：`scope`、`group_id`、`kind`、`units[*].{unit_id, role, text}`，可选 `scope_title`/`context_note`/`metadata`/`meta`），校验后初始化：
    ```powershell
    uv run python scripts/jsonl_tool.py validate --input .\input\game.jsonl --mode input --json
    att init --name <NAME> --adapter jsonl --source-lang ja --target-lang zh-Hans --source .\input --json
    ```
-
----
-
-## Phase 2: 提取与语料准备（`att extract`）
-
-1. **规则文件契约（均须声明 `version = 2`，清空写 `rule = []`）**：
+4. **规则文件契约（均须声明 `version = 2`，清空写 `rule = []`）**：
    - `extract-rules.toml`：通过 `file`、`plugin` 或 `code` + `parameter` 提取自定义数据，须指定 `(?<text>...)`（可选）与 `kind`/`role`，不得与内置提取发生物理路径冲突（冲突返回退出码 `2`）。
    - `mv-dialogue.toml`：仅限 `flavor = "mv"` 项目；每条规则仅含 `pattern` 且必须恰好含 `(?<speaker>...)`（传入 MZ 或 JSONL 项目直接退出码 `2`）。
    - `placeholders.toml`：使用 `scopes`（匹配 `scope_key`）、`kinds`、`roles`、`unit_keys`、`unit_ids` 选择器；无命名捕获编译为不透明 `⟪pN⟫`，含 `(?<text>...)` 编译为成对可译包装 `⟪wN⟫...⟪/wN⟫`。
-2. **执行提取**：
+5. **执行提取**：
    ```powershell
    att extract [--rules extract-rules.toml] [--dialogue-rules mv-dialogue.toml] [--placeholders placeholders.toml] [--reset-changed-patched] --json
    ```
    重提取时，未变更 `source_hash` 的条目保留原有译文与状态（两阶段 `+1_000_000_000` 正偏移安全重排序号）；变更的 `translated`/`rejected` 重置为 `pending`，`patched` 默认保留并附加 `stale_patch_source_changed` 标记。
-3. **准备语料 JSON（`version: 1`）**：
-   基于 `.\scaffold\terms.seed.json` 与 `character-cards.seed.json` 核校专名定译（`terms.json`：`{"version": 1, "terms": [...]}`）与人物口吻关系卡（`character-cards.json`：`{"version": 1, "characters": [...]}`）。
+
+---
+
+## Phase 2: 全引擎 LLM 术语与角色卡挖掘（`att mine`）
+
+无论 `rpg_maker` 还是任意 `jsonl` 外部引擎，入库后均统一执行 `att mine` 并发挖掘术语与角色画像：
+
+```powershell
+att mine [--profile fast] --out .\mine [--scope <KEY...>] [--chunk-chars 24000] [--limit <N>] [--reset] --json
+```
+
+- `att mine` 按同 Scope 完整 Group 自动装箱并发调用 LLM，在 `resources(resource_kind = 'mine_state')` 持久化分块断点缓存（中断后重跑自动复用已完成块），并用 Aho-Corasick 对全库原文做精确频次与 Scope 覆盖校验、自动剔除幻觉词、跨块归并角色画像，最终原子写出 `.\mine\terms.candidates.json` 与 `.\mine\characters.candidates.json`。
+- **审校与定稿**：结合 `occurrences`、`scope_count`、`suggested_targets`（含跨块译名分歧）及 `sample_unit_ids`（必要时配合 `att query --unit-id <ID> --before 2 --after 2 --json` 回查原文上下文）执行去重、消歧与人称/口吻统一，定稿为 `terms.json`（`{"version": 1, "terms": [...]}`）与 `character-cards.json`（`{"version": 1, "characters": [...]}`）。
 
 ---
 

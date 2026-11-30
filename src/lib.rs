@@ -8,4 +8,3 @@ pub mod kernel;
 pub mod language;
 pub mod layout;
 pub mod llm;
-pub mod scan;

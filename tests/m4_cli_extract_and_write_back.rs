@@ -133,7 +133,7 @@ async fn spawn_mock_openai_server() -> (String, Arc<AtomicUsize>, tokio::task::J
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn full_cli_pipeline_init_scan_extract_translate_patch_write_back_and_negative_guards() {
+async fn full_cli_pipeline_init_extract_translate_patch_write_back_and_negative_guards() {
     let tmp = TempDir::new().unwrap();
     let game_dir = tmp.path().join("mv_game");
     let www = game_dir.join("www");
@@ -233,23 +233,7 @@ request_timeout_ms = 5000
         .unwrap();
     assert_eq!(init.status.code(), Some(0));
 
-    // 2. 执行 scan --save-to-db --emit-scaffold
-    let scaffold = tmp.path().join("scaffold");
-    let scan = Command::new(att_bin())
-        .args([
-            "--db",
-            db_path.to_str().unwrap(),
-            "--json",
-            "scan",
-            "--save-to-db",
-            "--emit-scaffold",
-            scaffold.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(scan.status.code(), Some(0));
-
-    // 3. 首次执行 extract（携带 --rules、--dialogue-rules 与 --placeholders）
+    // 2. 首次执行 extract（携带 --rules、--dialogue-rules 与 --placeholders）
     let rules_path = tmp.path().join("extract-rules.toml");
     fs::write(
         &rules_path,

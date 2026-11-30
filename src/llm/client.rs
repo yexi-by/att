@@ -9,6 +9,7 @@ use reqwest::header::{
 };
 use secrecy::ExposeSecret;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -187,34 +188,31 @@ impl LlmClient {
         cancel: &CancellationToken,
     ) -> AttResult<Result<LlmCallOutput, LlmSemanticFailure>> {
         let user_message = build_user_message(block, diagnostic)?;
-        self.send_structured_request(static_prefix, &user_message, cancel)
-            .await
+        let schema = att_translation_batch_schema();
+        match self
+            .send_structured_json::<LlmBatchResponse>(
+                static_prefix,
+                &user_message,
+                "att_translation_batch",
+                &schema,
+                cancel,
+            )
+            .await?
+        {
+            Ok((response, raw_text)) => Ok(Ok(LlmCallOutput { response, raw_text })),
+            Err(failure) => Ok(Err(failure)),
+        }
     }
 
-    pub async fn probe_capability(
-        &self,
-        cancel: &CancellationToken,
-    ) -> AttResult<Result<LlmCallOutput, LlmSemanticFailure>> {
-        let standard_sys = "You are a health check probe. Reply strictly with valid JSON matching {\"think\":\"ok\",\"items\":[]}.";
-        let schema_json = serde_json::to_string(&att_translation_batch_schema())?;
-        let prompt_only_sys = format!("{standard_sys}\n\n## Output JSON Schema\n{schema_json}");
-        let prefix = StaticPromptPrefix {
-            standard_prefix: standard_sys.to_string(),
-            standard_cache_key: compute_prompt_cache_key(0, standard_sys),
-            prompt_only_prefix: prompt_only_sys.clone(),
-            prompt_only_cache_key: compute_prompt_cache_key(0, &prompt_only_sys),
-        };
-        let user_msg = "Reply with {\"think\":\"ok\",\"items\":[]}.";
-        self.send_structured_request(&prefix, user_msg, cancel)
-            .await
-    }
-
-    async fn send_structured_request(
+    /// 通用结构化 JSON 调用入口，供 `att translate` 与 `att mine` 共同复用传输重试、限速与降级修复。
+    pub async fn send_structured_json<T: DeserializeOwned>(
         &self,
         static_prefix: &StaticPromptPrefix,
         user_message: &str,
+        schema_name: &str,
+        schema: &Value,
         cancel: &CancellationToken,
-    ) -> AttResult<Result<LlmCallOutput, LlmSemanticFailure>> {
+    ) -> AttResult<Result<(T, String), LlmSemanticFailure>> {
         let mut downgraded_this_call = false;
         let mut attempt: usize = 0;
 
@@ -226,8 +224,14 @@ impl LlmClient {
             let schema_mode = self.current_schema_mode();
             let (sys_prompt, cache_key) =
                 static_prefix.for_schema_hint(schema_mode == SchemaMode::PromptOnly);
-            let payload =
-                self.build_request_payload(sys_prompt, cache_key, user_message, schema_mode);
+            let payload = self.build_request_payload(
+                sys_prompt,
+                cache_key,
+                user_message,
+                schema_mode,
+                schema_name,
+                schema,
+            );
 
             self.wait_cooldown(cancel).await?;
             self.wait_rpm(cancel).await?;
@@ -271,7 +275,7 @@ impl LlmClient {
                             }
                         };
 
-                        return self.parse_response_body(&body_text, cancel);
+                        return self.parse_response_body_typed::<T>(&body_text, cancel);
                     }
 
                     let status_code = status.as_u16();
@@ -353,6 +357,36 @@ impl LlmClient {
         }
     }
 
+    pub async fn probe_capability(
+        &self,
+        cancel: &CancellationToken,
+    ) -> AttResult<Result<LlmCallOutput, LlmSemanticFailure>> {
+        let standard_sys = "You are a health check probe. Reply strictly with valid JSON matching {\"think\":\"ok\",\"items\":[]}.";
+        let schema = att_translation_batch_schema();
+        let schema_json = serde_json::to_string(&schema)?;
+        let prompt_only_sys = format!("{standard_sys}\n\n## Output JSON Schema\n{schema_json}");
+        let prefix = StaticPromptPrefix {
+            standard_prefix: standard_sys.to_string(),
+            standard_cache_key: compute_prompt_cache_key(0, standard_sys),
+            prompt_only_prefix: prompt_only_sys.clone(),
+            prompt_only_cache_key: compute_prompt_cache_key(0, &prompt_only_sys),
+        };
+        let user_msg = "Reply with {\"think\":\"ok\",\"items\":[]}.";
+        match self
+            .send_structured_json::<LlmBatchResponse>(
+                &prefix,
+                user_msg,
+                "att_translation_batch",
+                &schema,
+                cancel,
+            )
+            .await?
+        {
+            Ok((response, raw_text)) => Ok(Ok(LlmCallOutput { response, raw_text })),
+            Err(failure) => Ok(Err(failure)),
+        }
+    }
+
     fn current_schema_mode(&self) -> SchemaMode {
         match self.profile.structured_outputs {
             StructuredOutputsMode::Strict => SchemaMode::StrictJsonSchema,
@@ -372,6 +406,8 @@ impl LlmClient {
         cache_key: &str,
         user_message: &str,
         schema_mode: SchemaMode,
+        schema_name: &str,
+        schema: &Value,
     ) -> Value {
         let mut obj = Map::new();
 
@@ -420,9 +456,9 @@ impl LlmClient {
                             json!({
                                 "type": "json_schema",
                                 "json_schema": {
-                                    "name": "att_translation_batch",
+                                    "name": schema_name,
                                     "strict": true,
-                                    "schema": att_translation_batch_schema(),
+                                    "schema": schema,
                                 }
                             }),
                         );
@@ -451,9 +487,9 @@ impl LlmClient {
                             json!({
                                 "format": {
                                     "type": "json_schema",
-                                    "name": "att_translation_batch",
+                                    "name": schema_name,
                                     "strict": true,
-                                    "schema": att_translation_batch_schema(),
+                                    "schema": schema,
                                 }
                             }),
                         );
@@ -472,11 +508,11 @@ impl LlmClient {
         Value::Object(obj)
     }
 
-    fn parse_response_body(
+    fn parse_response_body_typed<T: DeserializeOwned>(
         &self,
         body_text: &str,
         cancel: &CancellationToken,
-    ) -> AttResult<Result<LlmCallOutput, LlmSemanticFailure>> {
+    ) -> AttResult<Result<(T, String), LlmSemanticFailure>> {
         let envelope: Value = match serde_json::from_str(body_text) {
             Ok(v) => v,
             Err(err) => {
@@ -494,15 +530,16 @@ impl LlmClient {
         };
 
         let parsed = match self.profile.structured_outputs {
-            StructuredOutputsMode::Strict => serde_json::from_str::<LlmBatchResponse>(&raw_text)
-                .map_err(|err| LlmSemanticFailure {
+            StructuredOutputsMode::Strict => {
+                serde_json::from_str::<T>(&raw_text).map_err(|err| LlmSemanticFailure {
                     error_code: "invalid_json",
                     message: format!("strict structured output parse failed: {err}"),
                     raw_excerpt: truncate_excerpt(&raw_text, MAX_ERROR_BODY_EXCERPT),
-                }),
+                })
+            }
             StructuredOutputsMode::RepairFallback => {
                 let stripped = strip_markdown_fence(&raw_text);
-                if let Ok(direct) = serde_json::from_str::<LlmBatchResponse>(stripped) {
+                if let Ok(direct) = serde_json::from_str::<T>(stripped) {
                     Ok(direct)
                 } else {
                     let repair_res = att_json_repair::repair_with_cancellation(stripped, || {
@@ -514,12 +551,13 @@ impl LlmClient {
                     })?;
 
                     match repair_res {
-                        Ok(repaired) => serde_json::from_str::<LlmBatchResponse>(repaired.json())
-                            .map_err(|err| LlmSemanticFailure {
+                        Ok(repaired) => serde_json::from_str::<T>(repaired.json()).map_err(|err| {
+                            LlmSemanticFailure {
                                 error_code: "invalid_schema",
                                 message: format!("repaired JSON failed schema validation: {err}"),
                                 raw_excerpt: truncate_excerpt(&raw_text, MAX_ERROR_BODY_EXCERPT),
-                            }),
+                            }
+                        }),
                         Err(err) => Err(LlmSemanticFailure {
                             error_code: "invalid_json",
                             message: format!("JSON repair failed: {err}"),
@@ -531,7 +569,7 @@ impl LlmClient {
         };
 
         match parsed {
-            Ok(response) => Ok(Ok(LlmCallOutput { response, raw_text })),
+            Ok(response) => Ok(Ok((response, raw_text))),
             Err(failure) => Ok(Err(failure)),
         }
     }

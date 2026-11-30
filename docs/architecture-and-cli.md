@@ -5,12 +5,13 @@
 ## 1. 5 阶段极简工作流
 
 ```text
-Phase 1: 初始化与扫描       att init -> att scan
-                           （外部引擎由无状态脚本转换并通过 scripts/jsonl_tool.py validate 校验）
+Phase 1: 初始化与提取       att init -> att extract（rules / dialogue-rules / placeholders）
+                           （RPG Maker 可先用 scripts/inspect_rpg_maker.py 侦察插件与自定义 JSON；
+                             外部引擎由无状态脚本转换并通过 scripts/jsonl_tool.py validate 校验）
    │
    ▼
-Phase 2: 提取与语料准备     att extract（rules / dialogue-rules / placeholders）
-                           + 整理 terms.json 与 character-cards.json
+Phase 2: 术语与角色挖掘     att mine --out .\mine（全引擎并发 LLM 挖掘 + Aho-Corasick 反幻觉频次校验）
+                           -> 人工/Agent 审校定稿 terms.json 与 character-cards.json
    │
    ▼
 Phase 3: 内核翻译与自愈     att translate（Structured Outputs + Prompt Caching + 滑窗 + Tier 1–3）
@@ -86,6 +87,7 @@ Project (1)
 配置发现优先级：`--config <PATH>` > `./att.toml` > `~/.config/att/att.toml` > `<att 可执行文件同目录>/att.toml`。所有配置结构体均拒绝未声明字段（参见 [`att.example.toml`](../att.example.toml)）：
 
 - `[translation]`：`default_profile`（默认 `"primary"`）、`target_task_user_message_characters`（默认 `16000`，须 `> 0`）、`sliding_window_groups`（默认 `3`）、`tier1_max_retries`（默认 `1`）。
+- `[mine]`（可选）：`default_profile`（省略时回退到 `[translation].default_profile`）、`target_chunk_characters`（默认 `24000`，须 `> 0`）。
 - `[write_back]`：`repair_punctuation`（默认 `true`）、`complete_continuation_whitespace`（默认 `true`）。
 - `[llm.profiles.<ID>]`：
   - 必填：`protocol`（`"chat_completions"` 或 `"responses"`）、`url`、模型 `model`。
@@ -99,8 +101,8 @@ Project (1)
 | 子命令 | 参数契约 | 核心职责 |
 |---|---|---|
 | `att init` | `--name <NAME> --adapter <rpg_maker\|jsonl> [--flavor <mv\|mz>] --source-lang <BCP47> --target-lang <BCP47> --source <DIR>` | 初始化 6 表 `att.db` 并冻结项目元数据 |
-| `att scan` | `[--source <DIR>] [--flavor <mv\|mz>] [--out <FILE>] [--emit-scaffold <DIR>] [--save-to-db]` | 静态扫描 RPG Maker MV/MZ；已初始化项目配合 `--save-to-db` 可省略 `--source` |
 | `att extract` | `[--rules <FILE>] [--dialogue-rules <FILE>] [--placeholders <FILE>] [--reset-changed-patched]` | 提取 IR、执行占位符保护与语言准入判定 |
+| `att mine` | `[--profile <ID>] [--out <DIR>] [--scope <KEY...>] [--chunk-chars <N>] [--limit <N>] [--reset]` | 全引擎并发 LLM 挖掘术语与角色卡候选、Aho-Corasick 反幻觉频次校验、`mine_state` 断点续跑并写出 `terms.candidates.json` 与 `characters.candidates.json` |
 | `att translate` | `[--profile <ID>] [--terms <FILE>] [--cards <FILE>] [--retry-rejected] [--overwrite-patched] [--limit <N>] [--fail-on-rejected]` | 装箱 TaskBlock、Prompt Caching、并发请求与三级自愈 |
 | `att query` | `[--status <STATUS...>] [--scope <KEY>] [--kind <KIND>] [--unit-id <ID...>] [--search <SUBSTR>] [--flag <FLAG>] [--before <N>] [--after <N>] [--limit <N>] [--offset <N>]` | 检索状态与诊断，返回同 Scope 内前后各 `N` 条只读上下文（跨 Scope 自动截断） |
 | `att patch` | `[--unit-id <ID> --text <STR> [--expected-source-hash <SHA256>]] [--input <FILE\|->] [--dry-run]` | 单条或批量 JSON/JSONL 原子修补（`BEGIN IMMEDIATE`，校验乐观锁与保护段还原） |
@@ -127,7 +129,7 @@ Project (1)
 | 退出码 | 名称 | 触发条件与事务语义 |
 |---:|---|---|
 | `0` | `SUCCESS` | 命令成功完成；`att translate` 存在 `rejected` 且未传 `--fail-on-rejected` 时仍返回 `0`；`--dry-run` 无冲突返回 `0` |
-| `1` | `FATAL_ERROR` | 数据库未初始化/非 v2 Schema、`att scan` 未初始化且缺 `--source`、配置无效、IO 错误、往返失败、LLM 传输耗尽或 `--fail-on-rejected` 命中 `rejected` |
+| `1` | `FATAL_ERROR` | 数据库未初始化/非 v2 Schema、配置无效、IO 错误、往返失败、LLM 传输耗尽或 `--fail-on-rejected` 命中 `rejected` |
 | `2` | `VALIDATION_OR_CONFLICT` | CLI 参数错误、TOML/JSONL 校验失败、规则路径冲突、`att patch` 乐观锁或保护段校验冲突（**整批零写入回滚**） |
 | `130` | `CANCELLED` | 收到 `SIGINT` / `Ctrl-C` / `Ctrl-Break`：停止派发新请求，已提交原子批次保留，进行中任务回滚并写入 `translation_runs.status = 'cancelled'` |
 

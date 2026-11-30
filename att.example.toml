@@ -16,6 +16,14 @@ sliding_window_groups = 3
 # 语义校验失败时的 Tier 1 块级诊断重试次数
 tier1_max_retries = 1
 
+[mine]
+# 可选：`att mine` 默认使用的 LLM Profile（省略时回退到 [translation].default_profile）
+# 推荐配置便宜快速的模型（如配合下方 [llm.profiles.fast]）用于全库并发挖掘术语与角色卡
+# default_profile = "fast"
+
+# `att mine` 按同 Scope 完整 Group 装箱的目标字符数（默认 24000）
+target_chunk_characters = 24000
+
 [write_back]
 # 写回前对 status = 'translated' 的译文执行保守标点配对修复（跳过 patched 人工定稿）
 repair_punctuation = true
@@ -56,3 +64,13 @@ request_timeout_ms = 120000
 # 可选模型附加请求参数（透传至底层请求体）
 # [llm.profiles.primary.parameters]
 # reasoning_effort = "medium"
+
+# 可选：为 `att mine` 单独配置便宜快速的挖掘模型 Profile
+# [llm.profiles.fast]
+# protocol = "chat_completions"
+# url = "https://api.example.com/v1"
+# api_key_env = "ATT_LLM_API_KEY"
+# model = "gpt-4o-mini"
+# structured_outputs = "strict"
+# max_concurrent_requests = 24
+# rpm_limit = 500
