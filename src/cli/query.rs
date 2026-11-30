@@ -8,43 +8,43 @@ use crate::ir::{GroupKind, UnitStatus};
 
 #[derive(Debug, Args)]
 pub struct QueryArgs {
-    /// Filter by unit status (repeatable)
+    /// 按单元状态筛选（可重复指定）
     #[arg(long, value_enum, num_args = 1..)]
     pub status: Vec<UnitStatus>,
 
-    /// Filter by exact scope_key
+    /// 按精确 scope_key 筛选
     #[arg(long)]
     pub scope: Option<String>,
 
-    /// Filter by group kind
+    /// 按 Group 类型筛选
     #[arg(long, value_enum)]
     pub kind: Option<GroupKind>,
 
-    /// Filter by specific unit_id(s) (repeatable)
+    /// 按指定 unit_id 筛选（可重复指定）
     #[arg(long, num_args = 1..)]
     pub unit_id: Vec<i64>,
 
-    /// Substring search in source_text or translated_text
+    /// 在 source_text 或 translated_text 中搜索子串
     #[arg(long)]
     pub search: Option<String>,
 
-    /// Filter by review flag inside review_flags_json
+    /// 按 review_flags_json 中的审校标记筛选
     #[arg(long)]
     pub flag: Option<String>,
 
-    /// Number of preceding intra-Scope context units
+    /// 同 Scope 内前文上下文单元数量
     #[arg(long, default_value_t = 2)]
     pub before: usize,
 
-    /// Number of following intra-Scope context units
+    /// 同 Scope 内后文上下文单元数量
     #[arg(long, default_value_t = 2)]
     pub after: usize,
 
-    /// Maximum number of matched units to return
+    /// 返回匹配单元的最大数量
     #[arg(long, default_value_t = 50)]
     pub limit: usize,
 
-    /// Pagination offset
+    /// 分页偏移量
     #[arg(long, default_value_t = 0)]
     pub offset: usize,
 }

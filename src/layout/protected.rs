@@ -225,19 +225,19 @@ fn match_rpgm_control(s: &str) -> Option<usize> {
     let rest = &bytes[1..];
     let second = *rest.first()?;
 
-    // Escaped backslash / ESC pair (`\\` or `\x1B\x1B` or mixed)
+    // 转义反斜杠 / ESC 成对序列（`\\`、`\x1B\x1B` 或混合形式）
     if second == b'\\' || second == 0x1B {
         return Some(2);
     }
 
-    // `[VvNnPp]\[[0-9]+\]`
+    // 变量/角色/队伍控制码：`[VvNnPp]\[[0-9]+\]`
     if matches!(second, b'V' | b'v' | b'N' | b'n' | b'P' | b'p')
         && let Some(bracket_len) = match_bracket_digits(&rest[1..])
     {
         return Some(1 + 1 + bracket_len);
     }
 
-    // Two-letter MZ codes: `PX`, `PY`, `FS` (case-insensitive), followed by `[digits]` or non-ASCII-alpha
+    // 双字母 MZ 控制码：`PX`、`PY`、`FS`（不区分大小写），后接 `[数字]` 或非 ASCII 字母
     if rest.len() >= 2 {
         let two = [rest[0].to_ascii_uppercase(), rest[1].to_ascii_uppercase()];
         if matches!(&two, b"PX" | b"PY" | b"FS") {
@@ -252,7 +252,7 @@ fn match_rpgm_control(s: &str) -> Option<usize> {
         }
     }
 
-    // One-letter codes: `C`, `I` (case-insensitive), followed by `[digits]` or non-ASCII-alpha
+    // 单字母控制码：`C`、`I`（不区分大小写），后接 `[数字]` 或非 ASCII 字母
     if matches!(second, b'C' | b'c' | b'I' | b'i') {
         let after = &rest[1..];
         if let Some(bracket_len) = match_bracket_digits(after) {
@@ -264,7 +264,7 @@ fn match_rpgm_control(s: &str) -> Option<usize> {
         return None;
     }
 
-    // Single-char extended / message codes: `G`, `g`, `{`, `}`, `$`, `.`, `|`, `!`, `>`, `<`, `^`
+    // 单字符扩展/消息控制码：`G`、`g`、`{`、`}`、`$`、`.`、`|`、`!`、`>`、`<`、`^`
     if matches!(
         second,
         b'G' | b'g' | b'{' | b'}' | b'$' | b'.' | b'|' | b'!' | b'>' | b'<' | b'^'

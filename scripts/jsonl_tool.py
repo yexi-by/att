@@ -1,4 +1,4 @@
-"""Stateless validator and scaffold generator for ATT 2.0 JSONL files."""
+"""ATT 2.0 JSONL 文件的无状态校验器与脚手架生成器。"""
 
 from __future__ import annotations
 
@@ -78,7 +78,7 @@ _REQUIRED_OUTPUT_UNIT_KEYS: frozenset[str] = frozenset(
 
 
 class CliError(Exception):
-    """Structured CLI error mapped to an explicit exit code."""
+    """映射到显式退出码的结构化 CLI 错误。"""
 
     def __init__(
         self,
@@ -120,7 +120,7 @@ class _JsonAwareArgumentParser(argparse.ArgumentParser):
 
 
 def _reject_json_constant(constant: str) -> NoReturn:
-    raise ValueError(f"Non-standard JSON constant `{constant}` is forbidden")
+    raise ValueError(f"禁止使用非标准 JSON 常量 `{constant}`")
 
 
 def _parse_json_line(raw_line: str) -> Any:
@@ -155,7 +155,7 @@ def _validate_unit(
                 line=line_number,
                 path=prefix,
                 code="invalid_unit_type",
-                message="Each unit entry must be a JSON object",
+                message="每个 unit 条目都必须是 JSON 对象",
             )
         )
         return issues
@@ -171,7 +171,7 @@ def _validate_unit(
                     line=line_number,
                     path=f"{prefix}.{key}",
                     code="unknown_property",
-                    message=f"Unknown unit property `{key}` (additionalProperties is false)",
+                    message=f"未知的 unit 属性 `{key}` (additionalProperties 为 false)",
                 )
             )
 
@@ -182,7 +182,7 @@ def _validate_unit(
                     line=line_number,
                     path=f"{prefix}.{key}",
                     code="missing_required_property",
-                    message=f"Missing required unit property `{key}`",
+                    message=f"缺少必需的 unit 属性 `{key}`",
                 )
             )
 
@@ -194,7 +194,7 @@ def _validate_unit(
                     line=line_number,
                     path=f"{prefix}.unit_id",
                     code="invalid_unit_id",
-                    message="`unit_id` must be a non-empty non-whitespace string",
+                    message="`unit_id` 必须是非空且非纯空白的字符串",
                 )
             )
         elif unit_id in seen_unit_ids:
@@ -203,7 +203,7 @@ def _validate_unit(
                     line=line_number,
                     path=f"{prefix}.unit_id",
                     code="duplicate_unit_id",
-                    message=f"Duplicate `unit_id` `{unit_id}` within group",
+                    message=f"同一 group 内存在重复的 `unit_id` `{unit_id}`",
                 )
             )
         else:
@@ -217,7 +217,7 @@ def _validate_unit(
                     line=line_number,
                     path=f"{prefix}.role",
                     code="invalid_unit_role",
-                    message=f"`role` must be one of: {', '.join(UNIT_ROLES)}",
+                    message=f"`role` 必须是以下值之一: {', '.join(UNIT_ROLES)}",
                 )
             )
 
@@ -227,7 +227,7 @@ def _validate_unit(
                 line=line_number,
                 path=f"{prefix}.text",
                 code="invalid_text_type",
-                message="`text` must be a string",
+                message="`text` 必须是字符串",
             )
         )
 
@@ -237,7 +237,7 @@ def _validate_unit(
                 line=line_number,
                 path=f"{prefix}.meta",
                 code="invalid_meta_type",
-                message="`meta` must be a JSON object",
+                message="`meta` 必须是 JSON 对象",
             )
         )
 
@@ -248,7 +248,7 @@ def _validate_unit(
                     line=line_number,
                     path=f"{prefix}.translation",
                     code="invalid_translation_type",
-                    message="`translation` must be a string",
+                    message="`translation` 必须是字符串",
                 )
             )
         if "status" in unit_obj:
@@ -259,7 +259,7 @@ def _validate_unit(
                         line=line_number,
                         path=f"{prefix}.status",
                         code="invalid_unit_status",
-                        message=f"`status` must be one of: {', '.join(UNIT_STATUSES)}",
+                        message=f"`status` 必须是以下值之一: {', '.join(UNIT_STATUSES)}",
                     )
                 )
         if "review_flags" in unit_obj:
@@ -270,7 +270,7 @@ def _validate_unit(
                         line=line_number,
                         path=f"{prefix}.review_flags",
                         code="invalid_review_flags",
-                        message="`review_flags` must be an array of strings",
+                        message="`review_flags` 必须是字符串数组",
                     )
                 )
             else:
@@ -281,7 +281,7 @@ def _validate_unit(
                             line=line_number,
                             path=f"{prefix}.review_flags",
                             code="invalid_review_flags",
-                            message="`review_flags` must be an array of strings",
+                            message="`review_flags` 必须是字符串数组",
                         )
                     )
 
@@ -294,7 +294,7 @@ def validate_jsonl_text(
     input_label: str,
     mode: ValidationMode = "input",
 ) -> ValidationReport:
-    """Validate raw JSONL text against ATT 2.0 Spec §4.3 & IR constraints."""
+    """按 ATT 2.0 规范 §4.3 与 IR 约束校验原始 JSONL 文本。"""
 
     issues: list[ValidationIssue] = []
     if text.startswith("\ufeff"):
@@ -303,7 +303,7 @@ def validate_jsonl_text(
                 line=1,
                 path="$",
                 code="utf8_bom_forbidden",
-                message="UTF-8 BOM is not permitted; file must be strict UTF-8 without BOM",
+                message="不允许包含 UTF-8 BOM; 文件必须为严格的无 BOM UTF-8 编码",
             )
         )
         return ValidationReport(
@@ -323,7 +323,7 @@ def validate_jsonl_text(
                 line=1,
                 path="$",
                 code="empty_file",
-                message="JSONL file must contain at least one group record",
+                message="JSONL 文件必须至少包含一条 group 记录",
             )
         )
         return ValidationReport(
@@ -347,7 +347,7 @@ def validate_jsonl_text(
                     line=line_number,
                     path="$",
                     code="blank_line",
-                    message="Blank lines are not permitted inside JSONL files",
+                    message="JSONL 文件中不允许出现空行",
                 )
             )
             continue
@@ -360,7 +360,7 @@ def validate_jsonl_text(
                     line=line_number,
                     path="$",
                     code="invalid_json",
-                    message=f"Invalid JSON on line {line_number}: {err}",
+                    message=f"第 {line_number} 行不是有效的 JSON: {err}",
                 )
             )
             continue
@@ -371,7 +371,7 @@ def validate_jsonl_text(
                     line=line_number,
                     path="$",
                     code="invalid_group_type",
-                    message="Each JSONL line must be a JSON object",
+                    message="JSONL 的每一行都必须是 JSON 对象",
                 )
             )
             continue
@@ -386,7 +386,7 @@ def validate_jsonl_text(
                         line=line_number,
                         path=key,
                         code="unknown_property",
-                        message=f"Unknown group property `{key}` (additionalProperties is false)",
+                        message=f"未知的 group 属性 `{key}` (additionalProperties 为 false)",
                     )
                 )
 
@@ -397,7 +397,7 @@ def validate_jsonl_text(
                         line=line_number,
                         path=key,
                         code="missing_required_property",
-                        message=f"Missing required group property `{key}`",
+                        message=f"缺少必需的 group 属性 `{key}`",
                     )
                 )
 
@@ -410,7 +410,7 @@ def validate_jsonl_text(
                     line=line_number,
                     path="scope",
                     code="invalid_scope",
-                    message="`scope` must be a non-empty non-whitespace string",
+                    message="`scope` 必须是非空且非纯空白的字符串",
                 )
             )
 
@@ -420,7 +420,7 @@ def validate_jsonl_text(
                     line=line_number,
                     path="group_id",
                     code="invalid_group_id",
-                    message="`group_id` must be a non-empty non-whitespace string",
+                    message="`group_id` 必须是非空且非纯空白的字符串",
                 )
             )
 
@@ -437,7 +437,7 @@ def validate_jsonl_text(
                         line=line_number,
                         path="group_id",
                         code="duplicate_group_id",
-                        message=f"Duplicate `(scope, group_id)` pair ({scope_val!r}, {group_id_val!r})",
+                        message=f"存在重复的 `(scope, group_id)` 组合 ({scope_val!r}, {group_id_val!r})",
                     )
                 )
             else:
@@ -449,7 +449,7 @@ def validate_jsonl_text(
                     line=line_number,
                     path="scope_title",
                     code="invalid_scope_title",
-                    message="`scope_title` must be a string",
+                    message="`scope_title` 必须是字符串",
                 )
             )
 
@@ -459,7 +459,7 @@ def validate_jsonl_text(
                     line=line_number,
                     path="context_note",
                     code="invalid_context_note",
-                    message="`context_note` must be a string",
+                    message="`context_note` 必须是字符串",
                 )
             )
 
@@ -469,7 +469,7 @@ def validate_jsonl_text(
                     line=line_number,
                     path="metadata",
                     code="invalid_metadata",
-                    message="`metadata` must be a JSON object",
+                    message="`metadata` 必须是 JSON 对象",
                 )
             )
 
@@ -481,7 +481,7 @@ def validate_jsonl_text(
                         line=line_number,
                         path="kind",
                         code="invalid_group_kind",
-                        message=f"`kind` must be one of: {', '.join(GROUP_KINDS)}",
+                        message=f"`kind` 必须是以下值之一: {', '.join(GROUP_KINDS)}",
                     )
                 )
 
@@ -493,7 +493,7 @@ def validate_jsonl_text(
                         line=line_number,
                         path="units",
                         code="invalid_units",
-                        message="`units` must be a non-empty array",
+                        message="`units` 必须是非空数组",
                     )
                 )
             else:
@@ -504,7 +504,7 @@ def validate_jsonl_text(
                             line=line_number,
                             path="units",
                             code="invalid_units",
-                            message="`units` must be a non-empty array",
+                            message="`units` 必须是非空数组",
                         )
                     )
                 else:
@@ -533,51 +533,51 @@ def validate_jsonl_text(
 
 
 def validate_jsonl_file(path: Path, *, mode: ValidationMode = "input") -> ValidationReport:
-    """Read a JSONL file from disk and validate it."""
+    """从磁盘读取 JSONL 文件并执行校验。"""
 
     if not path.exists():
-        raise CliError(EXIT_FATAL, "input_not_found", f"Input file does not exist: {path}")
+        raise CliError(EXIT_FATAL, "input_not_found", f"输入文件不存在: {path}")
     if not path.is_file():
-        raise CliError(EXIT_FATAL, "input_not_file", f"Input path is not a regular file: {path}")
+        raise CliError(EXIT_FATAL, "input_not_file", f"输入路径不是常规文件: {path}")
     try:
         raw_bytes = path.read_bytes()
     except OSError as err:
-        raise CliError(EXIT_FATAL, "io_read_error", f"Failed to read `{path}`: {err}") from err
+        raise CliError(EXIT_FATAL, "io_read_error", f"读取 `{path}` 失败: {err}") from err
     try:
         text = raw_bytes.decode("utf-8")
     except UnicodeDecodeError as err:
         raise CliError(
             EXIT_VALIDATION,
             "invalid_utf8",
-            f"Input file `{path}` is not valid UTF-8: {err}",
+            f"输入文件 `{path}` 不是有效的 UTF-8 编码: {err}",
         ) from err
     return validate_jsonl_text(text, input_label=str(path), mode=mode)
 
 
 def build_scaffold_records(*, scope: str, kind: str) -> list[JsonDict]:
-    """Generate Spec §4.3 compliant input JSONL group objects for the given kind."""
+    """为指定 kind 生成符合规范 §4.3 的输入 JSONL group 对象列表。"""
 
     if not scope.strip():
         raise CliError(
             EXIT_VALIDATION,
             "invalid_scope",
-            "`--scope` must be a non-empty non-whitespace string",
+            "`--scope` 必须是非空且非纯空白的字符串",
         )
     if kind not in GROUP_KIND_SET:
         raise CliError(
             EXIT_VALIDATION,
             "invalid_group_kind",
-            f"`--kind` must be one of: {', '.join(GROUP_KINDS)}",
+            f"`--kind` 必须是以下值之一: {', '.join(GROUP_KINDS)}",
         )
 
     if kind == "dialogue":
         return [
             {
                 "scope": scope,
-                "scope_title": "Chapter 01",
+                "scope_title": "第 01 章",
                 "group_id": "dialogue-001",
                 "kind": "dialogue",
-                "context_note": "Character conversation example",
+                "context_note": "角色对话示例",
                 "units": [
                     {"unit_id": "speaker", "role": "speaker", "text": "アリス"},
                     {
@@ -673,7 +673,7 @@ def build_scaffold_records(*, scope: str, kind: str) -> list[JsonDict]:
 
 def _atomic_write_text(path: Path, content: str) -> None:
     if path.exists() and path.is_dir():
-        raise CliError(EXIT_FATAL, "io_write_error", f"Target output path is a directory: {path}")
+        raise CliError(EXIT_FATAL, "io_write_error", f"目标输出路径是目录而非文件: {path}")
     tmp_path: Path | None = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -696,7 +696,7 @@ def _atomic_write_text(path: Path, content: str) -> None:
                     tmp_path.unlink(missing_ok=True)
             raise
     except OSError as err:
-        raise CliError(EXIT_FATAL, "io_write_error", f"Failed to write `{path}`: {err}") from err
+        raise CliError(EXIT_FATAL, "io_write_error", f"写入 `{path}` 失败: {err}") from err
 
 
 def write_scaffold_file(*, out_path: Path, scope: str, kind: str) -> JsonDict:
@@ -744,39 +744,39 @@ def _detect_command_from_argv(argv: Sequence[str]) -> str:
 def _build_parser() -> _JsonAwareArgumentParser:
     parser = _JsonAwareArgumentParser(
         prog="jsonl_tool.py",
-        description="Stateless ATT 2.0 JSONL contract validator and scaffold generator.",
+        description="无状态 ATT 2.0 JSONL 协议校验器与脚手架生成器。",
     )
     subparsers = parser.add_subparsers(dest="command", required=True, parser_class=_JsonAwareArgumentParser)
 
     validate_parser = subparsers.add_parser(
         "validate",
-        help="Validate a JSONL file against ATT 2.0 Spec §4.3",
+        help="按 ATT 2.0 规范 §4.3 校验 JSONL 文件",
     )
-    validate_parser.add_argument("--input", required=True, help="Path to the JSONL file to validate")
+    validate_parser.add_argument("--input", required=True, help="待校验的 JSONL 文件路径")
     validate_parser.add_argument(
         "--mode",
         choices=("input", "output"),
         default="input",
-        help="Schema mode: `input` or `output` (default: input)",
+        help="校验模式: `input` 或 `output` (默认: input)",
     )
-    validate_parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON to stdout")
+    validate_parser.add_argument("--json", action="store_true", help="向标准输出打印机器可读的 JSON 结果")
 
     scaffold_parser = subparsers.add_parser(
         "scaffold",
-        help="Generate a valid ATT 2.0 input JSONL scaffold",
+        help="生成符合 ATT 2.0 规范的输入 JSONL 脚手架文件",
     )
-    scaffold_parser.add_argument("--out", required=True, help="Destination JSONL file path")
+    scaffold_parser.add_argument("--out", required=True, help="输出 JSONL 文件路径")
     scaffold_parser.add_argument(
         "--scope",
         default="chapter-01.ks",
-        help="Scope key (default: chapter-01.ks)",
+        help="Scope 标识 (默认: chapter-01.ks)",
     )
     scaffold_parser.add_argument(
         "--kind",
         default="dialogue",
-        help=f"GroupKind ({', '.join(GROUP_KINDS)}; default: dialogue)",
+        help=f"GroupKind 类型 ({', '.join(GROUP_KINDS)}; 默认: dialogue)",
     )
-    scaffold_parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON to stdout")
+    scaffold_parser.add_argument("--json", action="store_true", help="向标准输出打印机器可读的 JSON 结果")
 
     return parser
 
@@ -813,15 +813,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                     _emit_json(ok=True, command="validate", exit_code=EXIT_SUCCESS, data=data)
                 else:
                     print(
-                        f"OK: `{report.input_path}` ({report.mode}) — "
-                        f"{report.group_count} group(s), {report.unit_count} unit(s)"
+                        f"校验通过: `{report.input_path}` ({report.mode}) — "
+                        f"共 {report.group_count} 个 group, {report.unit_count} 个 unit"
                     )
                 return EXIT_SUCCESS
 
             first_issue = report.issues[0]
             err_msg = (
-                f"{len(report.issues)} validation error(s); "
-                f"first at line {first_issue.line}: {first_issue.message}"
+                f"发现 {len(report.issues)} 处校验错误; 首处位于第 {first_issue.line} 行: "
+                f"{first_issue.message}"
             )
             if use_json:
                 _emit_json(
@@ -833,12 +833,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             else:
                 print(
-                    f"INVALID: `{report.input_path}` ({len(report.issues)} issue(s))",
+                    f"校验失败: `{report.input_path}` (共 {len(report.issues)} 处问题)",
                     file=sys.stderr,
                 )
                 for issue in report.issues:
                     print(
-                        f"  line {issue.line} [{issue.path}] ({issue.code}): {issue.message}",
+                        f"  第 {issue.line} 行 [{issue.path}] ({issue.code}): {issue.message}",
                         file=sys.stderr,
                     )
             return EXIT_VALIDATION
@@ -849,13 +849,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 _emit_json(ok=True, command="scaffold", exit_code=EXIT_SUCCESS, data=summary)
             else:
                 print(
-                    f"Generated `{summary['out']}` "
+                    f"已生成 `{summary['out']}` "
                     f"(scope={summary['scope']}, kind={summary['kind']}, "
                     f"groups={summary['groups']}, units={summary['units']})"
                 )
             return EXIT_SUCCESS
 
-        raise CliError(EXIT_VALIDATION, "unknown_command", f"Unsupported command: {command}")
+        raise CliError(EXIT_VALIDATION, "unknown_command", f"不支持的子命令: {command}")
 
     except KeyboardInterrupt:
         if json_requested:
@@ -864,10 +864,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 command=command_hint,
                 exit_code=EXIT_CANCELLED,
                 data={},
-                error={"code": "cancelled", "message": "Operation interrupted by SIGINT"},
+                error={"code": "cancelled", "message": "操作已被 SIGINT 中断"},
             )
         else:
-            print("Interrupted (SIGINT)", file=sys.stderr)
+            print("已中断 (SIGINT)", file=sys.stderr)
         return EXIT_CANCELLED
 
     except CliError as err:
@@ -883,7 +883,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 error=error_obj,
             )
         else:
-            print(f"Error [{err.code}]: {err.message}", file=sys.stderr)
+            print(f"错误 [{err.code}]: {err.message}", file=sys.stderr)
         return err.exit_code
 
     except OSError as err:
@@ -896,7 +896,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 error={"code": "io_error", "message": str(err)},
             )
         else:
-            print(f"Fatal IO error: {err}", file=sys.stderr)
+            print(f"致命 I/O 错误: {err}", file=sys.stderr)
         return EXIT_FATAL
 
     finally:

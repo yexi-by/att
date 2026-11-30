@@ -17,9 +17,9 @@ pub struct LayoutOutcome {
     pub limit_cells: Option<usize>,
 }
 
-/// Apply wrapping and `U+3000` continuation indent across 11 paired delimiters.
-/// Never truncates, deletes, or rewrites characters; emits overflow telemetry when an
-/// unbreakable line still exceeds `max_fullwidth_chars * 2` CJK cells.
+/// 对 11 种成对定界符执行自动换行与 `U+3000` 续行缩进。
+/// 绝不截断、删除或改写字符；当不可拆分行仍超过 `max_fullwidth_chars * 2` 个 CJK 单元格时
+/// 输出溢出统计信息。
 pub fn layout_text(
     text: &str,
     spans: &[ProtectedSpan],
@@ -253,7 +253,7 @@ fn wrap_line(
 
     let stack_nonempty_at = compute_stack_nonempty_positions(tokens, initial_stack);
 
-    // Tier A: Primary safe breaks only, strict width <= limit and valid_output_range
+    // Tier A：仅使用主安全断点，严格满足宽度 <= limit 且符合 valid_output_range
     let primary_candidates = collect_primary_break_candidates(tokens);
     if let Some(lines) = solve_dp(
         tokens,
@@ -267,7 +267,7 @@ fn wrap_line(
         return lines;
     }
 
-    // Tier B + Tier C: Primary + Secondary soft breaks + graceful intact overflow
+    // Tier B + Tier C：主断点 + 次级软断点 + 保持完整的溢出降级
     let all_candidates = collect_all_break_candidates(tokens, &primary_candidates, spans);
     if let Some(lines) = solve_dp(
         tokens,
@@ -281,7 +281,7 @@ fn wrap_line(
         return lines;
     }
 
-    // Absolute fallback if no valid_output_range break exists (e.g. solitary prohibited char)
+    // 若不存在满足 valid_output_range 的断点（如单个行首禁则字符），则回退为整行输出
     vec![join_tokens(tokens)]
 }
 
@@ -359,7 +359,7 @@ fn solve_dp(
 
         let mut best: Option<Decision> = None;
 
-        // Option 1: emit start..tokens.len() as final line
+        // 选项 1：将 start..tokens.len() 作为最后一行输出
         let rem_width = prefix_width[tokens.len()].saturating_sub(prefix_width[start]);
         let rem_valid = if strict_limit {
             rem_width <= limit && valid_range(start, tokens.len())
@@ -382,7 +382,7 @@ fn solve_dp(
             });
         }
 
-        // Option 2: break at candidate (iterate in reverse so equal-cost ties prefer fuller earlier lines)
+        // 选项 2：在候选断点处换行（倒序遍历，以便代价相同时优先让前面的行更饱满）
         let lo = candidates.partition_point(|c| c.head_end <= start);
         let hi = if strict_limit {
             lo + candidates[lo..].partition_point(|c| {
@@ -752,7 +752,7 @@ mod tests {
         assert_eq!(out.text, "「甲乙，\n　丙丁」");
         assert_eq!(out.max_overflow_cells, None);
 
-        // Leading ellipsis at start=0 must not block safe break after comma
+        // start=0 处的行首省略号不得阻塞逗号后的安全换行
         let ellipsis_out = layout_text("……甲，乙丙", &[], false, Some(4), false);
         assert_eq!(ellipsis_out.text, "……甲，\n乙丙");
         assert_eq!(ellipsis_out.max_overflow_cells, None);
@@ -782,7 +782,7 @@ mod tests {
         assert_eq!(out.text, "「甲\n\\C[1]\\V[12]⟪v1⟫　乙」");
         assert_eq!(out.max_overflow_cells, None);
 
-        // Unknown backslash `\SE[2]` remains visible width when not covered by ProtectedSpan
+        // 未被 ProtectedSpan 覆盖的未知反斜杠控制码 `\SE[2]` 仍按可见宽度计算
         let unknown = layout_text("「甲\n\\SE[2]乙」", &[], true, None, true);
         assert_eq!(unknown.text, "「甲\n　\\SE[2]乙」");
     }
@@ -801,17 +801,17 @@ mod tests {
 
     #[test]
     fn graceful_overflow_degradation_never_truncates() {
-        // Tier B: CJK / ASCII boundary
+        // Tier B：CJK 与 ASCII 边界
         let cjk_ascii = layout_text("请打开ConfigMenu设置", &[], false, Some(6), false);
         assert_eq!(cjk_ascii.text, "请打开\nConfigMenu\n设置");
         assert_eq!(cjk_ascii.max_overflow_cells, None);
 
-        // Tier B: Control boundary
+        // Tier B：控制码边界
         let ctrl = layout_text("前半段\\C[1]后半段", &[], true, Some(4), false);
         assert_eq!(ctrl.text, "前半段\n\\C[1]后半段");
         assert_eq!(ctrl.max_overflow_cells, None);
 
-        // Tier C: Unbreakable long URL isolated intact with overflow telemetry
+        // Tier C：不可拆分的长 URL 完整独立成行并上报溢出统计
         let url_text = "请查看 https://example.com/very/long/url/without/breaks 说明";
         let overflow = layout_text(url_text, &[], false, Some(10), false);
         assert_eq!(
@@ -917,7 +917,7 @@ mod tests {
         assert!(lines[1].starts_with('　'));
         assert_eq!(lines[1], "　的非常长的说明文字在这里需要自动换行。」");
 
-        // Symmetric delimiter (`open_original == close_original`) is NOT treated as an unambiguous closer
+        // 对称定界符（`open_original == close_original`）不视为无歧义闭合符
         let sym_text = "「*魔法*的非常长的说明文字在这里需要自动换行。」";
         let sym_start = sym_text.find('*').unwrap();
         let sym_end = sym_text.rfind('*').unwrap() + 1;
@@ -938,7 +938,7 @@ mod tests {
 
     #[test]
     fn keeps_nested_and_opaque_adjacent_asymmetric_wrapper_closers_on_line_1() {
-        // Nested asymmetric wrappers: </ruby></tag> must stay on line 1 with penalty 0
+        // 嵌套非对称包裹标签：`</ruby></tag>` 必须以 0 惩罚留在第 1 行
         let nested = "「和<tag><ruby>魔法</ruby></tag>的非常长的说明文字在这里需要自动换行。」";
         let tag_start = nested.find("<tag>").unwrap();
         let tag_end = nested.find("</tag>").unwrap() + "</tag>".len();
@@ -972,7 +972,7 @@ mod tests {
             ]
         );
 
-        // Asymmetric closer immediately preceding opaque token \V[1]
+        // 紧邻不透明标记 \V[1] 之前的非对称闭合符
         let adj_opaque = "「和<tag>魔法</tag>\\V[1]的非常长的说明文字在这里需要自动换行。」";
         let adj_tag_start = adj_opaque.find("<tag>").unwrap();
         let adj_tag_end = adj_opaque.find("</tag>").unwrap() + "</tag>".len();
@@ -1003,7 +1003,7 @@ mod tests {
             ]
         );
 
-        // Opaque/RPGM control immediately preceding asymmetric wrapper (\C[1]<tag>...</tag>)
+        // 紧邻非对称包裹标签之前的不透明/RPGM 控制码（\C[1]<tag>...</tag>）
         let lead_ctrl = "「和\\C[1]<tag>魔法</tag>的非常长的说明文字在这里需要自动换行。」";
         let lead_c_start = lead_ctrl.find("\\C[1]").unwrap();
         let lead_tag_start = lead_ctrl.find("<tag>").unwrap();
@@ -1034,7 +1034,7 @@ mod tests {
             ]
         );
 
-        // Control preceding closer AND opaque following closer (<tag>魔法\C[1]</tag>\V[1])
+        // 闭合符前有控制码且闭合符后有不透明标记（<tag>魔法\C[1]</tag>\V[1]）
         let inner_ctrl = "「和<tag>魔法\\C[1]</tag>\\V[1]的非常长的说明文字在这里需要自动换行。」";
         let ic_tag_start = inner_ctrl.find("<tag>").unwrap();
         let ic_tag_end = inner_ctrl.find("</tag>").unwrap() + "</tag>".len();
@@ -1080,8 +1080,8 @@ mod tests {
         assert_eq!(narrow.max_overflow_cells, Some(6));
         assert_eq!(narrow.limit_cells, Some(2));
 
-        // All candidate splits tie on linear overflow_excess_cells (16), while
-        // overflow_excess_sq (88 < 136 < 256) uniquely selects the balanced 3-line split.
+        // 所有候选切分在线性 overflow_excess_cells 上均为 16，
+        // 而 overflow_excess_sq（88 < 136 < 256）可唯一选出均衡的 3 行切分。
         let balanced = layout_text("「甲乙丙，丁，戊己」", &[], false, Some(1), true);
         assert_eq!(balanced.text, "「甲乙丙，\n　丁，\n　戊己」");
         assert_eq!(balanced.max_overflow_cells, Some(10));

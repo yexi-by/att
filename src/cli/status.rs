@@ -7,7 +7,7 @@ use crate::error::AttResult;
 
 #[derive(Debug, Args)]
 pub struct StatusArgs {
-    /// Probe configured LLM endpoint and structured output capability
+    /// 探测已配置的 LLM 端点及 Structured Outputs 能力
     #[arg(long)]
     pub check_llm: bool,
 }

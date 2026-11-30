@@ -89,8 +89,8 @@ fn taskblock_bin_packing_whole_group_oversized_and_scope_reset() {
         })
         .unwrap();
 
-    // Scope 0: 3 groups (g0: 25 chars + 1 skipped sibling, g1: 45 chars oversized > 30, g2: 15 chars)
-    // Scope 1: 1 group (g3: 10 chars)
+    // Scope 0：3 个 Group（g0：25 字符 + 1 条 skipped 同组单元；g1：45 字符超预算 > 30；g2：15 字符）
+    // Scope 1：1 个 Group（g3：10 字符）
     let ir = vec![
         IrScope {
             scope_key: "rpgm:data/Map001.json".to_string(),
@@ -199,15 +199,15 @@ fn taskblock_bin_packing_whole_group_oversized_and_scope_reset() {
     )
     .unwrap();
 
-    // Block 0: [g0] (prev=[])
-    // Block 1: [g1] (oversized single group stays whole; prev=[g0])
-    // Block 2: [g2] (prev=[g1])
-    // Block 3: [g3] (Scope 1 resets prev=[]!)
+    // Block 0：[g0]（prev=[]）
+    // Block 1：[g1]（超长单个 Group 保持整体不拆；prev=[g0]）
+    // Block 2：[g2]（prev=[g1]）
+    // Block 3：[g3]（切换至 Scope 1 时重置 prev=[]）
     assert_eq!(blocks.len(), 4);
     assert!(blocks[0].previous_context.is_empty());
     assert_eq!(blocks[0].target_groups[0].group_key, "g0");
     assert_eq!(blocks[0].target_groups[0].units.len(), 2);
-    assert!(!blocks[0].target_groups[0].units[0].is_target); // skipped sibling
+    assert!(!blocks[0].target_groups[0].units[0].is_target); // skipped 同组单元
     assert!(blocks[0].target_groups[0].units[1].is_target);
 
     assert_eq!(blocks[1].target_groups[0].group_key, "g1");
@@ -221,7 +221,7 @@ fn taskblock_bin_packing_whole_group_oversized_and_scope_reset() {
     assert_eq!(blocks[3].scope_key, "rpgm:data/Map002.json");
     assert!(blocks[3].previous_context.is_empty());
 
-    // Test --limit=2: stops after g0.body and g1.body
+    // 测试 --limit=2：在 g0.body 与 g1.body 之后截断
     let limited = build_task_blocks(
         &scopes,
         &BatchPlanOptions {
@@ -256,7 +256,7 @@ async fn translate_pipeline_sliding_window_cli_flags_and_review_flags() {
                     };
                     items.push(json!({"unit_id": uid, "translation": tr}));
                 } else {
-                    // Sibling context unit must NOT carry unit_id
+                    // 同组上下文单元不得携带 unit_id
                     assert!(u.get("unit_id").is_none());
                 }
             }
@@ -358,7 +358,7 @@ async fn translate_pipeline_sliding_window_cli_flags_and_review_flags() {
     ];
     db.reextract_ir(project.project_id, &ir, false).unwrap();
 
-    // Patch unit 1 (`g0.speaker`) so it's `patched` (sibling context during initial run)
+    // 预先 patch unit 1（`g0.speaker`）使其处于 `patched` 状态（首次翻译时作为同组上下文）
     db.apply_patches(
         project.project_id,
         &[PatchEntry {
@@ -396,7 +396,7 @@ max_concurrent_requests = 1
     )
     .unwrap();
 
-    // Run with --limit 2: translates g0.body (unit 2) and g1.body (unit 3), skipping patched unit 1 and beyond-limit unit 4
+    // 使用 --limit 2 运行：翻译 g0.body（unit 2）与 g1.body（unit 3），跳过已 patched 的 unit 1 及超出限额的 unit 4
     let out1 = Command::new(att_bin())
         .args([
             "--db",
@@ -423,7 +423,7 @@ max_concurrent_requests = 1
             .unwrap(),
     )
     .unwrap();
-    // g0.speaker is a patched sibling -> no unit_id, has translated_text = "爱丽丝"
+    // g0.speaker 是已 patched 的同组单元 -> 不带 unit_id，且携带 translated_text = "爱丽丝"
     assert!(p0["target_groups"][0]["units"][0].get("unit_id").is_none());
     assert_eq!(
         p0["target_groups"][0]["units"][0]["translated_text"],
@@ -431,7 +431,7 @@ max_concurrent_requests = 1
     );
     assert_eq!(p0["target_groups"][0]["units"][1]["unit_id"], 2);
 
-    // Block 1 (`g1`) has Block 0 (`g0`) in `previous_context` with freshly translated text for unit 2!
+    // Block 1（`g1`）的 `previous_context` 应包含 Block 0（`g0`）及 unit 2 刚译出的译文
     let p1: Value = serde_json::from_str(
         reqs[1].body_json["messages"][1]["content"]
             .as_str()
@@ -450,7 +450,7 @@ max_concurrent_requests = 1
         "测试テスト"
     );
 
-    // Verify review_flags stored in DB for unit 2
+    // 校验 unit 2 的 review_flags 已写入数据库
     let db = Database::open_existing(&db_path).unwrap();
     let scopes = db.load_stored_scopes(1).unwrap();
     assert_eq!(scopes[0].groups[0].units[0].status, UnitStatus::Patched);
@@ -463,7 +463,7 @@ max_concurrent_requests = 1
     assert_eq!(scopes[1].groups[0].units[0].status, UnitStatus::Pending);
     drop(db);
 
-    // Now run with --overwrite-patched (translates remaining Map002 pending unit 4 AND patched unit 1)
+    // 接着使用 --overwrite-patched 运行（翻译剩余的 Map002 pending unit 4 以及 patched unit 1）
     let out2 = Command::new(att_bin())
         .args([
             "--db",
@@ -480,7 +480,7 @@ max_concurrent_requests = 1
     let env2: Value = serde_json::from_str(String::from_utf8(out2.stdout).unwrap().trim()).unwrap();
     assert_eq!(env2["data"]["units_translated"], 2);
 
-    // Verify Map002 request had empty previous_context (reset on Scope switch)
+    // 校验 Map002 请求的 previous_context 为空（切换 Scope 时重置）
     let reqs_all = server.recorded_requests();
     let last_p: Value = serde_json::from_str(
         reqs_all.last().unwrap().body_json["messages"][1]["content"]
@@ -494,9 +494,9 @@ max_concurrent_requests = 1
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tier1_to_tier2_to_tier3_rejected_and_fail_on_rejected_and_retry_rejected() {
-    // 2 Groups in 1 TaskBlock:
-    //   g0: unit 1 ("良い天気")
-    //   g1: unit 2 ("HPが\V[12]回復" -> masked "HPが⟪v1⟫回復"), unit 3 ("ありがとう")
+    // 1 个 TaskBlock 中包含 2 个 Group：
+    //   g0：unit 1（"良い天気"）
+    //   g1：unit 2（"HPが\V[12]回復" -> 掩码为 "HPが⟪v1⟫回復"）、unit 3（"ありがとう"）
     let phase = Arc::new(AtomicUsize::new(0));
     let phase_cl = Arc::clone(&phase);
 
@@ -505,13 +505,13 @@ async fn tier1_to_tier2_to_tier3_rejected_and_fail_on_rejected_and_retry_rejecte
         let mode = phase_cl.load(Ordering::SeqCst);
 
         if mode == 1 {
-            // Retry-rejected phase: return valid translation for unit 2 preserving ⟪v1⟫
+            // retry-rejected 阶段：为 unit 2 返回保留 ⟪v1⟫ 的合法译文
             return MockAction::chat_ok(
                 r#"{"think":"fixed","items":[{"unit_id":2,"translation":"HP恢复了⟪v1⟫"}]}"#,
             );
         }
 
-        // Parse payload JSON (strip optional Diagnostic Feedback section)
+        // 解析负载 JSON（剥离可选的 Diagnostic Feedback 段落）
         let json_part = user_msg
             .split("\n\n## Diagnostic Feedback")
             .next()
@@ -528,30 +528,30 @@ async fn tier1_to_tier2_to_tier3_rejected_and_fail_on_rejected_and_retry_rejecte
         }
 
         if user_msg.contains("## Diagnostic Feedback") {
-            // Tier 1 diagnostic retry: still corrupt placeholder for unit 2 so Tier 2 triggers
+            // Tier 1 诊断重试：仍破坏 unit 2 的占位符以触发 Tier 2
             return MockAction::chat_ok(
                 r#"{"think":"tier1","items":[{"unit_id":1,"translation":"好天气"},{"unit_id":2,"translation":"HP恢复"},{"unit_id":3,"translation":"谢谢"}]}"#,
             );
         }
 
         match target_ids.as_slice() {
-            // Initial block [1, 2, 3]: omit unit 3 to trigger Tier 1 diagnostic retry
+            // 初始批次 [1, 2, 3]：漏掉 unit 3 以触发 Tier 1 诊断重试
             [1, 2, 3] => MockAction::chat_ok(
                 r#"{"think":"init","items":[{"unit_id":1,"translation":"好天气"},{"unit_id":2,"translation":"HP恢复⟪v1⟫"}]}"#,
             ),
-            // Tier 2 left split [1]: succeeds immediately!
+            // Tier 2 左半拆分 [1]：直接成功
             [1] => MockAction::chat_ok(
                 r#"{"think":"left","items":[{"unit_id":1,"translation":"好天气"}]}"#,
             ),
-            // Tier 2 right split [2, 3]: corrupt unit 2 placeholder to force single-unit isolation
+            // Tier 2 右半拆分 [2, 3]：破坏 unit 2 占位符以触发单单元隔离
             [2, 3] => MockAction::chat_ok(
                 r#"{"think":"right","items":[{"unit_id":2,"translation":"HP恢复了⟪v9⟫"},{"unit_id":3,"translation":"谢谢"}]}"#,
             ),
-            // Tier 2 single-unit isolation for unit 2: still drops ⟪v1⟫ and invents ⟪v9⟫ -> Tier 3 rejected!
+            // Tier 2 单单元隔离 unit 2：仍丢失 ⟪v1⟫ 并凭空编造 ⟪v9⟫ -> 落入 Tier 3 rejected
             [2] => MockAction::chat_ok(
                 r#"{"think":"u2","items":[{"unit_id":2,"translation":"HP恢复了⟪v9⟫"}]}"#,
             ),
-            // Tier 2 single-unit isolation for unit 3: succeeds!
+            // Tier 2 单单元隔离 unit 3：成功
             [3] => MockAction::chat_ok(
                 r#"{"think":"u3","items":[{"unit_id":3,"translation":"谢谢"}]}"#,
             ),
@@ -649,7 +649,7 @@ structured_outputs = "strict"
     )
     .unwrap();
 
-    // 1. Default `att translate` returns exit 0 even with 1 rejected unit
+    // 1. 即使存在 1 条 rejected 单元，默认 `att translate` 仍返回退出码 0
     let out = Command::new(att_bin())
         .args([
             "--db",
@@ -668,16 +668,16 @@ structured_outputs = "strict"
     assert_eq!(env["data"]["units_translated"], 2);
     assert_eq!(env["data"]["units_rejected"], 1);
 
-    // Check static prefix stayed byte-identical across initial and Tier 1 diagnostic retry
+    // 校验静态前缀在初次请求与 Tier 1 诊断重试之间保持字节一致
     let reqs = server.recorded_requests();
-    assert_eq!(reqs.len(), 6); // init + tier1 + left + right + u2 + u3
+    assert_eq!(reqs.len(), 6); // 初次请求 + tier1 + 左拆分 + 右拆分 + u2 + u3
     assert_eq!(
         reqs[0].body_json["messages"][0],
         reqs[1].body_json["messages"][0]
     );
     assert_eq!(reqs[1].body_json["messages"].as_array().unwrap().len(), 2);
 
-    // Inspect DB state for unit 2 (`rejected`, `retry_count=1`, structured `error_json`)
+    // 检查数据库中 unit 2 的状态（`rejected`、`retry_count=1`、结构化 `error_json`）
     let db = Database::open_existing(&db_path).unwrap();
     let scopes = db.load_stored_scopes(1).unwrap();
     assert_eq!(scopes[0].groups[0].units[0].status, UnitStatus::Translated);
@@ -693,7 +693,7 @@ structured_outputs = "strict"
     assert_eq!(scopes[0].groups[1].units[1].status, UnitStatus::Translated);
     drop(db);
 
-    // 2. `--fail-on-rejected` returns exit 1 when rejected units exist
+    // 2. 存在 rejected 单元时，`--fail-on-rejected` 返回退出码 1
     let fail_out = Command::new(att_bin())
         .args([
             "--db",
@@ -713,7 +713,7 @@ structured_outputs = "strict"
     assert_eq!(fail_env["exit_code"], 1);
     assert_eq!(fail_env["error"]["code"], "rejected_units_remain");
 
-    // 3. `--retry-rejected` heals unit 2 and clears `error_json`
+    // 3. `--retry-rejected` 修复 unit 2 并清空 `error_json`
     phase.store(1, Ordering::SeqCst);
     let retry_out = Command::new(att_bin())
         .args([
@@ -738,7 +738,7 @@ structured_outputs = "strict"
     assert_eq!(u2_after.error_json, None);
     drop(db);
 
-    // 4. Verify strict 6-table SQLite invariant after translate runs
+    // 4. 校验 translate 执行后仍严格满足 SQLite 6 表不变式
     let raw_conn = Connection::open(&db_path).unwrap();
     let mut stmt = raw_conn
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name ASC")
@@ -842,11 +842,11 @@ async fn sigint_cancellation_commits_completed_blocks_and_marks_run_cancelled() 
     }];
     db.reextract_ir(project.project_id, &ir, false).unwrap();
 
-    // Test cooperative cancellation via execute_cli AND run_translate_with_client
+    // 同时通过 execute_cli 与 run_translate_with_client 测试协作式取消
     let mut prof = make_profile(&server.base_url, 1);
     prof.request_timeout_ms = 10_000;
     let mut cfg = AppConfig::default();
-    cfg.translation.target_task_user_message_characters = 2; // forces 2 separate blocks
+    cfg.translation.target_task_user_message_characters = 2; // 强制拆分为 2 个独立 TaskBlock
     cfg.llm.profiles.insert("primary".to_string(), prof.clone());
 
     let cancel = CancellationToken::new();
@@ -863,7 +863,7 @@ async fn sigint_cancellation_commits_completed_blocks_and_marks_run_cancelled() 
             .expect_err("must return Cancelled");
     assert_eq!(err.exit_code(), EXIT_CANCELLED);
 
-    // Block 0 (unit 1) committed; Block 1 (unit 2) remains pending; run status = cancelled
+    // Block 0（unit 1）已提交；Block 1（unit 2）保持 pending；运行状态为 cancelled
     let scopes = db.load_stored_scopes(project.project_id).unwrap();
     assert_eq!(scopes[0].groups[0].units[0].status, UnitStatus::Translated);
     assert_eq!(
@@ -877,7 +877,7 @@ async fn sigint_cancellation_commits_completed_blocks_and_marks_run_cancelled() 
     assert_eq!(runs[0].stats_json["units_translated"], 1);
     drop(db);
 
-    // Also test execute_cli path with pre-cancelled token for `translate`
+    // 同时测试向 execute_cli 的 `translate` 路径传入已取消令牌
     let cfg_path = tmp.path().join("att.toml");
     std::fs::write(
         &cfg_path,
@@ -1145,7 +1145,7 @@ async fn tier2_binary_split_combines_prev_context_and_left_for_right_window() {
     }];
     db.reextract_ir(project.project_id, &ir, false).unwrap();
 
-    // Budget = 3 puts [g0] (2 chars) in Block 0 and [g1, g2] (2 + 1 = 3 chars) in Block 1
+    // 预算为 3 时，[g0]（2 字符）进入 Block 0，[g1, g2]（2 + 1 = 3 字符）进入 Block 1
     let prof = make_profile(&server.base_url, 1);
     let mut cfg = AppConfig::default();
     cfg.translation.tier1_max_retries = 0;
@@ -1356,11 +1356,11 @@ async fn single_group_multi_unit_tier2_isolation_propagates_sibling_context() {
             .collect();
 
         match target_ids.as_slice() {
-            // Initial block & Tier 1 diagnostic retry: both fail due to duplicate unit_id
+            // 初始批次与 Tier 1 诊断重试：均因重复 unit_id 失败
             [1, 2] => MockAction::chat_ok(
                 r#"{"think":"dup","items":[{"unit_id":1,"translation":"爱丽丝"},{"unit_id":1,"translation":"重复"}]}"#,
             ),
-            // Tier 2 single-unit isolation for unit 1 (`speaker`): unit 2 is non-target context without translation
+            // Tier 2 单单元隔离 unit 1（`speaker`）：unit 2 为无译文的非目标上下文
             [1] => {
                 assert!(units[1].get("unit_id").is_none());
                 assert!(units[1].get("translated_text").is_none());
@@ -1368,7 +1368,7 @@ async fn single_group_multi_unit_tier2_isolation_propagates_sibling_context() {
                     r#"{"think":"u1","items":[{"unit_id":1,"translation":"爱丽丝"}]}"#,
                 )
             }
-            // Tier 2 single-unit isolation for unit 2 (`body`): unit 1 must carry freshly healed translation!
+            // Tier 2 单单元隔离 unit 2（`body`）：unit 1 必须携带刚恢复成功的译文
             [2] => {
                 assert!(units[0].get("unit_id").is_none());
                 assert_eq!(units[0]["role"], "speaker");

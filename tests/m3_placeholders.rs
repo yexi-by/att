@@ -126,7 +126,7 @@ pattern = '<msg>(?<text>.*?)</msg>'
     validate_restored_patch_text(&compiled_mz.spans, &restored)
         .expect("restored LLM output must also pass patch validator");
 
-    // MV does not treat \PX[5] as a built-in control code.
+    // MV 不将 \PX[5] 视为内置控制码
     let compiled_mv = compile_protected_spans_with_context(
         AdapterKind::RpgMaker,
         &unit,
@@ -139,7 +139,7 @@ pattern = '<msg>(?<text>.*?)</msg>'
     .expect("compile mv");
     assert!(compiled_mv.masked_source.contains("\\PX[5]"));
 
-    // format_arity checks (Skills.message1: MV=1 vs MZ=2)
+    // format_arity 校验（Skills.message1：MV=1，MZ=2）
     let skill_unit = make_unit(
         "message1",
         UnitRole::Message,
@@ -170,7 +170,7 @@ pattern = '<msg>(?<text>.*?)</msg>'
     .expect("skill mz");
     assert_eq!(skill_mz.masked_source, "⟪v1⟫ used ⟪v2⟫ and %3!");
 
-    // Jsonl adapter escapes bare ⟪ / ⟫ without running RPG Maker control rules
+    // JSONL 适配器仅转义裸露的 ⟪ / ⟫，不执行 RPG Maker 控制码规则
     let jsonl_unit = make_unit("body", UnitRole::Body, "⟪tag⟫ \\V[1]", json!({}));
     let jsonl_compiled = compile_protected_spans(
         AdapterKind::Jsonl,
@@ -213,7 +213,7 @@ fn compile_protected_spans_rejects_empty_and_overlapping_custom_matches_and_uses
     .expect_err("overlapping custom matches must fail");
     assert_eq!(err2.exit_code(), EXIT_VALIDATION_OR_CONFLICT);
 
-    // unit_ids selector requires matching unit_id
+    // unit_ids 选择器要求匹配对应 unit_id
     let id_rules = PlaceholderRules::parse_toml(
         "version = 2\n[[rule]]\nunit_ids = [42]\npattern = 'SECRET'\n",
     )
@@ -275,22 +275,22 @@ fn validate_and_restore_llm_text_enforces_reserved_namespace_multiset_and_wrappe
         .expect("valid nested");
     assert_eq!(ok, "<b>外<i>内\\V[1]</i></b>");
 
-    // Crossed wrapper nesting
+    // 交叉嵌套的 Wrapper
     let crossed = validate_and_restore_llm_text("", &spans, "⟪w1⟫a⟪w2⟫b⟪/w1⟫c⟪/w2⟫")
         .expect_err("crossed nesting");
     assert_eq!(crossed.error_code, "placeholder_mismatch");
 
-    // Missing opaque token
+    // 缺失 Opaque token
     let missing =
         validate_and_restore_llm_text("", &spans, "⟪w1⟫⟪w2⟫⟪/w2⟫⟪/w1⟫").expect_err("missing v1");
     assert!(missing.missing_tokens.contains(&"⟪v1⟫".to_string()));
 
-    // Extra / forged token
+    // 多余或伪造的 token
     let forged = validate_and_restore_llm_text("", &spans, "⟪w1⟫⟪w2⟫⟪v1⟫⟪v9⟫⟪/w2⟫⟪/w1⟫")
         .expect_err("forged v9");
     assert!(forged.extra_tokens.contains(&"⟪v9⟫".to_string()));
 
-    // Unclosed ⟪ or stray ⟫ even when spans is empty
+    // 即使 spans 为空，也不允许未闭合的 ⟪ 或孤立的 ⟫
     let unclosed = validate_and_restore_llm_text("", &[], "hello ⟪v1 world").expect_err("unclosed");
     assert!(unclosed.extra_tokens.contains(&"⟪".to_string()));
 
@@ -300,7 +300,7 @@ fn validate_and_restore_llm_text_enforces_reserved_namespace_multiset_and_wrappe
 
 #[test]
 fn validate_restored_patch_text_handles_wrapper_and_opaque_with_identical_literal() {
-    // Symmetric wrapper `*...*` + non-overlapping opaque `*`
+    // 对称 Wrapper `*...*` 与不重叠的 Opaque `*`
     let sym_rules = PlaceholderRules::parse_toml(
         r#"
 version = 2
@@ -335,7 +335,7 @@ pattern = '\*(?=b)'
     assert!(validate_restored_patch_text(&sym_compiled.spans, "*你好*").is_err());
     assert!(validate_restored_patch_text(&sym_compiled.spans, "*你好* *乙*").is_err());
 
-    // Asymmetric wrapper `<tag>...</tag>` + non-overlapping opaque `<tag>`
+    // 非对称 Wrapper `<tag>...</tag>` 与不重叠的 Opaque `<tag>`
     let asym_rules = PlaceholderRules::parse_toml(
         r#"
 version = 2
@@ -370,7 +370,7 @@ pattern = '<tag>(?=b)'
     assert!(validate_restored_patch_text(&asym_compiled.spans, "<tag>你好</tag>").is_err());
     assert!(validate_restored_patch_text(&asym_compiled.spans, "</tag> <tag>你好<tag>").is_err());
 
-    // Combined with an extra wrapper to enforce nesting rejection alongside shared opaque literal
+    // 叠加额外 Wrapper，验证共享 Opaque 字面量时仍能拒绝非法嵌套
     let mut asym_with_bold = asym_compiled.spans.clone();
     asym_with_bold.push(ProtectedSpan::Wrapper {
         open_token: "⟪w2⟫".into(),
@@ -383,7 +383,7 @@ pattern = '<tag>(?=b)'
     assert!(validate_restored_patch_text(&asym_with_bold, "<tag><b>你好</b></tag> <tag>").is_ok());
     assert!(validate_restored_patch_text(&asym_with_bold, "<tag><b>你好</tag></b> <tag>").is_err());
 
-    // Opaque sharing the close delimiter `</tag>`
+    // 与闭合定界符 `</tag>` 共享字面量的 Opaque
     let shared_close_spans = vec![
         ProtectedSpan::Wrapper {
             open_token: "⟪w1⟫".into(),

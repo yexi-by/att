@@ -13,8 +13,8 @@ pub use terms::{
 use crate::ir::ProtectedSpan;
 use terms::extract_target_natural_from_spans;
 
-/// Admit a unit's source text by stripping declared `ProtectedSpan`s into `OpaqueBoundary`
-/// markers before running `admit_source_text`.
+/// 在调用 `admit_source_text` 前，将已声明的 `ProtectedSpan` 剥离为
+/// `OpaqueBoundary` 标记，再对单元原文执行翻译准入判定。
 pub fn admit_unit_source(
     source_lang: &str,
     source_text: &str,
@@ -25,9 +25,8 @@ pub fn admit_unit_source(
     admit_source_text(source_lang, &natural, cfg)
 }
 
-/// Review a unit's restored target translation by stripping declared `ProtectedSpan`s
-/// from both `source_text` and `target_text` into `OpaqueBoundary` markers before running
-/// `review_translation`.
+/// 在调用 `review_translation` 前，将 `source_text` 与 `target_text` 中已声明的
+/// `ProtectedSpan` 剥离为 `OpaqueBoundary` 标记，再对单元还原译文执行质量审校。
 pub fn review_unit_translation(
     source_lang: &str,
     target_lang: &str,

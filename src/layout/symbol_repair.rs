@@ -12,8 +12,8 @@ use crate::ir::ProtectedSpan;
 
 const MAX_LCS_MATRIX_CELLS: usize = 4_000_000;
 
-/// Idempotent punctuation & paired-delimiter repair guided by source text.
-/// Preserves valid localized punctuation and never mutates placeholders or control codes.
+/// 以原文为基准的幂等标点与配对符号修复。
+/// 保留合法的本地化标点，且绝不改动占位符或控制码。
 pub fn repair_symbols(
     source_text: &str,
     translated_text: &str,
@@ -50,7 +50,7 @@ pub fn repair_symbols(
         return translated_text.to_string();
     }
 
-    // Verify idempotency
+    // 校验幂等性
     let repaired_symbols = collect_symbols(&repaired_segments, &classifier);
     let Some(second) = build_plan(&source_symbols.occurrences, &repaired_symbols.occurrences)
     else {
@@ -653,8 +653,8 @@ fn assign_structural_topology(occurrences: &mut [SymbolOccurrence]) {
         }
     }
 
-    // Invariant A: post-order validation — a pair remains well-formed only if every
-    // same-kind occurrence strictly inside it is also well-formed.
+    // 不变量 A：后序校验——仅当一对定界符严格内部的所有同类符号
+    // 均合法配对时，该配对才保持合法状态。
     for (open_idx, close_idx, kind) in closed_pairs {
         if !occurrences[open_idx].well_formed_pair {
             continue;

@@ -289,10 +289,10 @@ pub fn load_or_update_translation_resources(
     Ok((terms, cards))
 }
 
-/// Extract `allowed_terms` for `language::review_unit_translation`, keeping only target
-/// strings that contain at least one letter outside the target language's primary script.
-/// Pure target-script entries (e.g. pure Han for `zh-Hans`) are excluded so they still
-/// count toward target script presence in mixed expressions like `"爱丽丝 Go"`.
+/// 为 `language::review_unit_translation` 提取 `allowed_terms`，仅保留包含至少一个
+/// 非目标语言主文字体系字母的目标词条。
+/// 纯目标文字体系词条（例如 `zh-Hans` 下的纯汉字）会被排除，以便在 `"爱丽丝 Go"`
+/// 这类混合表达中仍计入目标文字体系存在性。
 pub fn build_allowed_terms(
     target_lang: &str,
     terms: &TermsFile,

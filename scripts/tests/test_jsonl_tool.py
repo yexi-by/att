@@ -1,4 +1,4 @@
-"""Unit tests for scripts/jsonl_tool.py."""
+"""scripts/jsonl_tool.py 单元测试。"""
 
 from __future__ import annotations
 

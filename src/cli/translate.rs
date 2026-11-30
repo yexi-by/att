@@ -11,31 +11,31 @@ use crate::kernel::TranslateOptions;
 
 #[derive(Debug, Args)]
 pub struct TranslateArgs {
-    /// LLM profile id from att.toml
+    /// att.toml 中的 LLM 配置档 ID
     #[arg(long)]
     pub profile: Option<String>,
 
-    /// Path to terms.json
+    /// terms.json 路径
     #[arg(long)]
     pub terms: Option<PathBuf>,
 
-    /// Path to character-cards.json
+    /// character-cards.json 路径
     #[arg(long)]
     pub cards: Option<PathBuf>,
 
-    /// Retry units currently in rejected status
+    /// 重试当前处于 rejected 状态的单元
     #[arg(long)]
     pub retry_rejected: bool,
 
-    /// Allow overwriting manually patched units
+    /// 允许覆盖手动修补（patched）的单元
     #[arg(long)]
     pub overwrite_patched: bool,
 
-    /// Maximum number of units to translate in this run
+    /// 本次运行最多翻译的单元数
     #[arg(long)]
     pub limit: Option<usize>,
 
-    /// Exit with code 1 if any unit ends in rejected status
+    /// 若存在最终处于 rejected 状态的单元则以退出码 1 结束
     #[arg(long)]
     pub fail_on_rejected: bool,
 }

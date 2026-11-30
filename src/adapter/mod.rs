@@ -178,8 +178,8 @@ fn resolve_target_path(target_root: &Path) -> AttResult<PathBuf> {
                             ),
                         ));
                     }
-                    // Canonicalize existing directory / symlink prefixes on disk so
-                    // symlink targets and subsequent `..` segments are resolved accurately.
+                    // 规范化磁盘上已存在的目录或符号链接前缀，
+                    // 以确保符号链接目标及后续的 `..` 路径段被准确解析。
                     if current.exists() {
                         if current.is_file() {
                             return Err(AttError::validation(
@@ -192,7 +192,7 @@ fn resolve_target_path(target_root: &Path) -> AttResult<PathBuf> {
                         }
                         current = fs::canonicalize(&current)?;
                     } else if idx + 1 == comps.len() {
-                        // Broken symlink at final path
+                        // 末级路径为失效符号链接
                         return Err(AttError::validation(
                             "invalid_target_root",
                             format!(

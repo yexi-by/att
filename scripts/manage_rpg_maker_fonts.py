@@ -1,4 +1,4 @@
-"""Stateless RPG Maker MV/MZ font inspector, applier, and drift-safe restorer."""
+"""RPG Maker MV/MZ 无状态字体检查、替换与防漂移还原工具。"""
 
 from __future__ import annotations
 
@@ -67,7 +67,7 @@ _FONT_LOAD_NAME_KEY_MAP: tuple[tuple[str, str], ...] = (
 
 
 class CliError(Exception):
-    """Structured CLI error mapped to an explicit exit code."""
+    """映射到显式退出码的结构化 CLI 错误。"""
 
     def __init__(
         self,
@@ -133,18 +133,18 @@ def _sha256_bytes(data: bytes) -> str:
 
 
 def _reject_json_constant(constant: str) -> NoReturn:
-    raise ValueError(f"Non-standard JSON constant `{constant}` is forbidden")
+    raise ValueError(f"禁止使用非标准 JSON 常量 `{constant}`")
 
 
 def _parse_json_bytes(raw: bytes, *, context: str) -> Any:
     try:
         text = raw.decode("utf-8-sig")
     except UnicodeDecodeError as err:
-        raise CliError(EXIT_VALIDATION, "invalid_utf8", f"`{context}` is not valid UTF-8: {err}") from err
+        raise CliError(EXIT_VALIDATION, "invalid_utf8", f"`{context}` 不是有效的 UTF-8 编码: {err}") from err
     try:
         return json.loads(text, parse_constant=_reject_json_constant)
     except ValueError as err:
-        raise CliError(EXIT_VALIDATION, "invalid_json", f"`{context}` is not valid JSON: {err}") from err
+        raise CliError(EXIT_VALIDATION, "invalid_json", f"`{context}` 不是有效的 JSON: {err}") from err
 
 
 def _as_json_dict(value: Any) -> JsonDict | None:
@@ -166,7 +166,7 @@ def _ensure_within(path: Path, root: Path, *, label: str) -> Path:
         raise CliError(
             EXIT_VALIDATION,
             "path_escapes_root",
-            f"{label} escapes game root `{resolved_root}`: {resolved_path}",
+            f"{label} 超出根目录 `{resolved_root}` 范围: {resolved_path}",
         )
     return resolved_path
 
@@ -182,7 +182,7 @@ def _resolve_html_asset(entry_dir: Path, game_root: Path, raw_ref: str) -> Path 
     if not rel_part:
         return None
     candidate = entry_dir / Path(rel_part)
-    resolved = _ensure_within(candidate, game_root, label=f"HTML asset `{raw_ref}`")
+    resolved = _ensure_within(candidate, game_root, label=f"HTML 资源 `{raw_ref}`")
     return resolved if resolved.is_file() else None
 
 
@@ -220,13 +220,13 @@ def _parse_html_assets(html_path: Path, game_root: Path) -> tuple[tuple[Path, ..
 
 
 def discover_game_layout(game_dir: Path) -> GameLayout:
-    """Discover MV/MZ content root, flavor, package.json, and HTML entry."""
+    """探测 RPG Maker MV/MZ 内容根目录、引擎变体、package.json 及 HTML 入口。"""
 
     if not game_dir.exists() or not game_dir.is_dir():
         raise CliError(
             EXIT_VALIDATION,
             "invalid_game_dir",
-            f"`--game-dir` is not an existing directory: {game_dir}",
+            f"`--game-dir` 不是已存在的目录: {game_dir}",
         )
 
     game_root = game_dir.resolve(strict=True)
@@ -244,7 +244,7 @@ def discover_game_layout(game_dir: Path) -> GameLayout:
         system_bytes = root_system.read_bytes()
         system_obj = _as_json_dict(_parse_json_bytes(system_bytes, context=str(root_system)))
         if system_obj is None:
-            raise CliError(EXIT_VALIDATION, "invalid_system_json", f"`{root_system}` must be a JSON object")
+            raise CliError(EXIT_VALIDATION, "invalid_system_json", f"`{root_system}` 必须是 JSON 对象")
         advanced = _as_json_dict(system_obj.get("advanced"))
         is_mz = (content_root / "js" / "rmmz_core.js").is_file() or (
             advanced is not None and "mainFontFilename" in advanced
@@ -254,10 +254,10 @@ def discover_game_layout(game_dir: Path) -> GameLayout:
         raise CliError(
             EXIT_VALIDATION,
             "not_rpg_maker_game",
-            f"Neither `www/data/System.json` nor `data/System.json` exists under `{game_dir}`",
+            f"`{game_dir}` 下既不存在 `www/data/System.json`, 也不存在 `data/System.json`",
         )
 
-    # Verify System.json is valid JSON for MV too.
+    # 对 MV 同样校验 System.json 是否为合法 JSON。
     if flavor == "mv":
         system_obj = _as_json_dict(
             _parse_json_bytes(system_bytes, context=str(content_root / "data" / "System.json"))
@@ -266,7 +266,7 @@ def discover_game_layout(game_dir: Path) -> GameLayout:
             raise CliError(
                 EXIT_VALIDATION,
                 "invalid_system_json",
-                f"`{content_root / 'data' / 'System.json'}` must be a JSON object",
+                f"`{content_root / 'data' / 'System.json'}` 必须是 JSON 对象",
             )
 
     pkg_candidates: list[Path] = [game_root / "package.json"]
@@ -281,7 +281,7 @@ def discover_game_layout(game_dir: Path) -> GameLayout:
         _ensure_within(pkg_path, game_root, label="package.json")
         pkg_data = _as_json_dict(_parse_json_bytes(pkg_path.read_bytes(), context=str(pkg_path)))
         if pkg_data is None:
-            raise CliError(EXIT_VALIDATION, "invalid_package_json", f"`{pkg_path}` must be a JSON object")
+            raise CliError(EXIT_VALIDATION, "invalid_package_json", f"`{pkg_path}` 必须是 JSON 对象")
         if selected_pkg is None:
             selected_pkg = pkg_path
         main_raw = pkg_data.get("main")
@@ -291,11 +291,11 @@ def discover_game_layout(game_dir: Path) -> GameLayout:
                 raise CliError(
                     EXIT_VALIDATION,
                     "invalid_package_main",
-                    f"`{pkg_path}` main entry cannot be a remote URL: {main_raw}",
+                    f"`{pkg_path}` 的 main 入口不能为远程 URL: {main_raw}",
                 )
             rel_main = unquote(parsed.path)
             candidate_html = pkg_path.parent / Path(rel_main)
-            resolved_html = _ensure_within(candidate_html, game_root, label="package.json main")
+            resolved_html = _ensure_within(candidate_html, game_root, label="package.json 的 main 入口")
             if resolved_html.is_file():
                 selected_pkg = pkg_path
                 main_html = resolved_html
@@ -324,13 +324,13 @@ def discover_game_layout(game_dir: Path) -> GameLayout:
 
 def _u16(data: bytes, offset: int) -> int:
     if offset < 0 or offset + 2 > len(data):
-        raise CliError(EXIT_VALIDATION, "invalid_font_table", "Font table offset out of bounds (u16)")
+        raise CliError(EXIT_VALIDATION, "invalid_font_table", "字体表偏移越界 (u16)")
     return int(struct.unpack_from(">H", data, offset)[0])
 
 
 def _u32(data: bytes, offset: int) -> int:
     if offset < 0 or offset + 4 > len(data):
-        raise CliError(EXIT_VALIDATION, "invalid_font_table", "Font table offset out of bounds (u32)")
+        raise CliError(EXIT_VALIDATION, "invalid_font_table", "字体表偏移越界 (u32)")
     return int(struct.unpack_from(">I", data, offset)[0])
 
 
@@ -338,14 +338,14 @@ def _parse_cmap_format_4(data: bytes, offset: int) -> set[int]:
     length = _u16(data, offset + 2)
     end = offset + length
     if length < 16 or end > len(data):
-        raise CliError(EXIT_VALIDATION, "invalid_cmap_format_4", "Invalid cmap format 4 subtable length")
+        raise CliError(EXIT_VALIDATION, "invalid_cmap_format_4", "cmap format 4 子表长度无效")
     seg_count = _u16(data, offset + 6) // 2
     end_codes = offset + 14
     start_codes = end_codes + 2 * seg_count + 2
     deltas = start_codes + 2 * seg_count
     ranges = deltas + 2 * seg_count
     if ranges + 2 * seg_count > end:
-        raise CliError(EXIT_VALIDATION, "invalid_cmap_format_4", "Truncated cmap format 4 segment arrays")
+        raise CliError(EXIT_VALIDATION, "invalid_cmap_format_4", "cmap format 4 分段数组被截断")
 
     codepoints: set[int] = set()
     for idx in range(seg_count):
@@ -355,7 +355,7 @@ def _parse_cmap_format_4(data: bytes, offset: int) -> set[int]:
         range_pos = ranges + 2 * idx
         range_offset = _u16(data, range_pos)
         if seg_start > seg_end:
-            raise CliError(EXIT_VALIDATION, "invalid_cmap_format_4", "Reversed cmap format 4 segment range")
+            raise CliError(EXIT_VALIDATION, "invalid_cmap_format_4", "cmap format 4 分段起止范围倒置")
         for cp in range(seg_start, seg_end + 1):
             if cp == 0xFFFF:
                 continue
@@ -367,7 +367,7 @@ def _parse_cmap_format_4(data: bytes, offset: int) -> set[int]:
                     raise CliError(
                         EXIT_VALIDATION,
                         "invalid_cmap_format_4",
-                        "cmap format 4 glyphIdArray offset out of bounds",
+                        "cmap format 4 的 glyphIdArray 偏移越界",
                     )
                 glyph = _u16(data, glyph_pos)
                 if glyph:
@@ -382,7 +382,7 @@ def _parse_cmap_format_12_or_13(data: bytes, offset: int, fmt: int) -> set[int]:
     end = offset + length
     groups = _u32(data, offset + 12)
     if length < 16 or offset + 16 + groups * 12 > end or end > len(data):
-        raise CliError(EXIT_VALIDATION, f"invalid_cmap_format_{fmt}", f"Invalid cmap format {fmt} length")
+        raise CliError(EXIT_VALIDATION, f"invalid_cmap_format_{fmt}", f"cmap format {fmt} 子表长度无效")
     codepoints: set[int] = set()
     for idx in range(groups):
         pos = offset + 16 + idx * 12
@@ -393,7 +393,7 @@ def _parse_cmap_format_12_or_13(data: bytes, offset: int, fmt: int) -> set[int]:
             raise CliError(
                 EXIT_VALIDATION,
                 f"invalid_cmap_format_{fmt}",
-                f"Invalid cmap format {fmt} codepoint range",
+                f"cmap format {fmt} 码点范围无效",
             )
         if fmt == 13 and glyph == 0:
             continue
@@ -431,26 +431,26 @@ def _collect_text_characters(text: str) -> tuple[str, str]:
 
 
 def inspect_sfnt_font(font_path: Path, *, extra_text: str = "") -> FontCmapReport:
-    """Parse SFNT cmap format 4/12/13 and check Simplified Chinese coverage."""
+    """解析 SFNT 的 cmap format 4/12/13 子表并检查简体中文基准覆盖度。"""
 
     if not font_path.exists() or not font_path.is_file():
-        raise CliError(EXIT_VALIDATION, "font_not_found", f"Font file does not exist: {font_path}")
+        raise CliError(EXIT_VALIDATION, "font_not_found", f"字体文件不存在: {font_path}")
     try:
         data = font_path.read_bytes()
     except OSError as err:
-        raise CliError(EXIT_FATAL, "io_read_error", f"Failed to read font `{font_path}`: {err}") from err
+        raise CliError(EXIT_FATAL, "io_read_error", f"读取字体 `{font_path}` 失败: {err}") from err
 
     if data[:4] == b"ttcf":
         raise CliError(
             EXIT_VALIDATION,
             "ttc_collection_unsupported",
-            f"TTC/OTC font collections are not supported; provide a single .ttf or .otf file: {font_path}",
+            f"不支持 TTC/OTC 字体集合; 请提供单个 .ttf 或 .otf 字体文件: {font_path}",
         )
     if len(data) < 12 or data[:4] not in _SFNT_MAGICS:
         raise CliError(
             EXIT_VALIDATION,
             "invalid_sfnt_font",
-            f"Not a recognized single SFNT (.ttf/.otf) font file: {font_path}",
+            f"无法识别为单个 SFNT (.ttf/.otf) 字体文件: {font_path}",
         )
 
     sfnt_tag = data[:4].decode("latin-1")
@@ -460,16 +460,14 @@ def inspect_sfnt_font(font_path: Path, *, extra_text: str = "") -> FontCmapRepor
     for idx in range(num_tables):
         pos = 12 + idx * 16
         if pos + 16 > len(data):
-            raise CliError(EXIT_VALIDATION, "invalid_sfnt_font", "Truncated SFNT table directory")
+            raise CliError(EXIT_VALIDATION, "invalid_sfnt_font", "SFNT 表目录被截断")
         if data[pos : pos + 4] == b"cmap":
             cmap_offset = _u32(data, pos + 8)
             cmap_length = _u32(data, pos + 12)
             break
 
     if cmap_offset is None or cmap_length is None or cmap_offset + cmap_length > len(data):
-        raise CliError(
-            EXIT_VALIDATION, "missing_cmap_table", f"Font `{font_path}` lacks a valid `cmap` table"
-        )
+        raise CliError(EXIT_VALIDATION, "missing_cmap_table", f"字体 `{font_path}` 缺少有效的 `cmap` 表")
 
     encoding_count = _u16(data, cmap_offset + 2)
     subtables: set[int] = set()
@@ -496,7 +494,7 @@ def inspect_sfnt_font(font_path: Path, *, extra_text: str = "") -> FontCmapRepor
         raise CliError(
             EXIT_VALIDATION,
             "no_unicode_cmap",
-            f"Font `{font_path}` has no readable Unicode cmap format 4/12/13 subtable",
+            f"字体 `{font_path}` 不包含可读的 Unicode cmap format 4/12/13 子表",
         )
 
     checked_base, _ = _collect_text_characters(_BASELINE_CHARACTERS)
@@ -517,7 +515,7 @@ def inspect_sfnt_font(font_path: Path, *, extra_text: str = "") -> FontCmapRepor
 
 
 def _strip_css_comments_preserving_length(css: str) -> str:
-    """Replace /* ... */ comments with spaces while keeping character offsets identical."""
+    """将 /* ... */ 注释替换为空格, 同时保持各字符偏移量不变。"""
 
     chars = list(css)
     n = len(chars)
@@ -556,7 +554,7 @@ def _strip_css_comments_preserving_length(css: str) -> str:
 
 
 def _find_font_face_blocks(masked_css: str) -> list[tuple[int, int]]:
-    """Find (body_start, body_end) spans for @font-face { ... } blocks in comment-masked CSS."""
+    """在已屏蔽注释的 CSS 文本中查找所有 @font-face { ... } 块的 (body_start, body_end) 区间。"""
 
     blocks: list[tuple[int, int]] = []
     for match in re.finditer(r"(?is)@font-face\s*\{", masked_css):
@@ -800,7 +798,7 @@ def _read_plugins_js(plugins_js_path: Path) -> tuple[str, list[JsonDict], str]:
         raise CliError(
             EXIT_VALIDATION,
             "invalid_utf8",
-            f"`{plugins_js_path}` is not valid UTF-8: {err}",
+            f"`{plugins_js_path}` 不是有效的 UTF-8 编码: {err}",
         ) from err
 
     after_ident = _find_var_plugins_decl(raw)
@@ -808,21 +806,21 @@ def _read_plugins_js(plugins_js_path: Path) -> tuple[str, list[JsonDict], str]:
         raise CliError(
             EXIT_VALIDATION,
             "invalid_plugins_js",
-            f"Could not parse `$plugins` array in `{plugins_js_path}`",
+            f"无法解析 `{plugins_js_path}` 中的 `$plugins` 数组",
         )
     eq_pos = _skip_js_trivia(raw, after_ident)
     if eq_pos >= len(raw) or raw[eq_pos] != "=":
         raise CliError(
             EXIT_VALIDATION,
             "invalid_plugins_js",
-            f"Could not parse `$plugins` array in `{plugins_js_path}`",
+            f"无法解析 `{plugins_js_path}` 中的 `$plugins` 数组",
         )
     arr_start = _skip_js_trivia(raw, eq_pos + 1)
     if arr_start >= len(raw) or raw[arr_start] != "[":
         raise CliError(
             EXIT_VALIDATION,
             "invalid_plugins_js",
-            f"Could not parse `$plugins` array in `{plugins_js_path}`",
+            f"无法解析 `{plugins_js_path}` 中的 `$plugins` 数组",
         )
 
     depth = 0
@@ -856,7 +854,7 @@ def _read_plugins_js(plugins_js_path: Path) -> tuple[str, list[JsonDict], str]:
         raise CliError(
             EXIT_VALIDATION,
             "invalid_plugins_js",
-            f"Could not parse `$plugins` array in `{plugins_js_path}`",
+            f"无法解析 `{plugins_js_path}` 中的 `$plugins` 数组",
         )
 
     leading = raw[:arr_start]
@@ -868,13 +866,13 @@ def _read_plugins_js(plugins_js_path: Path) -> tuple[str, list[JsonDict], str]:
         raise CliError(
             EXIT_VALIDATION,
             "invalid_plugins_js",
-            f"Invalid JSON inside `{plugins_js_path}`: {err}",
+            f"`{plugins_js_path}` 中包含无效的 JSON: {err}",
         ) from err
     if parsed is None:
         raise CliError(
             EXIT_VALIDATION,
             "invalid_plugins_js",
-            f"`$plugins` in `{plugins_js_path}` is not a list",
+            f"`{plugins_js_path}` 中的 `$plugins` 不是数组",
         )
     entries: list[JsonDict] = []
     for item in parsed:
@@ -980,7 +978,7 @@ def _resolve_preset_path(preset: str) -> Path:
         raise CliError(
             EXIT_VALIDATION,
             "unknown_preset",
-            f"Unknown preset `{preset}`; expected one of: {', '.join(_PRESET_FILENAMES)}",
+            f"未知的预设字体 `{preset}`; 可选值: {', '.join(_PRESET_FILENAMES)}",
         )
     repo_root = Path(__file__).resolve().parents[1]
     font_path = repo_root / "assets" / "fonts" / filename
@@ -988,7 +986,7 @@ def _resolve_preset_path(preset: str) -> Path:
         raise CliError(
             EXIT_FATAL,
             "preset_asset_missing",
-            f"Bundled preset font `{preset}` not found at `{font_path}`",
+            f"未在 `{font_path}` 找到内置预设字体 `{preset}`",
         )
     return font_path
 
@@ -1102,7 +1100,7 @@ def inspect_game_fonts(
         target_font_report["supported_formats"] = list(cmap_report.supported_formats)
         if not cmap_report.coverage_ok:
             missing_n = len(cmap_report.missing_characters)
-            warnings.append(f"Target font `{font_path.name}` is missing {missing_n} baseline characters")
+            warnings.append(f"目标字体 `{font_path.name}` 缺少 {missing_n} 个基准字符")
 
     data: JsonDict = {
         "game_root": str(layout.game_root),
@@ -1255,7 +1253,7 @@ def apply_font(
     warnings: list[str] = []
     if not cmap_report.coverage_ok:
         missing_n = len(cmap_report.missing_characters)
-        warnings.append(f"Target font `{selected_font.name}` is missing {missing_n} baseline characters")
+        warnings.append(f"目标字体 `{selected_font.name}` 缺少 {missing_n} 个基准字符")
 
     raw_backup_dir = backup_dir if backup_dir is not None else layout.game_root / ".att-font-backup"
     effective_backup_dir = raw_backup_dir.resolve(strict=False)
@@ -1268,13 +1266,12 @@ def apply_font(
             raise CliError(
                 EXIT_VALIDATION,
                 "unrestored_backup_exists",
-                f"Backup directory `{effective_backup_dir}` already contains an un-restored backup; "
-                "restore it or choose a different --backup-dir",
+                f"备份目录 `{effective_backup_dir}` 已存在未还原的备份; 请先执行还原或指定其他 --backup-dir",
             )
 
     mutations, references, number_font_preserved = _plan_mutations(layout, target_font=selected_font)
     if number_font_preserved:
-        warnings.append("MZ `advanced.numberFontFilename` differs from `mainFontFilename` and was preserved")
+        warnings.append("MZ 的 `advanced.numberFontFilename` 与 `mainFontFilename` 不同, 已保留原设置")
 
     planned_files = [
         {
@@ -1371,7 +1368,7 @@ def apply_font(
             )
         if isinstance(err, KeyboardInterrupt):
             raise
-        raise CliError(EXIT_FATAL, "apply_failed", f"Failed while applying font mutations: {err}") from err
+        raise CliError(EXIT_FATAL, "apply_failed", f"应用字体变更时失败: {err}") from err
 
     return result_data, warnings
 
@@ -1385,7 +1382,7 @@ def restore_font(*, game_dir: Path, backup_dir: Path | None) -> tuple[JsonDict, 
         raise CliError(
             EXIT_VALIDATION,
             "backup_manifest_missing",
-            f"Backup manifest does not exist: {manifest_path}",
+            f"备份清单不存在: {manifest_path}",
         )
 
     manifest_obj = _as_json_dict(_parse_json_bytes(manifest_path.read_bytes(), context=str(manifest_path)))
@@ -1393,14 +1390,14 @@ def restore_font(*, game_dir: Path, backup_dir: Path | None) -> tuple[JsonDict, 
         raise CliError(
             EXIT_VALIDATION,
             "invalid_backup_manifest",
-            f"Invalid backup manifest: {manifest_path}",
+            f"备份清单无效: {manifest_path}",
         )
 
     if manifest_obj.get("status") != "applied":
         raise CliError(
             EXIT_VALIDATION,
             "backup_not_restorable",
-            f"Backup manifest status is `{manifest_obj.get('status')}`, expected `applied`",
+            f"备份清单状态为 `{manifest_obj.get('status')}`, 预期为 `applied`",
         )
 
     recorded_root = manifest_obj.get("game_root")
@@ -1408,35 +1405,35 @@ def restore_font(*, game_dir: Path, backup_dir: Path | None) -> tuple[JsonDict, 
         raise CliError(
             EXIT_VALIDATION,
             "backup_game_mismatch",
-            f"Backup manifest belongs to `{recorded_root}`, not `{layout.game_root}`",
+            f"备份清单属于 `{recorded_root}`, 与当前游戏目录 `{layout.game_root}` 不匹配",
         )
 
     entries_raw = _as_json_list(manifest_obj.get("entries"))
     if entries_raw is None:
-        raise CliError(EXIT_VALIDATION, "invalid_backup_manifest", "Manifest `entries` must be a list")
+        raise CliError(EXIT_VALIDATION, "invalid_backup_manifest", "备份清单的 `entries` 必须是数组")
 
-    # Drift detection before modifying anything.
+    # 修改任何文件前先执行漂移检测。
     resolved_entries: list[tuple[Path, bool, bytes | None, str]] = []
     drifts: list[str] = []
     for raw_entry in entries_raw:
         entry = _as_json_dict(raw_entry)
         if entry is None:
-            raise CliError(EXIT_VALIDATION, "invalid_backup_manifest", "Manifest entry must be a JSON object")
+            raise CliError(EXIT_VALIDATION, "invalid_backup_manifest", "备份清单条目必须是 JSON 对象")
         rel_path = entry.get("relative_path")
         created = entry.get("created")
         before_file = entry.get("before_file")
         before_sha = entry.get("before_sha256")
         after_sha = entry.get("after_sha256")
         if not isinstance(rel_path, str) or not isinstance(created, bool) or not isinstance(after_sha, str):
-            raise CliError(EXIT_VALIDATION, "invalid_backup_manifest", "Malformed manifest entry fields")
+            raise CliError(EXIT_VALIDATION, "invalid_backup_manifest", "备份清单条目字段格式无效")
 
-        target = _ensure_within(layout.game_root / Path(rel_path), layout.game_root, label="restore target")
+        target = _ensure_within(layout.game_root / Path(rel_path), layout.game_root, label="还原目标")
         if not target.is_file():
-            drifts.append(f"{rel_path}: missing on disk")
+            drifts.append(f"{rel_path}: 磁盘上文件缺失")
             continue
         current_sha = _sha256_bytes(target.read_bytes())
         if current_sha != after_sha:
-            drifts.append(f"{rel_path}: expected sha256 {after_sha}, found {current_sha}")
+            drifts.append(f"{rel_path}: 预期 SHA-256 为 {after_sha}, 实际为 {current_sha}")
             continue
 
         before_bytes: bytes | None = None
@@ -1445,25 +1442,25 @@ def restore_font(*, game_dir: Path, backup_dir: Path | None) -> tuple[JsonDict, 
                 raise CliError(
                     EXIT_VALIDATION,
                     "invalid_backup_manifest",
-                    f"Missing before metadata for {rel_path}",
+                    f"{rel_path} 缺少变更前的备份元数据",
                 )
             backup_file_path = _ensure_within(
                 effective_backup_dir / Path(before_file),
                 effective_backup_dir,
-                label="backup file",
+                label="备份文件",
             )
             if not backup_file_path.is_file():
                 raise CliError(
                     EXIT_VALIDATION,
                     "backup_file_missing",
-                    f"Backup payload missing: {backup_file_path}",
+                    f"备份数据文件缺失: {backup_file_path}",
                 )
             before_bytes = backup_file_path.read_bytes()
             if _sha256_bytes(before_bytes) != before_sha:
                 raise CliError(
                     EXIT_VALIDATION,
                     "backup_corrupted",
-                    f"Backup payload SHA-256 mismatch for {before_file}",
+                    f"备份数据文件 {before_file} 的 SHA-256 校验不匹配",
                 )
 
         resolved_entries.append((target, created, before_bytes, rel_path))
@@ -1472,7 +1469,7 @@ def restore_font(*, game_dir: Path, backup_dir: Path | None) -> tuple[JsonDict, 
         raise CliError(
             EXIT_VALIDATION,
             "restore_drift_detected",
-            "Refusing to restore because files on disk changed after apply",
+            "磁盘文件在应用字体后已被修改, 拒绝执行还原",
             details={"drifts": drifts},
         )
 
@@ -1532,45 +1529,45 @@ def _detect_command_from_argv(argv: Sequence[str]) -> str:
 def _build_parser() -> _JsonAwareArgumentParser:
     parser = _JsonAwareArgumentParser(
         prog="manage_rpg_maker_fonts.py",
-        description="Stateless RPG Maker MV/MZ font inspector, applier, and restorer.",
+        description="无状态 RPG Maker MV/MZ 字体检查、替换与还原工具。",
     )
     subparsers = parser.add_subparsers(dest="command", required=True, parser_class=_JsonAwareArgumentParser)
 
-    inspect_p = subparsers.add_parser("inspect", help="Inspect game font setup and optional font cmap")
-    inspect_p.add_argument("--game-dir", required=True, help="Path to RPG Maker MV/MZ game directory")
+    inspect_p = subparsers.add_parser("inspect", help="检查游戏字体配置并可选校验目标字体 cmap 覆盖度")
+    inspect_p.add_argument("--game-dir", required=True, help="RPG Maker MV/MZ 游戏目录路径")
     inspect_p.add_argument(
         "--font",
         default=None,
-        help="Optional .ttf/.otf font file to verify cmap coverage",
+        help="可选的 .ttf/.otf 字体文件路径, 用于校验 cmap 字符覆盖度",
     )
-    inspect_p.add_argument("--json", action="store_true", help="Emit machine-readable JSON to stdout")
+    inspect_p.add_argument("--json", action="store_true", help="向标准输出打印机器可读的 JSON 结果")
 
-    apply_p = subparsers.add_parser("apply", help="Safely apply a replacement font with reversible backup")
-    apply_p.add_argument("--game-dir", required=True, help="Path to RPG Maker MV/MZ game directory")
+    apply_p = subparsers.add_parser("apply", help="安全替换游戏字体并生成可逆的校验备份")
+    apply_p.add_argument("--game-dir", required=True, help="RPG Maker MV/MZ 游戏目录路径")
     font_group = apply_p.add_mutually_exclusive_group(required=True)
-    font_group.add_argument("--font", default=None, help="Path to replacement .ttf/.otf font file")
+    font_group.add_argument("--font", default=None, help="用于替换的 .ttf/.otf 字体文件路径")
     font_group.add_argument(
         "--preset",
         choices=tuple(_PRESET_FILENAMES.keys()),
         default=None,
-        help="Bundled OFL preset font name",
+        help="内置 OFL 预设字体名称",
     )
     apply_p.add_argument(
         "--backup-dir",
         default=None,
-        help="Backup directory (default: <game-dir>/.att-font-backup)",
+        help="备份目录路径 (默认: <game-dir>/.att-font-backup)",
     )
-    apply_p.add_argument("--dry-run", action="store_true", help="Plan mutations without writing to disk")
-    apply_p.add_argument("--json", action="store_true", help="Emit machine-readable JSON to stdout")
+    apply_p.add_argument("--dry-run", action="store_true", help="仅规划文件变更, 不写入磁盘")
+    apply_p.add_argument("--json", action="store_true", help="向标准输出打印机器可读的 JSON 结果")
 
-    restore_p = subparsers.add_parser("restore", help="Restore original fonts using SHA-256 verified backup")
-    restore_p.add_argument("--game-dir", required=True, help="Path to RPG Maker MV/MZ game directory")
+    restore_p = subparsers.add_parser("restore", help="依据带 SHA-256 校验的备份还原原始字体")
+    restore_p.add_argument("--game-dir", required=True, help="RPG Maker MV/MZ 游戏目录路径")
     restore_p.add_argument(
         "--backup-dir",
         default=None,
-        help="Backup directory (default: <game-dir>/.att-font-backup)",
+        help="备份目录路径 (默认: <game-dir>/.att-font-backup)",
     )
-    restore_p.add_argument("--json", action="store_true", help="Emit machine-readable JSON to stdout")
+    restore_p.add_argument("--json", action="store_true", help="向标准输出打印机器可读的 JSON 结果")
 
     return parser
 
@@ -1598,8 +1595,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 _emit_json(ok=True, command="inspect", exit_code=EXIT_SUCCESS, data=data, warnings=warnings)
             else:
                 print(
-                    f"Inspected `{data['game_root']}` ({data['flavor']}): "
-                    f"{len(data['installed_fonts'])} font file(s), {len(data['references'])} reference(s)"
+                    f"已检查 `{data['game_root']}` ({data['flavor']}): "
+                    f"共 {len(data['installed_fonts'])} 个字体文件, {len(data['references'])} 处字体引用"
                 )
             return EXIT_SUCCESS
 
@@ -1616,8 +1613,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             if use_json:
                 _emit_json(ok=True, command="apply", exit_code=EXIT_SUCCESS, data=data, warnings=warnings)
             else:
-                mode_label = "DRY-RUN" if data["dry_run"] else "APPLIED"
-                print(f"{mode_label}: {len(data['mutations'])} file(s) for `{data['game_root']}`")
+                mode_label = "预演" if data["dry_run"] else "已应用"
+                print(f"{mode_label}: `{data['game_root']}` 涉及 {len(data['mutations'])} 个文件")
             return EXIT_SUCCESS
 
         if command == "restore":
@@ -1627,12 +1624,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 _emit_json(ok=True, command="restore", exit_code=EXIT_SUCCESS, data=data, warnings=warnings)
             else:
                 print(
-                    f"RESTORED `{data['game_root']}`: "
-                    f"{len(data['restored_files'])} restored, {len(data['deleted_files'])} deleted"
+                    f"已还原 `{data['game_root']}`: "
+                    f"恢复 {len(data['restored_files'])} 个文件, 删除 {len(data['deleted_files'])} 个文件"
                 )
             return EXIT_SUCCESS
 
-        raise CliError(EXIT_VALIDATION, "unknown_command", f"Unsupported command: {command}")
+        raise CliError(EXIT_VALIDATION, "unknown_command", f"不支持的子命令: {command}")
 
     except KeyboardInterrupt:
         if json_requested:
@@ -1641,10 +1638,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 command=command_hint,
                 exit_code=EXIT_CANCELLED,
                 data={},
-                error={"code": "cancelled", "message": "Operation interrupted by SIGINT"},
+                error={"code": "cancelled", "message": "操作已被 SIGINT 中断"},
             )
         else:
-            print("Interrupted (SIGINT)", file=sys.stderr)
+            print("已中断 (SIGINT)", file=sys.stderr)
         return EXIT_CANCELLED
 
     except CliError as err:
@@ -1660,7 +1657,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 error=error_obj,
             )
         else:
-            print(f"Error [{err.code}]: {err.message}", file=sys.stderr)
+            print(f"错误 [{err.code}]: {err.message}", file=sys.stderr)
         return err.exit_code
 
     except OSError as err:
@@ -1673,7 +1670,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 error={"code": "io_error", "message": str(err)},
             )
         else:
-            print(f"Fatal IO error: {err}", file=sys.stderr)
+            print(f"致命 I/O 错误: {err}", file=sys.stderr)
         return EXIT_FATAL
 
     finally:

@@ -86,7 +86,7 @@ pub fn plan_title_sync(layout: &RpgmLayout) -> AttResult<TitleSyncPlan> {
         }
     }
 
-    // If a package.json existed with an explicit `main` that did not resolve to any existing file:
+    // 若 package.json 显式指定了 `main`，但未能解析到任何已存在的文件：
     if let (Some(pkg_rel), Some(pkg_val)) = (&selected_pkg_rel, &selected_pkg_val)
         && entry_html_rel.is_none()
         && let Some(main_raw) = pkg_val.get("main").and_then(Value::as_str)

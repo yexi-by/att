@@ -15,19 +15,19 @@ use crate::language::{AdmissionConfig, admit_unit_source};
 
 #[derive(Debug, Args)]
 pub struct ExtractArgs {
-    /// Path to extract-rules.toml (v2)
+    /// extract-rules.toml (v2) 路径
     #[arg(long)]
     pub rules: Option<PathBuf>,
 
-    /// Path to mv-dialogue.toml (v2)
+    /// mv-dialogue.toml (v2) 路径
     #[arg(long)]
     pub dialogue_rules: Option<PathBuf>,
 
-    /// Path to placeholders.toml (v2)
+    /// placeholders.toml (v2) 路径
     #[arg(long)]
     pub placeholders: Option<PathBuf>,
 
-    /// Reset patched units whose source_hash changed during re-extraction
+    /// 重新提取时重置 source_hash 发生变化的已修补单元
     #[arg(long)]
     pub reset_changed_patched: bool,
 }
@@ -37,7 +37,7 @@ pub fn run(cli: &Cli, args: &ExtractArgs) -> AttResult<CommandOutput> {
     let project = db.get_project()?;
     let _cfg = AppConfig::load(cli.config.as_deref(), false)?;
 
-    // 1. Validate CLI options against project adapter & flavor (zero DB writes on error)
+    // 1. 按项目适配器与引擎版本校验 CLI 选项（出错时不写入数据库）
     if project.adapter == AdapterKind::Jsonl {
         if args.rules.is_some() {
             return Err(AttError::validation(
@@ -58,7 +58,7 @@ pub fn run(cli: &Cli, args: &ExtractArgs) -> AttResult<CommandOutput> {
         ));
     }
 
-    // 2. Parse & validate rule snapshots in memory (zero DB writes on error)
+    // 2. 在内存中解析并校验规则快照（出错时不写入数据库）
     let new_extract_rules_json: Option<Value> = match &args.rules {
         Some(path) => {
             let bytes = read_rule_file(path, "extract-rules")?;
@@ -112,7 +112,7 @@ pub fn run(cli: &Cli, args: &ExtractArgs) -> AttResult<CommandOutput> {
         },
     };
 
-    // 3. Run adapter extraction (validates source files & physical path collisions; zero DB writes)
+    // 3. 执行适配器提取（校验源文件与物理路径冲突；不写入数据库）
     let adapter = adapter_for(project.adapter);
     let ctx = ExtractContext {
         source_root: Path::new(&project.source_root),
@@ -123,7 +123,7 @@ pub fn run(cli: &Cli, args: &ExtractArgs) -> AttResult<CommandOutput> {
     };
     let mut extract_out = adapter.extract(&ctx)?;
 
-    // 4. Compile protected spans (with existing unit_id for `unit_ids` selector) and language admission
+    // 4. 编译受保护片段（带入已有 unit_id 供 `unit_ids` 选择器使用）并执行语言准入判定
     let existing_unit_ids = db.load_existing_unit_ids(project.project_id)?;
     let admission_cfg = AdmissionConfig::default();
 
@@ -162,7 +162,7 @@ pub fn run(cli: &Cli, args: &ExtractArgs) -> AttResult<CommandOutput> {
         }
     }
 
-    // 5. All validation & extraction succeeded; commit resources, adapter_config, IR, and run audit
+    // 5. 全部校验与提取通过；提交 resources、adapter_config、IR 及运行审计记录
     let run_id = db.start_run(project.project_id, RunCommand::Extract, None, None)?;
     let commit_res = (|| -> AttResult<_> {
         if let Some(ref rules_val) = new_extract_rules_json {

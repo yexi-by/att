@@ -46,7 +46,7 @@ fn admission_config_defaults_and_japanese_english_other_languages() {
     assert_eq!(cfg.minimum_letter_count, 2);
     assert!(cfg.ignored_terms.is_empty());
 
-    // Japanese: kana, halfwidth katakana, kanji, U+3007, Ext-B
+    // 日语：假名、半角片假名、汉字、U+3007、CJK 扩展 B
     assert!(admit_source_text("ja", "こんにちは", &cfg));
     assert!(admit_source_text("ja", "ｶﾀｶﾅ", &cfg));
     assert!(admit_source_text("ja", "勇者", &cfg));
@@ -60,7 +60,7 @@ fn admission_config_defaults_and_japanese_english_other_languages() {
     assert!(!admit_source_text("ja", "・・ーーｰ゛゜ﾞﾟ", &cfg));
     assert!(!admit_source_text("ja", "   \n ", &cfg));
 
-    // English: thresholds, ignored_terms, non-connectors
+    // 英语：词数与字母数阈值、ignored_terms、非连接符
     assert!(admit_source_text("en", "Go", &cfg));
     assert!(!admit_source_text("en", "I", &cfg));
     let en_cfg = AdmissionConfig {
@@ -73,7 +73,7 @@ fn admission_config_defaults_and_japanese_english_other_languages() {
     assert!(admit_source_text("en", "Open Menus", &en_cfg));
     assert!(!admit_source_text("en", "Magic日本語Sword", &en_cfg));
 
-    // Other languages: Unicode Letter check
+    // 其他语言：Unicode Letter 判定
     assert!(admit_source_text("ko", "계속", &cfg));
     assert!(admit_source_text("fr", "Continuer", &cfg));
     assert!(admit_source_text("ru", "Продолжить", &cfg));
@@ -89,7 +89,7 @@ fn opaque_boundaries_and_protected_spans_for_m3_and_m4_callers() {
         ..Default::default()
     };
 
-    // OpaqueBoundary via U+FFFC or ATT 2.0 masked tokens never merges adjacent English words
+    // 通过 U+FFFC 或 ATT 2.0 掩码 token 引入的 OpaqueBoundary 不应合并相邻英文单词
     assert!(!admit_source_text(
         "en",
         &format!("Magic{OPAQUE_BOUNDARY_CHAR}Sword"),
@@ -115,7 +115,7 @@ fn opaque_boundaries_and_protected_spans_for_m3_and_m4_callers() {
     let masked_natural = extract_natural_text_from_masked("⟪w1⟫Hello World⟪/w1⟫⟪nl⟫");
     assert!(admit_source_text("en", &masked_natural, &en_two_words));
 
-    // ProtectedSpan::Opaque + nested Wrapper on RPG Maker / JSONL units
+    // RPG Maker / JSONL 单元中的 ProtectedSpan::Opaque 与嵌套 Wrapper
     let rpgm_src = r"HPは\V[12]です";
     let rpgm_spans = vec![ProtectedSpan::Opaque {
         token: "⟪v1⟫".into(),
@@ -189,8 +189,8 @@ fn opaque_boundaries_and_protected_spans_for_m3_and_m4_callers() {
         &AdmissionConfig::default()
     ));
 
-    // review_unit_translation strips span literals from both source and target so `\V[12]`
-    // never triggers false `unexpected_script` due to `V`.
+    // review_unit_translation 会同时从原文与译文中剥离受保护 span 字面量，避免 `\V[12]`
+    // 中的 `V` 误触发 `unexpected_script`。
     assert_eq!(
         review_unit_translation(
             "ja",
@@ -202,8 +202,8 @@ fn opaque_boundaries_and_protected_spans_for_m3_and_m4_callers() {
         ),
         Vec::<String>::new()
     );
-    //Wait: notice "HP" was already in source (`"HPは..."`), so Latin was in `source_scripts`,
-    // whereas with pure Japanese source + `\V[12]`, `V` in `\V[12]` MUST NOT trigger `unexpected_script`!
+    // 注意上例原文（`"HPは..."`）本就含 "HP"，因此 `source_scripts` 已包含拉丁字母；
+    // 下面验证纯日语原文搭配 `\V[12]` 时，`\V[12]` 中的 `V` 同样不会触发 `unexpected_script`。
     let pure_ja = r"勇者は\V[12]を倒した";
     let pure_ja_spans = vec![ProtectedSpan::Opaque {
         token: "⟪v1⟫".into(),
@@ -261,7 +261,7 @@ fn review_translation_matrix_across_scripts_and_flags() {
         );
     }
 
-    // `ja` uses Exact matching for allowed_terms ("Page Up" does NOT exempt lowercase "page up")
+    // `ja` 对 allowed_terms 采用精确匹配（"Page Up" 不会豁免小写的 "page up"）
     let ja_case = review_translation("ja", "zh-Hans", "テスト", "page up", &["Page Up".into()]);
     assert!(ja_case.contains(&"target_script_missing".to_string()));
 
@@ -337,7 +337,7 @@ fn legacy_v1_boundary_semantics_preserved() {
         vec!["source_residual".to_string()]
     );
 
-    // Katakana-only source with Hiragana iteration marks in target emits unexpected_script
+    // 仅含片假名的原文若译文出现平假名叠字符号，应触发 unexpected_script
     assert_eq!(
         review_translation("ja", "zh-Hans", "テスト", "测试ゝゞ", &[]),
         vec!["unexpected_script".to_string()]

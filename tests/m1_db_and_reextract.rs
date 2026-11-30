@@ -116,7 +116,7 @@ fn schema_has_exact_six_tables_seven_indexes_pragmas_and_zero_sqlite_sequence() 
 
     drop(db);
 
-    // Re-opening via open_existing must keep per-connection foreign_keys = ON.
+    // 通过 open_existing 重新打开时，必须保持每个连接的 foreign_keys = ON。
     let reopened = Database::open_existing(&db_path).expect("reopen");
     let fk_reopen: i64 = reopened
         .connection()
@@ -142,7 +142,7 @@ fn open_existing_rejects_non_v2_or_extra_table_databases_without_legacy_probe() 
     assert!(!err.to_string().contains("1.0"));
     assert!(!err.to_string().contains("migrate"));
 
-    // Database with 7th table (e.g. sqlite_sequence from AUTOINCREMENT) must also fail.
+    // 含第 7 张表（例如 AUTOINCREMENT 产生的 sqlite_sequence）的数据库也必须报错。
     let extra_tbl_db = tmp.path().join("extra_tbl.db");
     let (_p, db, _) = init_sample_db(&tmp);
     drop(db);
@@ -272,7 +272,7 @@ fn reextract_ir_two_phase_positive_offset_handles_reordering_and_patched_protect
     assert_eq!(stats1.pending, 3);
     assert_eq!(stats1.skipped, 1);
 
-    // Simulate translated + patched states directly in DB for g0.speaker (translated) and g0.body (patched).
+    // 直接在数据库中模拟 g0.speaker（translated）与 g0.body（patched）状态。
     let q = db.query_units(pid, &Default::default()).unwrap();
     let u_speaker = q.results.iter().find(|u| u.unit_key == "speaker").unwrap();
     let u_body = q
@@ -301,13 +301,13 @@ fn reextract_ir_two_phase_positive_offset_handles_reordering_and_patched_protect
         )
         .unwrap();
 
-    // Re-extract with:
-    // - Scope ordinals swapped (Map002 -> 0, Map001 -> 1)
-    // - Group ordinals swapped (g1 -> 0, g0 -> 1)
-    // - Unit ordinals swapped inside g0 (body -> 0, speaker -> 1)
-    // - g0.speaker source unchanged -> preserved as translated
-    // - g0.body source changed -> preserved as patched + flagged stale_patch_source_changed
-    // - g1.body source changed -> reset to pending
+    // 执行重提取，验证以下场景：
+    // - Scope 序号互换（Map002 -> 0，Map001 -> 1）
+    // - Group 序号互换（g1 -> 0，g0 -> 1）
+    // - g0 内 Unit 序号互换（body -> 0，speaker -> 1）
+    // - g0.speaker 原文未变 -> 保留 translated 状态
+    // - g0.body 原文变更 -> 保留 patched 状态并标记 stale_patch_source_changed
+    // - g1.body 原文变更 -> 重置为 pending
     let ir2 = vec![
         IrScope {
             scope_key: "rpgm:data/Map002.json".to_string(),
@@ -398,7 +398,7 @@ fn reextract_ir_two_phase_positive_offset_handles_reordering_and_patched_protect
     assert_eq!(resolved[3].status, UnitStatus::Translated);
     assert_eq!(resolved[3].final_text, "爱丽丝");
 
-    // Re-extract again with reset_changed_patched = true and a new source change on g0.body
+    // 再次以 reset_changed_patched = true 重提取，并对 g0.body 引入新的原文变更
     let mut ir3 = ir2;
     ir3[1].groups[1].units[0] =
         make_unit("body", 0, UnitRole::Body, "こんばんは", UnitStatus::Pending);
@@ -418,7 +418,7 @@ fn reextract_ir_two_phase_positive_offset_handles_reordering_and_patched_protect
     assert!(body_after.translated_text.is_none());
     assert!(body_after.review_flags.is_empty());
 
-    // Ensure ProtectedSpan roundtrips cleanly through DB
+    // 确保 ProtectedSpan 经数据库往返存取无损
     let mut ir4 = ir3;
     ir4[1].groups[1].units[0].protected_spans = vec![ProtectedSpan::Opaque {
         token: "⟪v1⟫".to_string(),
@@ -469,7 +469,7 @@ fn apply_translation_outcomes_enforces_project_isolation_rollback_and_indexed_pl
         .unwrap()
         .unit_id;
 
-    // (a) Mixed Translated + Rejected updates on own project.
+    // (a) 对当前项目混合应用 Translated 与 Rejected 更新。
     db.apply_translation_outcomes(
         pid1,
         &[
@@ -519,7 +519,7 @@ fn apply_translation_outcomes_enforces_project_isolation_rollback_and_indexed_pl
         .unwrap();
     assert_eq!(u2_retry, 1);
 
-    // (b) Cross-project unit_id rejection with unit_not_found and atomic rollback.
+    // (b) 跨项目 unit_id 应返回 unit_not_found 并触发原子回滚。
     let pid2: i64 = 999;
     let p2_hash = compute_source_hash("p2_body", UnitRole::Body, "別プロジェクト");
     db.connection()
@@ -579,7 +579,7 @@ fn apply_translation_outcomes_enforces_project_isolation_rollback_and_indexed_pl
         .expect_err("cross-project unit_id must be rejected");
     assert_eq!(err_cross.error_code(), "unit_not_found");
 
-    // Verify atomic rollback of u1 and untouched p2 unit.
+    // 校验 u1 已原子回滚且 p2 单元未被改动。
     let q_after_b = db.query_units(pid1, &Default::default()).unwrap();
     let u1_after_b = q_after_b
         .results
@@ -600,7 +600,7 @@ fn apply_translation_outcomes_enforces_project_isolation_rollback_and_indexed_pl
     assert_eq!(p2_status, "pending");
     assert!(p2_tr.is_none());
 
-    // (c) Non-existent unit_id rejection.
+    // (c) 拒绝不存在的 unit_id。
     let err_missing = db
         .apply_translation_outcomes(
             pid1,
@@ -612,12 +612,12 @@ fn apply_translation_outcomes_enforces_project_isolation_rollback_and_indexed_pl
         .expect_err("non-existent unit_id must fail");
     assert_eq!(err_missing.error_code(), "unit_not_found");
 
-    // Clean up pid2 before large-group bulk test.
+    // 在大批量测试前清理 pid2。
     db.connection()
         .execute("DELETE FROM projects WHERE project_id = ?1", [pid2])
         .unwrap();
 
-    // (d) Large-group EXPLAIN QUERY PLAN check + bulk apply_translation_outcomes pass.
+    // (d) 大规模 Group 的 EXPLAIN QUERY PLAN 检查与批量 apply_translation_outcomes 验证。
     let mut bulk_unit_ids: Vec<i64> = Vec::with_capacity(500);
     {
         let conn = db.connection();
@@ -772,7 +772,7 @@ fn apply_translation_outcomes_enforces_project_isolation_rollback_and_indexed_pl
 
     let stats = db.status_stats(pid1).unwrap();
     assert_eq!(stats.groups_total, 5001);
-    assert_eq!(stats.counts_by_status.translated, 451); // 1 from (a) + 450 bulk
-    assert_eq!(stats.counts_by_status.rejected, 51); // 1 from (a) + 50 bulk
+    assert_eq!(stats.counts_by_status.translated, 451); // (a) 中的 1 条 + 批量的 450 条
+    assert_eq!(stats.counts_by_status.rejected, 51); // (a) 中的 1 条 + 批量的 50 条
     assert_eq!(stats.counts_by_status.pending, 0);
 }

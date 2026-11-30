@@ -76,7 +76,7 @@ async fn spawn_mock_openai_server() -> (String, Arc<AtomicUsize>, tokio::task::J
                     .and_then(|m| m["content"].as_str())
                     .unwrap_or("");
 
-                // Extract pending unit_ids and masked_source from the prompt user payload
+                // 从 prompt 用户负载中提取待翻译的 unit_id 与 masked_source
                 let mut items = Vec::new();
                 if let Some(start) = user_content.find('{')
                     && let Ok(payload) = serde_json::from_str::<Value>(&user_content[start..])
@@ -89,7 +89,7 @@ async fn spawn_mock_openai_server() -> (String, Arc<AtomicUsize>, tokio::task::J
                                     continue;
                                 };
                                 let src = u["source_text"].as_str().unwrap_or("");
-                                // Preserve any placeholder tokens in `src` while producing valid zh-Hans
+                                // 在生成合法简体中文译文的同时保留 `src` 中的全部占位符 token
                                 let translated = if src.contains("⟪") {
                                     format!("译文：{src}")
                                 } else {
@@ -209,7 +209,7 @@ request_timeout_ms = 5000
     )
     .unwrap();
 
-    // 1. init
+    // 1. 执行 init
     let init = Command::new(att_bin())
         .args([
             "--db",
@@ -233,7 +233,7 @@ request_timeout_ms = 5000
         .unwrap();
     assert_eq!(init.status.code(), Some(0));
 
-    // 2. scan --save-to-db --emit-scaffold
+    // 2. 执行 scan --save-to-db --emit-scaffold
     let scaffold = tmp.path().join("scaffold");
     let scan = Command::new(att_bin())
         .args([
@@ -249,7 +249,7 @@ request_timeout_ms = 5000
         .unwrap();
     assert_eq!(scan.status.code(), Some(0));
 
-    // 3. Initial extract with --rules & --dialogue-rules & --placeholders
+    // 3. 首次执行 extract（携带 --rules、--dialogue-rules 与 --placeholders）
     let rules_path = tmp.path().join("extract-rules.toml");
     fs::write(
         &rules_path,
@@ -293,10 +293,10 @@ request_timeout_ms = 5000
     let ext1_env: Value =
         serde_json::from_str(String::from_utf8(ext1.stdout).unwrap().trim()).unwrap();
     assert_eq!(ext1_env["ok"], true);
-    // Actors.json profile "12345" has no Japanese/natural letters -> Skipped by language admission
+    // Actors.json 的 profile "12345" 不含日语或自然语言字母 -> 经语言准入判定为 Skipped
     assert!(ext1_env["data"]["skipped"].as_u64().unwrap() >= 1);
 
-    // Check `unit_ids` selector on re-extract! Find Extra.json unit_id
+    // 验证重提取时的 `unit_ids` 选择器：获取 Extra.json 的 unit_id
     let extra_uid: i64 = {
         let db = Database::open_existing(&db_path).unwrap();
         let proj = db.get_project().unwrap();
@@ -314,7 +314,7 @@ request_timeout_ms = 5000
     )
     .unwrap();
 
-    // Re-extract omitting --rules and --dialogue-rules (reuses DB snapshots!) while passing --placeholders with unit_ids
+    // 省略 --rules 与 --dialogue-rules（复用数据库快照）重提取，并传入带 unit_ids 的 --placeholders
     let ext2 = Command::new(att_bin())
         .args([
             "--db",
@@ -334,7 +334,7 @@ request_timeout_ms = 5000
         assert_eq!(spans[&extra_uid].len(), 1);
     }
 
-    // Restore wrapper placeholder for Map001 body before translating
+    // 翻译前恢复 Map001 body 的 Wrapper 占位符规则
     let ext3 = Command::new(att_bin())
         .args([
             "--db",
@@ -348,7 +348,7 @@ request_timeout_ms = 5000
         .unwrap();
     assert_eq!(ext3.status.code(), Some(0));
 
-    // Negative extract test: colliding rule -> exit 2 AND zero DB writes!
+    // 提取异常用例：规则冲突 -> 退出码 2 且数据库零写入
     let bad_rules = tmp.path().join("bad_rules.toml");
     fs::write(
         &bad_rules,
@@ -375,7 +375,7 @@ request_timeout_ms = 5000
     {
         let db = Database::open_existing(&db_path).unwrap();
         let proj = db.get_project().unwrap();
-        // Zero new runs, and ExtractRules resource still holds old Extra.json rule!
+        // 未产生新运行记录，且 ExtractRules 资源仍保留原有的 Extra.json 规则
         assert_eq!(
             db.recent_runs(proj.project_id, 50).unwrap().len(),
             runs_before
@@ -387,7 +387,7 @@ request_timeout_ms = 5000
         assert_eq!(res.content_json["rule"][0]["file"], "Extra.json");
     }
 
-    // 4. Translate via local Mock HTTP server
+    // 4. 通过本地 Mock HTTP 服务器执行翻译
     let tr = Command::new(att_bin())
         .args([
             "--db",
@@ -410,7 +410,7 @@ request_timeout_ms = 5000
     assert_eq!(tr_env["ok"], true);
     assert!(tr_env["data"]["units_translated"].as_u64().unwrap() >= 4);
 
-    // 5. Patch System.json gameTitle manually
+    // 5. 手动 patch System.json 的 gameTitle
     let title_uid: i64 = {
         let db = Database::open_existing(&db_path).unwrap();
         let proj = db.get_project().unwrap();
@@ -436,7 +436,7 @@ request_timeout_ms = 5000
         .unwrap();
     assert_eq!(patch.status.code(), Some(0));
 
-    // 6. Write-back with tight layout-rules.toml triggering non-blocking `layout_overflow` warning + exit 0
+    // 6. 使用紧凑的 layout-rules.toml 执行回写，触发非阻断的 `layout_overflow` 警告并返回退出码 0
     let layout_rules_path = tmp.path().join("layout-rules.toml");
     fs::write(
         &layout_rules_path,
@@ -444,7 +444,7 @@ request_timeout_ms = 5000
     )
     .unwrap();
 
-    // First test unsafe --out inside game_dir -> exit 2, zero DB writes
+    // 先验证指向 game_dir 内部的不安全 --out -> 退出码 2 且数据库零写入
     let bad_wb = Command::new(att_bin())
         .args([
             "--db",
@@ -498,7 +498,7 @@ request_timeout_ms = 5000
         wb_env
     );
 
-    // Check DB last_write_back_at & translation_runs
+    // 校验数据库中的 last_write_back_at 与 translation_runs
     {
         let db = Database::open_existing(&db_path).unwrap();
         let proj = db.get_project().unwrap();
@@ -507,14 +507,14 @@ request_timeout_ms = 5000
         assert!(runs.iter().any(|r| r.command == RunCommand::WriteBack));
     }
 
-    // Check 3-place title sync in wb_out
+    // 校验 wb_out 中三处标题同步结果
     let out_pkg: Value =
         serde_json::from_str(&fs::read_to_string(out_dir.join("package.json")).unwrap()).unwrap();
     assert_eq!(out_pkg["window"]["title"], "冒险物语_定稿");
     let out_html = fs::read_to_string(out_dir.join("www/index.html")).unwrap();
     assert!(out_html.contains("<title>冒险物语_定稿</title>"));
 
-    // 7. `rule = []` clears extract rules & layout rules snapshots
+    // 7. 使用 `rule = []` 清空提取规则与排版规则快照
     let empty_rules = tmp.path().join("empty_rules.toml");
     fs::write(&empty_rules, "version = 2\nrule = []\n").unwrap();
     let ext_clear = Command::new(att_bin())
@@ -538,7 +538,7 @@ request_timeout_ms = 5000
                 .iter()
                 .all(|u| u.scope_key != "rpgm:data/Extra.json")
         );
-        // Patched title unit should have remained Patched because its source_hash did not change
+        // gameTitle 的 source_hash 未变化，因此其 Patched 状态应保持不变
         let title_u = db
             .load_resolved_units(proj.project_id)
             .unwrap()
@@ -548,7 +548,7 @@ request_timeout_ms = 5000
         assert_eq!(title_u.status, UnitStatus::Patched);
     }
 
-    // 8. `att status` reports counts & runs cleanly
+    // 8. `att status` 正常上报统计计数与运行记录
     let status_out = Command::new(att_bin())
         .args(["--db", db_path.to_str().unwrap(), "--json", "status"])
         .output()
@@ -562,7 +562,7 @@ request_timeout_ms = 5000
 fn cli_extract_rejects_dialogue_rules_on_mz_and_rules_on_jsonl_with_zero_db_writes() {
     let tmp = TempDir::new().unwrap();
 
-    // MZ game
+    // MZ 游戏
     let mz_dir = tmp.path().join("mz");
     fs::create_dir_all(mz_dir.join("data")).unwrap();
     write_json(
@@ -613,10 +613,10 @@ fn cli_extract_rejects_dialogue_rules_on_mz_and_rules_on_jsonl_with_zero_db_writ
     {
         let db = Database::open_existing(&mz_db).unwrap();
         let proj = db.get_project().unwrap();
-        assert_eq!(db.recent_runs(proj.project_id, 10).unwrap().len(), 1); // only `init`
+        assert_eq!(db.recent_runs(proj.project_id, 10).unwrap().len(), 1); // 仅含 `init`
     }
 
-    // JSONL project
+    // JSONL 项目
     let j_dir = tmp.path().join("jsonl");
     fs::create_dir_all(&j_dir).unwrap();
     fs::write(
@@ -664,7 +664,7 @@ fn cli_extract_rejects_dialogue_rules_on_mz_and_rules_on_jsonl_with_zero_db_writ
         .unwrap();
     assert_eq!(bad_j.status.code(), Some(2));
 
-    // Normal JSONL extract + patch + write-back via CLI
+    // 通过 CLI 执行常规 JSONL 提取、补丁与回写
     assert_eq!(
         Command::new(att_bin())
             .args(["--db", j_db.to_str().unwrap(), "--json", "extract"])
@@ -812,7 +812,7 @@ fn cli_decode_json_multi_regex_extract_patch_write_back_and_layout_guard() {
         assert_eq!(p.status.code(), Some(0));
     }
 
-    // Negative: LayoutRules targeting decode_json=true unit must fail with exit 2 and leave last_write_back_at None
+    // 异常用例：LayoutRules 命中 decode_json=true 的单元时，必须返回退出码 2 且 last_write_back_at 保持为 None
     let bad_layout = tmp.path().join("bad_layout.toml");
     fs::write(
         &bad_layout,
@@ -840,7 +840,7 @@ fn cli_decode_json_multi_regex_extract_patch_write_back_and_layout_guard() {
         assert!(proj.last_write_back_at.is_none());
     }
 
-    // Positive: write-back succeeds and produces valid re-encoded JSON string
+    // 正常用例：回写成功并生成合法的重编码 JSON 字符串
     let wb_dir = tmp.path().join("wb_out");
     let wb = Command::new(att_bin())
         .args([
@@ -1005,7 +1005,7 @@ fn extract_rule_intermediate_json_decoded_rejected_by_layout_rules() {
         assert!(proj.last_write_back_at.is_none());
     }
 
-    // Without layout rules targeting Extra.json, write-back succeeds and re-encodes intermediate JSON cleanly
+    // 未针对 Extra.json 配置排版规则时，回写成功并正确重编码中间层 JSON
     let ok_wb_dir = tmp.path().join("ok_wb_out");
     let ok_wb = Command::new(att_bin())
         .args([
@@ -1177,8 +1177,8 @@ pattern = '\A(?<text>[^:]+)'
         assert_eq!(p.status.code(), Some(0));
     }
 
-    // All three rule types (`file`, `plugin`, `code`) with match_span=[0, K] where K < terminal_len
-    // must be rejected by layout-rules.toml with exit 2 (`unsupported_layout_target`).
+    // 三类规则（`file`、`plugin`、`code`）中，只要 match_span=[0, K] 且 K < terminal_len，
+    // 均必须被 layout-rules.toml 拒绝并返回退出码 2（`unsupported_layout_target`）。
     for (idx, selector) in [
         "source_files = ['data/Extra.json']",
         "source_files = ['js/plugins.js']",
@@ -1215,7 +1215,7 @@ pattern = '\A(?<text>[^:]+)'
         assert!(!bad_wb_dir.exists());
     }
 
-    // Without layout-rules targeting those partial slots, write-back succeeds and preserves suffixes
+    // 若排版规则未命中这些局部槽位，回写应成功并完整保留后缀文本
     let ok_wb_dir = tmp.path().join("ok_wb");
     let ok_wb = Command::new(att_bin())
         .args([

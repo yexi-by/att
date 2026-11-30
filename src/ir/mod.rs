@@ -549,7 +549,7 @@ pub struct ResolvedUnit {
     pub locator_json: Value,
 }
 
-/// Canonical SHA-256: `SHA256(unit_key + "\0" + role + "\0" + source_text)`.
+/// 规范 SHA-256：`SHA256(unit_key + "\0" + role + "\0" + source_text)`。
 pub fn compute_source_hash(unit_key: &str, role: UnitRole, source_text: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(unit_key.as_bytes());

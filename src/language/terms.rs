@@ -16,9 +16,9 @@ pub(crate) enum NaturalSegment<'a> {
     OpaqueBoundary,
 }
 
-/// Extract natural text from source text and source-indexed `ProtectedSpan`s,
-/// replacing opaque spans and wrapper open/close delimiters with `'\u{FFFC}'` (`OpaqueBoundary`).
-/// Wrapper interior text remains natural text (preserving nested/overlapping protection).
+/// 结合基于原文索引的 `ProtectedSpan` 从原文中提取自然语言文本，
+/// 将不透明片段与包裹标签的起止定界符替换为 `'\u{FFFC}'`（`OpaqueBoundary`）。
+/// 包裹标签内部文本保留为自然语言文本（同时保留嵌套与重叠保护）。
 pub fn extract_natural_text_from_spans(source_text: &str, spans: &[ProtectedSpan]) -> String {
     if spans.is_empty() {
         return source_text.to_string();
@@ -72,8 +72,8 @@ pub fn extract_natural_text_from_spans(source_text: &str, spans: &[ProtectedSpan
     replace_ranges_with_boundary(source_text, protected_ranges)
 }
 
-/// Extract natural text from translated/restored target text using the multiset of
-/// protected span literals declared on the source unit.
+/// 利用源单元声明的受保护片段字面量多重集，从翻译/还原后的目标文本中
+/// 提取自然语言文本。
 pub(crate) fn extract_target_natural_from_spans(
     target_text: &str,
     spans: &[ProtectedSpan],
@@ -131,8 +131,8 @@ pub(crate) fn extract_target_natural_from_spans(
     replace_ranges_with_boundary(target_text, occupied)
 }
 
-/// Extract natural text from an ATT 2.0 masked string (`⟪vN⟫`, `⟪nN⟫`, `⟪cN⟫`,
-/// `⟪pN⟫`, `⟪wN⟫`, `⟪/wN⟫`, `⟪nl⟫`, `⟪lbr⟫`, `⟪rbr⟫`), replacing tokens with `'\u{FFFC}'`.
+/// 从 ATT 2.0 掩码字符串（`⟪vN⟫`、`⟪nN⟫`、`⟪cN⟫`、`⟪pN⟫`、`⟪wN⟫`、`⟪/wN⟫`、
+/// `⟪nl⟫`、`⟪lbr⟫`、`⟪rbr⟫`）中提取自然语言文本，将占位符标记替换为 `'\u{FFFC}'`。
 pub fn extract_natural_text_from_masked(masked_text: &str) -> String {
     let mut out = String::with_capacity(masked_text.len());
     let mut i = 0usize;
@@ -149,7 +149,7 @@ pub fn extract_natural_text_from_masked(masked_text: &str) -> String {
     out
 }
 
-/// Split natural text into segments separated by `'\u{FFFC}'` or ATT 2.0 masked tokens.
+/// 将自然语言文本按 `'\u{FFFC}'` 或 ATT 2.0 掩码标记切分为若干片段。
 pub(crate) fn split_natural_segments(text: &str) -> Vec<NaturalSegment<'_>> {
     let mut segments = Vec::new();
     let mut natural_start = 0usize;
@@ -186,8 +186,8 @@ pub(crate) fn split_natural_segments(text: &str) -> Vec<NaturalSegment<'_>> {
     segments
 }
 
-/// Match an ATT 2.0 masked token at the start of `s`:
-/// `⟪vN⟫`, `⟪nN⟫`, `⟪cN⟫`, `⟪pN⟫`, `⟪wN⟫`, `⟪/wN⟫`, `⟪nl⟫`, `⟪lbr⟫`, `⟪rbr⟫` (`N` = `[1-9][0-9]*`).
+/// 匹配 `s` 开头的 ATT 2.0 掩码标记：
+/// `⟪vN⟫`、`⟪nN⟫`、`⟪cN⟫`、`⟪pN⟫`、`⟪wN⟫`、`⟪/wN⟫`、`⟪nl⟫`、`⟪lbr⟫`、`⟪rbr⟫`（`N` = `[1-9][0-9]*`）。
 pub(crate) fn match_masked_token(s: &str) -> Option<usize> {
     const OPEN: &str = "⟪";
     const CLOSE: &str = "⟫";

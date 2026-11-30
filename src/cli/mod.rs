@@ -32,26 +32,26 @@ pub const KNOWN_COMMANDS: [&str; 8] = [
 #[command(
     name = "att",
     version,
-    about = "ATT 2.0: single-IR game localization engine and batch state machine"
+    about = "ATT 2.0：单 IR 游戏本地化引擎与批处理状态机"
 )]
 pub struct Cli {
-    /// Path to project SQLite database
+    /// 项目 SQLite 数据库路径
     #[arg(long, global = true, default_value = ".att/att.db")]
     pub db: PathBuf,
 
-    /// Path to att.toml configuration file
+    /// att.toml 配置文件路径
     #[arg(long, global = true)]
     pub config: Option<PathBuf>,
 
-    /// Emit single-line machine-readable JSON envelope to stdout
+    /// 向 stdout 输出单行机器可读的 JSON 信封
     #[arg(long, global = true)]
     pub json: bool,
 
-    /// Suppress non-error human output
+    /// 静默非错误的人类可读输出
     #[arg(short, long, global = true)]
     pub quiet: bool,
 
-    /// Increase diagnostic verbosity on stderr
+    /// 提高 stderr 诊断日志详细程度
     #[arg(short, long, global = true, action = clap::ArgAction::Count)]
     pub verbose: u8,
 
@@ -61,22 +61,22 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Initialize a new ATT 2.0 project database
+    /// 初始化新的 ATT 2.0 项目数据库
     Init(init::InitArgs),
-    /// Statically scan an RPG Maker MV/MZ project
+    /// 静态扫描 RPG Maker MV/MZ 项目
     Scan(scan::ScanArgs),
-    /// Extract IR units from source assets into SQLite
+    /// 从源资产提取 IR 单元并写入 SQLite
     Extract(extract::ExtractArgs),
-    /// Translate pending units via configured LLM profile
+    /// 使用已配置的 LLM 配置档翻译待处理单元
     Translate(translate::TranslateArgs),
-    /// Query units with filters and intra-Scope context window
+    /// 按条件查询单元并附带同 Scope 上下文窗口
     Query(query::QueryArgs),
-    /// Atomically patch unit translations in a single transaction
+    /// 在单个事务内原子化修补单元译文
     Patch(patch::PatchArgs),
-    /// Apply layout rules and write back translated assets to --out
+    /// 应用排版规则并将译文回写到 --out
     #[command(name = "write-back")]
     WriteBack(write_back::WriteBackArgs),
-    /// Inspect project status, unit counts, review flags, and recent runs
+    /// 查看项目状态、单元统计、审校标记与最近运行记录
     Status(status::StatusArgs),
 }
 

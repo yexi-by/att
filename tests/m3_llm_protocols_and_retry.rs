@@ -111,7 +111,7 @@ fn seed_two_units_db(dir: &TempDir) -> (std::path::PathBuf, Vec<i64>) {
 
 #[tokio::test]
 async fn chat_completions_and_responses_strict_contracts() {
-    // 1. Chat Completions strict
+    // 1. Chat Completions strict 模式
     let chat_server = MockLlmServer::start_scripted(vec![MockAction::chat_ok(
         r#"{"think":"ok","items":[{"unit_id":1,"translation":"早上好"},{"unit_id":2,"translation":"再见"}]}"#,
     )])
@@ -176,7 +176,7 @@ async fn chat_completions_and_responses_strict_contracts() {
         false
     );
 
-    // 2. Responses API strict
+    // 2. Responses API strict 模式
     let resp_server = MockLlmServer::start_scripted(vec![MockAction::responses_ok(
         r#"{"think":"ok","items":[{"unit_id":1,"translation":"早上好"},{"unit_id":2,"translation":"再见"}]}"#,
     )])
@@ -228,7 +228,7 @@ async fn repair_fallback_repairs_fenced_malformed_json_and_downgrades_400_json_o
     let server = MockLlmServer::start_with_handler(Arc::new(move |req| {
         let idx = counter_cl.fetch_add(1, Ordering::SeqCst);
         if idx == 0 {
-            // First attempt uses json_object; server rejects json_object with 400
+            // 首次请求使用 json_object，服务端返回 400 拒绝
             assert_eq!(req.body_json["response_format"]["type"], "json_object");
             MockAction::Json {
                 status: 400,
@@ -237,11 +237,11 @@ async fn repair_fallback_repairs_fenced_malformed_json_and_downgrades_400_json_o
                 delay: Duration::ZERO,
             }
         } else {
-            // Downgraded call omits response_format and appends Output JSON Schema to system prompt
+            // 降级后的请求省略 response_format，并在 system prompt 中追加 Output JSON Schema
             assert!(req.body_json.get("response_format").is_none());
             let sys = req.body_json["messages"][0]["content"].as_str().unwrap();
             assert!(sys.contains("## Output JSON Schema"));
-            // Return markdown-fenced + trailing comma + single-quoted malformed JSON
+            // 返回带 Markdown 代码块围栏、尾逗号与单引号的畸形 JSON
             MockAction::chat_ok(
                 "```json\n{'think': 'repaired', 'items': [{'unit_id': 1, 'translation': '早安'}, {'unit_id': 2, 'translation': '晚安'},],}\n```",
             )
@@ -278,7 +278,7 @@ async fn repair_fallback_repairs_fenced_malformed_json_and_downgrades_400_json_o
 
 #[tokio::test]
 async fn http_retry_429_5xx_eof_shared_retry_after_and_exhaustion() {
-    // Part A: 429 (integer Retry-After: 0) -> 503 -> DropConnection -> 200 OK
+    // 第一部分：429（整数 Retry-After: 0）-> 503 -> DropConnection -> 200 OK
     let server = MockLlmServer::start_scripted(vec![
         MockAction::Json {
             status: 429,
@@ -325,10 +325,10 @@ async fn http_retry_429_5xx_eof_shared_retry_after_and_exhaustion() {
     assert_eq!(rep.units_translated, 2);
     let reqs = server.recorded_requests();
     assert_eq!(reqs.len(), 4);
-    // TaskBlock payload must be identical across transport retries!
+    // 传输层重试期间 TaskBlock 负载必须保持一致
     assert_eq!(reqs[0].body_json, reqs[3].body_json);
 
-    // Part B: Shared Retry-After gate blocks a second concurrent caller
+    // 第二部分：共享的 Retry-After 门控应阻塞第二个并发调用方
     let gate_counter = Arc::new(AtomicUsize::new(0));
     let gate_counter_cl = Arc::clone(&gate_counter);
     let shared_server = MockLlmServer::start_with_handler(Arc::new(move |_| {
@@ -393,7 +393,7 @@ async fn http_retry_429_5xx_eof_shared_retry_after_and_exhaustion() {
     );
     let _ = h1.await.unwrap().unwrap();
 
-    // Part C: Exhausted retries -> fatal exit 1 & run status failed; 401 -> immediate fatal without retry
+    // 第三部分：重试耗尽 -> 致命错误退出码 1 且运行状态为 failed；401 -> 不重试直接报错
     let fail_server = MockLlmServer::start_scripted(vec![
         MockAction::Json {
             status: 500,
@@ -493,7 +493,7 @@ structured_outputs = "strict"
     assert_eq!(env["data"]["llm_check"]["ok"], true);
     assert_eq!(env["data"]["llm_check"]["protocol"], "chat_completions");
 
-    // Second probe receives 401 -> exit 1 without retrying
+    // 第二次探测收到 401 -> 不重试直接以退出码 1 结束
     let fail_out = Command::new(att_bin())
         .args([
             "--db",
@@ -706,7 +706,7 @@ max_transport_retries = 2
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn repair_fallback_heals_literal_newline_and_rejects_empty_assistant_content() {
-    // Part 1: Literal unescaped `\n` inside JSON string values repaired cleanly
+    // 第一部分：JSON 字符串值内未转义的字面换行 `\n` 可被正确修复
     let literal_nl_payload = "{\"think\":\"ok\",\"items\":[{\"unit_id\":1,\"translation\":\"第一行\n第二行\"},{\"unit_id\":2,\"translation\":\"再见\"}]}";
     let nl_server =
         MockLlmServer::start_scripted(vec![MockAction::chat_ok(literal_nl_payload)]).await;
@@ -748,7 +748,7 @@ async fn repair_fallback_heals_literal_newline_and_rejects_empty_assistant_conte
         Some("再见")
     );
 
-    // Part 2: Empty assistant `content: ""` isolates to Tier 3 `rejected` with CLI exit `0`
+    // 第二部分：空的 assistant `content: ""` 隔离为 Tier 3 `rejected`，且 CLI 退出码为 `0`
     let empty_server = MockLlmServer::start_with_handler(Arc::new(|req| {
         let user_msg = req.body_json["messages"][1]["content"].as_str().unwrap();
         let json_part = user_msg.split("\n\n## Diagnostic Feedback").next().unwrap();

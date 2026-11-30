@@ -216,7 +216,7 @@ pub fn build_task_blocks(
         let mut ordered_groups: Vec<&StoredGroup> = scope.groups.iter().collect();
         ordered_groups.sort_by_key(|g| g.group_ordinal);
 
-        // Reset sliding context at every Scope boundary (never leak across Scopes).
+        // 在每个 Scope 边界重置滑动上下文（绝不跨 Scope 泄漏）。
         let mut prev_block_tail: Vec<ContextGroup> = Vec::new();
         let mut current_groups: Vec<TaskGroup> = Vec::new();
         let mut current_chars: usize = 0;

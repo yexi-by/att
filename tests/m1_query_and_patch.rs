@@ -126,7 +126,7 @@ fn setup_two_scope_db() -> (TempDir, Database, i64) {
 fn query_truncates_context_window_strictly_at_scope_boundary_and_supports_all_filters() {
     let (_tmp, db, pid) = setup_two_scope_db();
 
-    // Mark Map001.body as rejected with error_json and Map002.choice_0 with review flag.
+    // 将 Map001.body 标记为 rejected（附带 error_json），并为 Map002.choice_0 添加复核标记。
     let all = db.query_units(pid, &QueryFilter::default()).unwrap();
     assert_eq!(all.total_matched, 4);
     let body_id = all.results[1].unit_id;
@@ -145,8 +145,8 @@ fn query_truncates_context_window_strictly_at_scope_boundary_and_supports_all_fi
         )
         .unwrap();
 
-    // Query choice_0 (first unit in Scope 1) with before=2, after=2:
-    // context_before MUST be empty (never leaks Map001 units across Scope boundary!).
+    // 查询 choice_0（Scope 1 的首个单元），设置 before=2、after=2：
+    // context_before 必须为空（不可跨 Scope 边界泄露 Map001 的单元）。
     let q_choice = db
         .query_units(
             pid,
@@ -166,7 +166,7 @@ fn query_truncates_context_window_strictly_at_scope_boundary_and_supports_all_fi
     assert_eq!(q_choice.results[0].context_after.len(), 1);
     assert_eq!(q_choice.results[0].context_after[0].source_text, "いいえ");
 
-    // Filter by flag + kind + scope + search
+    // 按 flag + kind + scope + search 组合筛选
     let q_flag = db
         .query_units(
             pid,
@@ -182,7 +182,7 @@ fn query_truncates_context_window_strictly_at_scope_boundary_and_supports_all_fi
     assert_eq!(q_flag.total_matched, 1);
     assert_eq!(q_flag.results[0].unit_id, choice0_id);
 
-    // Filter by status rejected
+    // 按 status = rejected 筛选
     let q_rej = db
         .query_units(
             pid,
@@ -212,7 +212,7 @@ fn apply_patches_rolls_back_whole_batch_on_optimistic_lock_or_span_violation() {
     let body = &all.results[1];
     let choice0 = &all.results[2];
 
-    // Batch with 1 valid patch + 1 hash mismatch + 1 missing opaque span -> ALL rolled back.
+    // 批次内含 1 条有效补丁 + 1 条哈希不匹配 + 1 条缺失 Opaque span -> 全部回滚。
     let bad_batch = vec![
         PatchEntry {
             unit_id: speaker.unit_id,
@@ -222,13 +222,13 @@ fn apply_patches_rolls_back_whole_batch_on_optimistic_lock_or_span_violation() {
         },
         PatchEntry {
             unit_id: body.unit_id,
-            translated_text: "HP恢复了！".to_string(), // missing \V[12] AND bad hash
+            translated_text: "HP恢复了！".to_string(), // 缺失 \V[12] 且哈希不匹配
             expected_source_hash: Some("0".repeat(64)),
             clear_review_flags: false,
         },
         PatchEntry {
             unit_id: choice0.unit_id,
-            translated_text: "</msg>是<msg>".to_string(), // reversed wrapper
+            translated_text: "</msg>是<msg>".to_string(), // Wrapper 顺序颠倒
             expected_source_hash: Some(choice0.source_hash.clone()),
             clear_review_flags: false,
         },
@@ -245,12 +245,12 @@ fn apply_patches_rolls_back_whole_batch_on_optimistic_lock_or_span_violation() {
     let conflicts = details["conflicts"].as_array().unwrap();
     assert_eq!(conflicts.len(), 2);
 
-    // Verify speaker was NOT updated either (whole batch zero writes).
+    // 校验 speaker 同样未被更新（整批零写入）。
     let after_fail = db.query_units(pid, &QueryFilter::default()).unwrap();
     assert_eq!(after_fail.results[0].status, UnitStatus::Pending);
     assert!(after_fail.results[0].translated_text.is_none());
 
-    // Dry-run valid batch -> returns Ok(dry_run=true, rolled_back=true, applied=0), DB untouched.
+    // 对合法批次执行 dry-run -> 返回 Ok(dry_run=true, rolled_back=true, applied=0)，数据库保持不变。
     let good_batch = vec![
         PatchEntry {
             unit_id: speaker.unit_id,
@@ -282,7 +282,7 @@ fn apply_patches_rolls_back_whole_batch_on_optimistic_lock_or_span_violation() {
     assert_eq!(dry.applied, 0);
     assert_eq!(dry.validated, 3);
 
-    // Real commit
+    // 正式提交
     let committed = db
         .apply_patches(pid, &good_batch, false, &|unit, text| {
             validate_restored_patch_text(&unit.protected_spans, text)
@@ -307,7 +307,7 @@ fn apply_patches_rolls_back_whole_batch_on_optimistic_lock_or_span_violation() {
     assert_eq!(stats.counts_by_status.patched, 3);
     assert_eq!(stats.recent_runs[0].command.as_str(), "patch");
 
-    // Duplicate unit_id and missing unit_id conflicts must both be reported and rolled back.
+    // 重复 unit_id 与不存在的 unit_id 冲突都必须上报并回滚。
     let dup_and_missing = vec![
         PatchEntry {
             unit_id: speaker.unit_id,
@@ -358,7 +358,7 @@ fn query_pagination_and_literal_percent_search_work_accurately() {
     )
     .unwrap();
 
-    // Searching "%" must NOT match every row as a SQL LIKE wildcard.
+    // 搜索 "%" 不可被当作 SQL LIKE 通配符而匹配所有行。
     let q_pct = db
         .query_units(
             pid,
@@ -371,7 +371,7 @@ fn query_pagination_and_literal_percent_search_work_accurately() {
     assert_eq!(q_pct.total_matched, 1);
     assert_eq!(q_pct.results[0].unit_id, speaker_id);
 
-    // Pagination limit=2, offset=1 out of 4 total units
+    // 分页查询：共 4 条单元，limit=2、offset=1
     let q_page = db
         .query_units(
             pid,
@@ -389,7 +389,7 @@ fn query_pagination_and_literal_percent_search_work_accurately() {
     assert!(q_page.results[0].context_before.is_empty());
     assert!(q_page.results[0].context_after.is_empty());
 
-    // Huge usize::MAX limits/offsets must clamp safely without wrapping to SQLite LIMIT -1
+    // 超大的 usize::MAX 限制与偏移量必须安全截断，避免回绕为 SQLite LIMIT -1
     let q_huge = db
         .query_units(
             pid,
@@ -410,7 +410,7 @@ fn query_pagination_and_literal_percent_search_work_accurately() {
 
 #[test]
 fn validate_restored_patch_text_handles_overlapping_opaque_and_symmetric_wrappers() {
-    // (a) Substring-overlapping opaque spans: ⟪foo⟫ + ⟪, \N[10] + \N[1], and repeated \V[1] x2
+    // (a) 子串重叠的 Opaque span：⟪foo⟫ + ⟪、\N[10] + \N[1]，以及重复两次的 \V[1]
     let overlapping_spans = vec![
         ProtectedSpan::Opaque {
             token: "⟪p1⟫".to_string(),
@@ -463,7 +463,7 @@ fn validate_restored_patch_text_handles_overlapping_opaque_and_symmetric_wrapper
         validate_restored_patch_text(&prefix_and_dup_spans, "\\N[1] 对 \\N[10]：\\V[1]").is_err()
     );
 
-    // Opaque span whose text is a substring of a wrapper delimiter
+    // 字面量是 Wrapper 定界符子串的 Opaque span
     let wrapper_plus_opaque = vec![
         ProtectedSpan::Wrapper {
             open_token: "⟪w1⟫".to_string(),
@@ -483,7 +483,7 @@ fn validate_restored_patch_text_handles_overlapping_opaque_and_symmetric_wrapper
     assert!(validate_restored_patch_text(&wrapper_plus_opaque, "<msg>好</msg> <").is_ok());
     assert!(validate_restored_patch_text(&wrapper_plus_opaque, "<msg>好</msg>").is_err());
 
-    // (b) Symmetric open == close wrappers must enforce nesting alongside asymmetric wrappers
+    // (b) 首尾相同的对称 Wrapper 与非对称 Wrapper 共存时也必须校验嵌套关系
     let nested_wrappers = vec![
         ProtectedSpan::Wrapper {
             open_token: "⟪w1⟫".to_string(),
@@ -507,7 +507,7 @@ fn validate_restored_patch_text_handles_overlapping_opaque_and_symmetric_wrapper
     assert!(validate_restored_patch_text(&nested_wrappers, "<msg>*hi</msg>*").is_err());
     assert!(validate_restored_patch_text(&nested_wrappers, "*<msg>hi*</msg>").is_err());
 
-    // (c) Nested symmetric wrapper around asymmetric wrapper containing another symmetric wrapper
+    // (c) 外层对称 Wrapper 包裹非对称 Wrapper，其内再嵌套另一对称 Wrapper
     let nested_sym_around_asym = vec![
         ProtectedSpan::Wrapper {
             open_token: "⟪w1⟫".to_string(),
@@ -538,7 +538,7 @@ fn validate_restored_patch_text_handles_overlapping_opaque_and_symmetric_wrapper
     assert!(validate_restored_patch_text(&nested_sym_around_asym, "*a*<msg>*b*</msg>").is_ok());
     assert!(validate_restored_patch_text(&nested_sym_around_asym, "*a<msg>*b</msg>*c*").is_err());
 
-    // (d) Substring-overlapping wrapper delimiters (`<<...>>` + `<...>`)
+    // (d) 定界符存在子串重叠的 Wrapper（`<<...>>` + `<...>`）
     let substring_wrappers = vec![
         ProtectedSpan::Wrapper {
             open_token: "⟪w1⟫".to_string(),
@@ -724,7 +724,7 @@ pattern = '<tag>(?=b)'
             .unwrap()
     };
 
-    // Symmetric `*...*` + `*`: valid original and reordered pass with exit 0
+    // 对称 `*...*` + `*`：原序与重排的合法文本均应通过（退出码 0）
     for ok_text in ["*你好* *乙", "*乙 *你好*"] {
         let out = run_patch(sym_id, ok_text);
         assert_eq!(
@@ -735,7 +735,7 @@ pattern = '<tag>(?=b)'
         );
     }
 
-    // Missing or extra `*` fail with exit 2 and protected_span_mismatch
+    // 缺失或多余的 `*` 应返回退出码 2 与 protected_span_mismatch
     for bad_text in ["*你好*", "*你好* *乙*"] {
         let out = run_patch(sym_id, bad_text);
         assert_eq!(out.status.code(), Some(2), "text={bad_text}");
@@ -746,7 +746,7 @@ pattern = '<tag>(?=b)'
         );
     }
 
-    // Asymmetric `<tag>...</tag>` + `<tag>`: valid original and reordered pass with exit 0
+    // 非对称 `<tag>...</tag>` + `<tag>`：原序与重排的合法文本均应通过（退出码 0）
     for ok_text in ["<tag>你好</tag> <tag>", "<tag> <tag>你好</tag>"] {
         let out = run_patch(asym_id, ok_text);
         assert_eq!(
@@ -757,7 +757,7 @@ pattern = '<tag>(?=b)'
         );
     }
 
-    // Missing count or invalid order fail with exit 2 and protected_span_mismatch
+    // 数量缺失或顺序非法应返回退出码 2 与 protected_span_mismatch
     for bad_text in ["<tag>你好</tag>", "</tag> <tag>你好<tag>"] {
         let out = run_patch(asym_id, bad_text);
         assert_eq!(out.status.code(), Some(2), "text={bad_text}");
@@ -772,7 +772,7 @@ pattern = '<tag>(?=b)'
 #[test]
 fn validate_restored_patch_text_handles_shared_delimiters_and_opaque_containing_wrapper_delimiters()
 {
-    // (a) Shared closing delimiter across distinct wrapper pairs
+    // (a) 不同 Wrapper 对共享同一闭合定界符
     let shared_close = vec![
         ProtectedSpan::Wrapper {
             open_token: "⟪w1⟫".to_string(),
@@ -829,7 +829,7 @@ fn validate_restored_patch_text_handles_shared_delimiters_and_opaque_containing_
         "unexpected error: {err_cross}"
     );
 
-    // Shared opening delimiter across distinct wrapper pairs (backtracking solver)
+    // 不同 Wrapper 对共享同一起始定界符（回溯求解）
     let shared_open = vec![
         ProtectedSpan::Wrapper {
             open_token: "⟪w1⟫".to_string(),
@@ -852,7 +852,7 @@ fn validate_restored_patch_text_handles_shared_delimiters_and_opaque_containing_
     assert!(validate_restored_patch_text(&shared_open, "<a><a>x</c>y</b>").is_ok());
     assert!(validate_restored_patch_text(&shared_open, "</b><a><a></c>").is_err());
 
-    // (b) Opaque spans containing wrapper delimiters (`\V[12]` with `[`/`]`, `<br>` with `<`/`>`)
+    // (b) 包含 Wrapper 定界符的 Opaque span（`\V[12]` 含 `[`/`]`，`<br>` 含 `<`/`>`）
     let bracket_with_var = vec![
         ProtectedSpan::Wrapper {
             open_token: "⟪w1⟫".to_string(),

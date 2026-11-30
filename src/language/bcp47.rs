@@ -6,7 +6,7 @@ pub(crate) struct ParsedLangTag {
     pub script: Option<String>,
 }
 
-/// Normalize and validate a BCP-47 language tag (e.g. `ja`, `en-US`, `zh-Hans`).
+/// 规范化并校验 BCP-47 语言标签（如 `ja`、`en-US`、`zh-Hans`）。
 pub fn normalize_bcp47(tag: &str) -> AttResult<String> {
     let trimmed = tag.trim();
     if trimmed.is_empty() {

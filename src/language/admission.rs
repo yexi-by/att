@@ -25,8 +25,8 @@ impl Default for AdmissionConfig {
     }
 }
 
-/// Determine whether a unit's natural text should be admitted for translation (`pending`)
-/// rather than marked `skipped`.
+/// 判断单元的自然语言文本是否应准入翻译（`pending`），
+/// 否则标记为 `skipped`。
 pub fn admit_source_text(source_lang: &str, natural_text: &str, cfg: &AdmissionConfig) -> bool {
     let segments = split_natural_segments(natural_text);
     let has_non_whitespace = segments.iter().any(|seg| match seg {

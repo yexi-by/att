@@ -120,7 +120,7 @@ fn jsonl_directory_extract_and_write_back_preserves_order_and_fields() {
 
     let out_a = fs::read_to_string(out_dir.join("01_ch.jsonl")).unwrap();
     let parsed_a: Value = serde_json::from_str(out_a.trim()).unwrap();
-    // Preserve exact key order on group & unit
+    // 保留 Group 与 Unit 原有的键顺序
     let group_keys: Vec<&str> = parsed_a
         .as_object()
         .unwrap()
@@ -180,7 +180,7 @@ fn jsonl_single_file_and_strict_schema_rejections() {
     let tmp = TempDir::new().unwrap();
     let adapter = JsonlAdapter;
 
-    // Single file mode
+    // 单文件模式
     let single = tmp.path().join("single.jsonl");
     fs::write(
         &single,
@@ -223,7 +223,7 @@ fn jsonl_single_file_and_strict_schema_rejections() {
         .unwrap();
     assert!(out_dir.join("single.jsonl").is_file());
 
-    // Negative cases -> exit 2
+    // 异常用例 -> 退出码 2
     let invalid_cases = [
         (
             "bom.jsonl",
@@ -275,7 +275,7 @@ fn jsonl_single_file_and_strict_schema_rejections() {
         assert_eq!(err.exit_code(), 2, "case={name}");
     }
 
-    // Empty directory (0 .jsonl files) -> exit 2
+    // 空目录（不含任何 .jsonl 文件）-> 退出码 2
     let empty_dir = tmp.path().join("empty_dir");
     fs::create_dir_all(&empty_dir).unwrap();
     fs::write(empty_dir.join("readme.txt"), "not jsonl").unwrap();
@@ -293,7 +293,7 @@ fn jsonl_single_file_and_strict_schema_rejections() {
         2
     );
 
-    // Unsafe target_root == parent dir of single file -> exit 2
+    // 不安全的 target_root（与单文件父目录相同）-> 退出码 2
     assert_eq!(
         adapter
             .write_back(WriteBackInput {

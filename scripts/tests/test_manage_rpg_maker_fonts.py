@@ -1,4 +1,4 @@
-"""Unit tests for scripts/manage_rpg_maker_fonts.py."""
+"""scripts/manage_rpg_maker_fonts.py 单元测试。"""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ def _build_cmap_format4(codepoints: list[int]) -> bytes:
             segments[-1] = (start, cp, gid)
         else:
             segments.append((cp, cp, 1))
-    # Add required 0xFFFF sentinel segment.
+    # 追加必需的 0xFFFF 哨兵分段。
     segments.append((0xFFFF, 0xFFFF, 1))
     seg_count = len(segments)
     seg_count_x2 = seg_count * 2
@@ -32,7 +32,7 @@ def _build_cmap_format4(codepoints: list[int]) -> bytes:
         if start == 0xFFFF:
             deltas.append(1)
         else:
-            # Map start..end to non-zero glyph IDs starting at idx + 1.
+            # 将 start..end 映射到从 idx + 1 开始的非零字形 ID。
             deltas.append(((idx + 1) - start) & 0xFFFF)
     id_deltas = b"".join(struct.pack(">H", d) for d in deltas)
     id_ranges = b"\x00\x00" * seg_count
@@ -226,9 +226,9 @@ def test_bundled_preset_fonts_cmap_coverage() -> None:
     for preset, filename in presets.items():
         font_path = fonts_dir / filename
         if not font_path.is_file():
-            pytest.skip(f"Bundled font {font_path} not present")
+            pytest.skip(f"内置字体文件不存在: {font_path}")
         rep = mf.inspect_sfnt_font(font_path)
-        assert rep.coverage_ok is True, f"Preset {preset} missing: {rep.missing_characters}"
+        assert rep.coverage_ok is True, f"预设字体 {preset} 缺失字符: {rep.missing_characters}"
         assert rep.glyph_count > 40_000
 
 
@@ -281,7 +281,7 @@ def test_mv_multiface_comments_plugins_and_bracket_path(
     orig_css_bytes = (game_dir / "www" / "fonts" / "gamefont.css").read_bytes()
     orig_plugins_bytes = (game_dir / "www" / "js" / "plugins.js").read_bytes()
 
-    # Dry run makes zero writes.
+    # 预演模式 (dry-run) 不执行任何磁盘写入。
     dry_code, dry_payload = _run_cli(
         ["apply", "--game-dir", str(game_dir), "--font", str(new_font), "--dry-run", "--json"],
         capsys,
@@ -291,7 +291,7 @@ def test_mv_multiface_comments_plugins_and_bracket_path(
     assert not (game_dir / ".att-font-backup").exists()
     assert (game_dir / "www" / "fonts" / "gamefont.css").read_bytes() == orig_css_bytes
 
-    # Apply using default backup dir.
+    # 使用默认备份目录执行字体替换。
     app_code, app_payload = _run_cli(
         ["apply", "--game-dir", str(game_dir), "--font", str(new_font), "--json"],
         capsys,
@@ -314,7 +314,7 @@ def test_mv_multiface_comments_plugins_and_bracket_path(
     assert '"Font Families": "CustomA, CustomB"' in updated_plugins
     assert '"Font Filenames": "MySCFont.otf, MySCFont.otf"' in updated_plugins
 
-    # Refusing to overwrite un-restored backup -> exit 2.
+    # 拒绝覆盖未还原的备份 -> 退出码 2。
     reapply_code, reapply_payload = _run_cli(
         ["apply", "--game-dir", str(game_dir), "--font", str(new_font), "--json"],
         capsys,
@@ -322,7 +322,7 @@ def test_mv_multiface_comments_plugins_and_bracket_path(
     assert reapply_code == 2
     assert reapply_payload["error"]["code"] == "unrestored_backup_exists"
 
-    # Restore brings exact original bytes back and removes created font.
+    # 还原操作会逐字节恢复原文件并删除新增字体文件。
     res_code, res_payload = _run_cli(["restore", "--game-dir", str(game_dir), "--json"], capsys)
     assert res_code == 0
     assert res_payload["ok"] is True
@@ -372,7 +372,7 @@ def test_mz_system_json_and_restore_drift_detection(
     assert sys_after["advanced"]["mainFontFilename"] == "TestWenKai.ttf"
     assert sys_after["advanced"]["numberFontFilename"] == "mplus-2p-bold-sub.woff"
 
-    # Mutate file on disk to trigger drift detection on restore -> exit 2.
+    # 修改磁盘上的文件以在还原时触发漂移检测 -> 退出码 2。
     (game_dir / "data" / "System.json").write_text('{"drifted": true}', encoding="utf-8")
     drift_code, drift_payload = _run_cli(
         ["restore", "--game-dir", str(game_dir), "--backup-dir", str(backup_dir), "--json"],
@@ -561,7 +561,7 @@ def test_mz_missing_advanced_object_inspect_and_apply_dry_run(
     assert mutated == {"fonts/MzNoAdv.otf": "create", "data/System.json": "modify"}
     assert "advanced" not in json.loads((game_dir / "data" / "System.json").read_text(encoding="utf-8"))
 
-    # Apply for real and verify `"advanced": {"mainFontFilename": "MzNoAdv.otf"}` is created cleanly.
+    # 实际执行替换, 验证能正确创建 `"advanced": {"mainFontFilename": "MzNoAdv.otf"}`。
     app_code, _ = _run_cli(
         ["apply", "--game-dir", str(game_dir), "--font", str(new_font), "--json"],
         capsys,

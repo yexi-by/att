@@ -81,7 +81,7 @@ pub fn apply_write_back_layout_with_spans(
             .map_or(&[], Vec::as_slice);
         let is_rpgm = is_rpgm_unit(&unit.resolved);
 
-        // `symbol_repair` runs ONLY on `UnitStatus::Translated` (never `Patched`).
+        // `symbol_repair` 仅作用于 `UnitStatus::Translated`（绝不修改 `Patched`）。
         if unit.resolved.status == UnitStatus::Translated {
             let effective_repair = if options.force_disable_symbol_repair {
                 false

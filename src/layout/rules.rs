@@ -587,7 +587,7 @@ roles = ['body']
         )
         .unwrap();
 
-        // Dialogue-only unit satisfies kinds = ['dialogue', 'scrolling']
+        // 仅含 dialogue 的单元满足 kinds = ['dialogue', 'scrolling']
         let ok_unit = sample_unit(
             1,
             GroupKind::Dialogue,
@@ -601,7 +601,7 @@ roles = ['body']
                 .is_ok()
         );
 
-        // Unmatched rule fails with exit 2
+        // 未命中的规则应以退出码 2 失败
         let unmatched = sample_unit(
             2,
             GroupKind::Database,
@@ -617,7 +617,7 @@ roles = ['body']
             2
         );
 
-        // Overlapping rules fail with exit 2
+        // 重叠的规则应以退出码 2 失败
         let overlap_rules = LayoutRules::parse_toml(
             r#"
 version = 2
@@ -638,7 +638,7 @@ roles = ['body']
             2
         );
 
-        // Prohibited targets: speaker, choice, rpgm_event_choice, nested/partial rpgm_rule
+        // 禁止的目标：speaker、choice、rpgm_event_choice，以及嵌套/局部匹配的 rpgm_rule
         let catch_all = LayoutRules::parse_toml(
             "version = 2\n[[rule]]\nmax_fullwidth_chars = 20\nexclude_unit_ids = [999999]\n",
         )
@@ -710,7 +710,7 @@ roles = ['body']
             );
         }
 
-        // Full-string rpgm_rule slot IS permitted (both legacy without terminal_len and new full-span)
+        // 允许整串匹配的 rpgm_rule 槽位（含不含 terminal_len 的旧格式与新版整串范围）
         for good_rule_unit in [
             sample_unit(
                 18,
@@ -737,7 +737,7 @@ roles = ['body']
             assert!(catch_all.validate_against_units(&[good_rule_unit]).is_ok());
         }
 
-        // Empty rule=[] passes even with speaker/choice units
+        // 即使存在 speaker/choice 单元，空的 rule=[] 也应通过校验
         let empty = LayoutRules::parse_toml("version = 2\nrule = []\n").unwrap();
         assert!(
             empty

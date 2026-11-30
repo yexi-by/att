@@ -23,7 +23,7 @@ pub struct Database {
 }
 
 impl Database {
-    /// Open an existing ATT 2.0 database or create and initialize a brand-new one.
+    /// 打开已有的 ATT 2.0 数据库，或创建并初始化一个新数据库。
     pub fn open_or_create(path: &Path) -> AttResult<Self> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -49,7 +49,7 @@ impl Database {
         Ok(Self { conn })
     }
 
-    /// Open an existing initialized ATT 2.0 database without creating a new file.
+    /// 打开已存在且已初始化的 ATT 2.0 数据库，不创建新文件。
     pub fn open_existing(path: &Path) -> AttResult<Self> {
         if !path.is_file() {
             return Err(AttError::fatal(

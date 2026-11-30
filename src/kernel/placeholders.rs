@@ -410,7 +410,7 @@ pub fn compile_protected_spans_with_context(
     let mut raw_spans: Vec<RawSpan> = Vec::new();
     let mut custom_occupied: Vec<(usize, usize)> = Vec::new();
 
-    // Stage 1: Custom placeholder rules (`placeholders.toml` v2)
+    // 阶段 1：自定义占位符规则（`placeholders.toml` v2）
     if let Some(rules) = custom_rules {
         let mut custom_matches: Vec<RawSpan> = Vec::new();
         for (idx, rule) in rules.rule.iter().enumerate() {
@@ -525,7 +525,7 @@ pub fn compile_protected_spans_with_context(
         raw_spans.extend(custom_matches);
     }
 
-    // Stage 2: Built-in RPG Maker controls
+    // 阶段 2：内置 RPG Maker 控制码
     let mut stage12_occupied = custom_occupied;
     if adapter == AdapterKind::RpgMaker {
         let contract = resolve_rpgm_contract(unit, kind, engine_flavor);
@@ -544,7 +544,7 @@ pub fn compile_protected_spans_with_context(
         }
     }
 
-    // Stage 3: Literal `⟪` / `⟫` escaping on all uncovered slices
+    // 阶段 3：对所有未覆盖切片中的字面量 `⟪` / `⟫` 进行转义
     let uncovered_after_2 = compute_uncovered_slices(src.len(), &stage12_occupied);
     for (slice_start, slice_end) in uncovered_after_2 {
         let slice = &src[slice_start..slice_end];
@@ -567,7 +567,7 @@ pub fn compile_protected_spans_with_context(
         }
     }
 
-    // Stage 4: Deterministic left-to-right token assignment
+    // 阶段 4：按从左到右的确定性顺序分配占位符标记
     raw_spans.sort_by_key(|s| (s.start(), Reverse(s.end())));
 
     let mut v_idx = 0usize;
@@ -631,7 +631,7 @@ pub fn compile_protected_spans_with_context(
         }
     }
 
-    // Stage 5: Materialize masked_source
+    // 阶段 5：生成掩码文本 masked_source
     let masked_source = apply_protected_spans(src, &spans)?;
     Ok(CompiledProtection {
         masked_source,
@@ -1499,8 +1499,8 @@ pub fn validate_and_restore_llm_text(
     Ok(restored)
 }
 
-/// Validate that a manually patched restored text preserves all declared opaque
-/// spans (by exact non-overlapping multiset count) and well-nested wrapper pairs.
+/// 校验手动修补后的还原文本是否完整保留所有已声明的不透明片段
+/// （按互不重叠的多重集精确计数）及合法嵌套的包裹标签对。
 pub fn validate_restored_patch_text(
     spans: &[ProtectedSpan],
     restored_text: &str,

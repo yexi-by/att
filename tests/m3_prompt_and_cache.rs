@@ -101,7 +101,7 @@ structured_outputs = "strict"
     )
     .unwrap();
 
-    // 1. Invalid terms (version != 1, unknown field, empty target) -> exit 2
+    // 1. 非法术语表（version != 1、未知字段、target 为空）-> 退出码 2
     let bad_terms_cases = [
         r#"{"version": 2, "terms": []}"#,
         r#"{"version": 1, "terms": [], "extra": 1}"#,
@@ -134,7 +134,7 @@ structured_outputs = "strict"
         assert_eq!(env["error"]["code"], "invalid_terms");
     }
 
-    // 2. Invalid cards (duplicate id, unknown key, empty source_names) -> exit 2
+    // 2. 非法角色卡（重复 id、未知键、source_names 为空）-> 退出码 2
     let bad_cards_cases = [
         r#"{"version": 2, "characters": []}"#,
         r#"{"version": 1, "characters": [{"id": "a", "source_names": ["A"], "zh_name": "甲"}, {"id": "a", "source_names": ["B"], "zh_name": "乙"}]}"#,
@@ -168,10 +168,10 @@ structured_outputs = "strict"
         assert_eq!(env["error"]["code"], "invalid_character_cards");
     }
 
-    // No HTTP requests should have been sent for failed validation!
+    // 校验失败时不应发送任何 HTTP 请求
     assert!(server.recorded_requests().is_empty());
 
-    // 3. Valid --terms and --cards are persisted in resources and reused on subsequent calls
+    // 3. 合法的 --terms 与 --cards 会持久化到 resources 表并在后续调用中复用
     let terms_path = tmp.path().join("terms.json");
     let cards_path = tmp.path().join("cards.json");
     std::fs::write(
@@ -216,7 +216,7 @@ structured_outputs = "strict"
     );
     drop(db);
 
-    // Re-run without --terms/--cards (using --limit 0? No, reset unit or test load_or_update_translation_resources)
+    // 不传 --terms/--cards 重新加载，通过 load_or_update_translation_resources 验证资源复用
     let mut db = Database::open_existing(&db_path).unwrap();
     let (reused_terms, reused_cards) =
         load_or_update_translation_resources(&mut db, project.project_id, None, None).unwrap();
@@ -277,7 +277,7 @@ fn static_prefix_canonical_byte_order_cache_key_and_allowed_terms() {
     assert_eq!(p1.standard_cache_key, p2.standard_cache_key);
     assert_eq!(p1.standard_cache_key.len(), 64);
 
-    // Check deterministic section order: System -> Character Cards (sorted by id) -> Terms (sorted by source)
+    // 校验确定的段落顺序：System -> 角色卡（按 id 排序）-> 术语表（按 source 排序）
     let card_hdr = p1
         .standard_prefix
         .find("## Character Cards (JSON)")
@@ -291,17 +291,17 @@ fn static_prefix_canonical_byte_order_cache_key_and_allowed_terms() {
     let zela_pos = p1.standard_prefix.find("\"id\":\"zela\"").unwrap();
     assert!(alice_pos < zela_pos);
 
-    // Changing project_id or schema hint rotates prompt_cache_key
+    // 修改 project_id 或 schema 提示会轮换 prompt_cache_key
     let p_other_proj = StaticPromptPrefix::build(2, "ja", "zh-Hans", &cards_a, &terms_a).unwrap();
     assert_ne!(p1.standard_cache_key, p_other_proj.standard_cache_key);
     assert_ne!(p1.standard_cache_key, p1.prompt_only_cache_key);
 
-    // Allowed terms excludes pure-Han (`爱丽丝`) for `zh-Hans`, keeps `HP`
+    // 针对 `zh-Hans`，allowed_terms 会排除纯汉字项（`爱丽丝`）并保留 `HP`
     let allowed = build_allowed_terms("zh-Hans", &terms_a, &cards_a);
     assert!(allowed.contains(&"HP".to_string()));
     assert!(!allowed.contains(&"爱丽丝".to_string()));
 
-    // `"爱丽丝 Go"` still sees `"爱丽丝"` as Han so no false `target_script_missing`
+    // `"爱丽丝 Go"` 中 `"爱丽丝"` 仍计为汉字，不会误报 `target_script_missing`
     let flags = review_unit_translation("ja", "zh-Hans", "アリス Go", "爱丽丝 Go", &[], &allowed);
     assert!(flags.is_empty(), "unexpected flags: {flags:?}");
 }

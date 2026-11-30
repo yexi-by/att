@@ -1,4 +1,4 @@
-"""Stateless, non-invasive NW.js runtime inspector for RPG Maker MV/MZ via loopback CDP."""
+"""基于本机回环 CDP 的无状态、非侵入式 RPG Maker MV/MZ (NW.js) 运行时巡检脚本。"""
 
 from __future__ import annotations
 
@@ -182,7 +182,7 @@ _OBSERVER_JS = r"""(() => {
 
 
 class CliError(Exception):
-    """Structured CLI error mapped to an explicit exit code."""
+    """映射到显式退出码的结构化 CLI 错误。"""
 
     def __init__(
         self,
@@ -224,18 +224,18 @@ class CdpTarget:
 
 
 def _reject_json_constant(constant: str) -> NoReturn:
-    raise ValueError(f"Non-standard JSON constant `{constant}` is forbidden")
+    raise ValueError(f"不允许非标准 JSON 常量 `{constant}`")
 
 
 def _parse_json_bytes(raw: bytes, *, context: str) -> Any:
     try:
         text = raw.decode("utf-8-sig")
     except UnicodeDecodeError as err:
-        raise CliError(EXIT_VALIDATION, "invalid_utf8", f"`{context}` is not valid UTF-8: {err}") from err
+        raise CliError(EXIT_VALIDATION, "invalid_utf8", f"`{context}` 不是有效的 UTF-8 文本: {err}") from err
     try:
         return json.loads(text, parse_constant=_reject_json_constant)
     except ValueError as err:
-        raise CliError(EXIT_VALIDATION, "invalid_json", f"`{context}` is not valid JSON: {err}") from err
+        raise CliError(EXIT_VALIDATION, "invalid_json", f"`{context}` 不是有效的 JSON: {err}") from err
 
 
 def _as_json_dict(value: Any) -> JsonDict | None:
@@ -257,7 +257,7 @@ def _ensure_within(path: Path, root: Path, *, label: str) -> Path:
         raise CliError(
             EXIT_VALIDATION,
             "path_escapes_root",
-            f"{label} escapes game root `{resolved_root}`: {resolved_path}",
+            f"{label} 超出游戏根目录 `{resolved_root}`: {resolved_path}",
         )
     return resolved_path
 
@@ -266,7 +266,7 @@ def _resolve_executable(game_root: Path, explicit_exe: Path | None) -> Path:
     if explicit_exe is not None:
         resolved = explicit_exe.resolve(strict=False)
         if not resolved.is_file():
-            raise CliError(EXIT_VALIDATION, "exe_not_found", f"`--exe` file does not exist: {explicit_exe}")
+            raise CliError(EXIT_VALIDATION, "exe_not_found", f"`--exe` 指定的文件不存在: {explicit_exe}")
         return resolved
 
     exes: list[Path] = []
@@ -283,12 +283,12 @@ def _resolve_executable(game_root: Path, explicit_exe: Path | None) -> Path:
         raise CliError(
             EXIT_VALIDATION,
             "exe_not_found",
-            f"No NW.js executable (Game.exe) found in `{game_root}`; specify `--exe`",
+            f"在 `{game_root}` 中未找到 NW.js 可执行文件 (Game.exe), 请通过 `--exe` 显式指定",
         )
     raise CliError(
         EXIT_VALIDATION,
         "ambiguous_exe",
-        f"Multiple executables found in `{game_root}` without `Game.exe`; specify `--exe`",
+        f"在 `{game_root}` 中发现多个可执行文件且不存在 `Game.exe`, 请通过 `--exe` 显式指定",
     )
 
 
@@ -297,7 +297,7 @@ def discover_runtime_layout(game_dir: Path, *, explicit_exe: Path | None = None)
         raise CliError(
             EXIT_VALIDATION,
             "invalid_game_dir",
-            f"`--game-dir` is not an existing directory: {game_dir}",
+            f"`--game-dir` 不是已存在的目录: {game_dir}",
         )
 
     game_root = game_dir.resolve(strict=True)
@@ -313,7 +313,7 @@ def discover_runtime_layout(game_dir: Path, *, explicit_exe: Path | None = None)
         content_root = game_root
         system_obj = _as_json_dict(_parse_json_bytes(root_system.read_bytes(), context=str(root_system)))
         if system_obj is None:
-            raise CliError(EXIT_VALIDATION, "invalid_system_json", f"`{root_system}` must be a JSON object")
+            raise CliError(EXIT_VALIDATION, "invalid_system_json", f"`{root_system}` 必须是 JSON 对象")
         advanced = _as_json_dict(system_obj.get("advanced"))
         is_mz = (content_root / "js" / "rmmz_core.js").is_file() or (
             advanced is not None and "mainFontFilename" in advanced
@@ -323,7 +323,7 @@ def discover_runtime_layout(game_dir: Path, *, explicit_exe: Path | None = None)
         raise CliError(
             EXIT_VALIDATION,
             "not_rpg_maker_game",
-            f"Neither `www/data/System.json` nor `data/System.json` exists under `{game_dir}`",
+            f"`{game_dir}` 下既不存在 `www/data/System.json`, 也不存在 `data/System.json`",
         )
 
     pkg_candidates: list[Path] = []
@@ -335,7 +335,7 @@ def discover_runtime_layout(game_dir: Path, *, explicit_exe: Path | None = None)
     for pkg_path in pkg_candidates:
         pkg_data = _as_json_dict(_parse_json_bytes(pkg_path.read_bytes(), context=str(pkg_path)))
         if pkg_data is None:
-            raise CliError(EXIT_VALIDATION, "invalid_package_json", f"`{pkg_path}` must be a JSON object")
+            raise CliError(EXIT_VALIDATION, "invalid_package_json", f"`{pkg_path}` 必须是 JSON 对象")
         main_raw = pkg_data.get("main")
         if isinstance(main_raw, str) and main_raw.strip():
             parsed = urlsplit(main_raw.strip())
@@ -343,7 +343,7 @@ def discover_runtime_layout(game_dir: Path, *, explicit_exe: Path | None = None)
                 raise CliError(
                     EXIT_VALIDATION,
                     "invalid_package_main",
-                    f"`{pkg_path}` main entry cannot be a remote URL: {main_raw}",
+                    f"`{pkg_path}` 的 main 入口不能为远程 URL: {main_raw}",
                 )
             candidate_html = pkg_path.parent / Path(unquote(parsed.path))
             resolved_html = _ensure_within(candidate_html, game_root, label="package.json main")
@@ -359,7 +359,7 @@ def discover_runtime_layout(game_dir: Path, *, explicit_exe: Path | None = None)
             raise CliError(
                 EXIT_VALIDATION,
                 "main_html_not_found",
-                f"Could not locate entry HTML from `package.json` or `{fallback}`",
+                f"未能从 `package.json` 或 `{fallback}` 定位入口 HTML 文件",
             )
 
     exe_path = _resolve_executable(game_root, explicit_exe)
@@ -415,7 +415,7 @@ def prepare_isolated_workspace(
     temp_root: Path,
     in_place: bool,
 ) -> tuple[Path, Path, Path, Path, bool]:
-    """Return (effective_game_root, effective_entry, effective_exe, profile_dir, stripped_devtools)."""
+    """返回 (effective_game_root, effective_entry, effective_exe, profile_dir, stripped_devtools)。"""
 
     profile_dir = temp_root / "_nw_profile"
     profile_dir.mkdir(parents=True, exist_ok=True)
@@ -505,7 +505,7 @@ def match_cdp_target(
         raise CliError(
             EXIT_FATAL,
             "cdp_ambiguous_target",
-            "NW.js exposed multiple CDP targets matching the game entry HTML",
+            "NW.js 暴露了多个匹配游戏入口 HTML 的 CDP 目标",
         )
     return None
 
@@ -639,11 +639,11 @@ def _read_cdp_targets(port: int) -> list[CdpTarget]:
         with opener.open(req, timeout=2.0) as resp:
             raw = resp.read()
     except (OSError, urllib.error.URLError) as err:
-        raise CliError(EXIT_FATAL, "cdp_http_unavailable", f"CDP /json/list unreachable: {err}") from err
+        raise CliError(EXIT_FATAL, "cdp_http_unavailable", f"无法访问 CDP /json/list: {err}") from err
 
     payload = _as_json_list(_parse_json_bytes(raw, context=f"http://127.0.0.1:{port}/json/list"))
     if payload is None:
-        raise CliError(EXIT_FATAL, "cdp_protocol_error", "CDP /json/list did not return a JSON array")
+        raise CliError(EXIT_FATAL, "cdp_protocol_error", "CDP /json/list 返回的不是 JSON 数组")
 
     targets: list[CdpTarget] = []
     for raw_item in payload:
@@ -671,7 +671,7 @@ def _read_cdp_targets(port: int) -> list[CdpTarget]:
 
 
 class CdpConnection:
-    """Minimal zero-dependency RFC 6455 loopback WebSocket client for CDP."""
+    """面向 CDP 的零依赖极简 RFC 6455 本机回环 WebSocket 客户端。"""
 
     def __init__(self, websocket_url: str, *, timeout: float = 5.0) -> None:
         parsed = urlsplit(websocket_url)
@@ -679,7 +679,7 @@ class CdpConnection:
             raise CliError(
                 EXIT_FATAL,
                 "cdp_protocol_error",
-                f"Non-loopback CDP WebSocket URL: {websocket_url}",
+                f"拒绝连接非本机回环的 CDP WebSocket URL: {websocket_url}",
             )
         host = parsed.hostname
         port = parsed.port
@@ -712,7 +712,7 @@ class CdpConnection:
         header_bytes = self._read_until(
             b"\r\n\r\n",
             deadline=handshake_deadline,
-            timeout_message="Timed out waiting for CDP WebSocket handshake",
+            timeout_message="等待 CDP WebSocket 握手超时",
         )
         header_text = header_bytes.decode("latin-1")
         lines = header_text.split("\r\n")
@@ -721,7 +721,7 @@ class CdpConnection:
             raise CliError(
                 EXIT_FATAL,
                 "cdp_ws_handshake_failed",
-                f"Unexpected WebSocket status: {lines[0]!r}",
+                f"WebSocket 握手响应状态异常: {lines[0]!r}",
             )
         headers: dict[str, str] = {}
         for line in lines[1:]:
@@ -730,7 +730,7 @@ class CdpConnection:
                 headers[k.strip().casefold()] = v.strip()
         if headers.get("sec-websocket-accept") != expected_accept:
             self.close()
-            raise CliError(EXIT_FATAL, "cdp_ws_handshake_failed", "Invalid Sec-WebSocket-Accept header")
+            raise CliError(EXIT_FATAL, "cdp_ws_handshake_failed", "Sec-WebSocket-Accept 响应头校验失败")
 
     def _recv_chunk(
         self,
@@ -758,7 +758,7 @@ class CdpConnection:
         n: int,
         *,
         deadline: float | None = None,
-        timeout_message: str = "Timed out waiting for CDP WebSocket frame",
+        timeout_message: str = "等待 CDP WebSocket 数据帧超时",
     ) -> bytes:
         effective_deadline = time.monotonic() + self._default_timeout if deadline is None else deadline
         while len(self._buffer) < n:
@@ -766,7 +766,7 @@ class CdpConnection:
                 max(4096, n - len(self._buffer)),
                 deadline=effective_deadline,
                 timeout_message=timeout_message,
-                closed_message="CDP WebSocket closed unexpectedly",
+                closed_message="CDP WebSocket 连接意外关闭",
             )
             self._buffer.extend(chunk)
         out = bytes(self._buffer[:n])
@@ -778,7 +778,7 @@ class CdpConnection:
         marker: bytes,
         *,
         deadline: float | None = None,
-        timeout_message: str = "Timed out waiting for CDP WebSocket handshake",
+        timeout_message: str = "等待 CDP WebSocket 握手超时",
     ) -> bytes:
         effective_deadline = time.monotonic() + self._default_timeout if deadline is None else deadline
         while True:
@@ -792,7 +792,7 @@ class CdpConnection:
                 4096,
                 deadline=effective_deadline,
                 timeout_message=timeout_message,
-                closed_message="CDP WebSocket closed during handshake",
+                closed_message="CDP WebSocket 在握手阶段关闭",
             )
             self._buffer.extend(chunk)
 
@@ -816,7 +816,7 @@ class CdpConnection:
         self,
         *,
         deadline: float | None = None,
-        timeout_message: str = "Timed out waiting for CDP WebSocket message",
+        timeout_message: str = "等待 CDP WebSocket 消息超时",
     ) -> tuple[int, bytes]:
         effective_deadline = time.monotonic() + self._default_timeout if deadline is None else deadline
         msg_opcode: int | None = None
@@ -850,12 +850,12 @@ class CdpConnection:
             if masked:
                 payload = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
 
-            if opcode == 0x9:  # ping -> pong
+            if opcode == 0x9:  # 收到 ping 时回复 pong
                 self._send_frame(0xA, payload)
                 continue
-            if opcode == 0xA:  # pong
+            if opcode == 0xA:  # 忽略 pong
                 continue
-            if opcode == 0x8:  # close
+            if opcode == 0x8:  # 关闭帧
                 return 0x8, payload
 
             if opcode != 0x0:
@@ -872,14 +872,14 @@ class CdpConnection:
         self._send_frame(0x1, body.encode("utf-8"))
 
         deadline = time.monotonic() + timeout
-        timeout_msg = f"Timed out waiting for CDP response to `{method}`"
+        timeout_msg = f"等待 CDP 方法 `{method}` 响应超时"
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise CliError(EXIT_FATAL, "cdp_timeout", timeout_msg)
             opcode, raw = self._recv_message(deadline=deadline, timeout_message=timeout_msg)
             if opcode == 0x8:
-                raise CliError(EXIT_FATAL, "cdp_ws_closed", f"CDP closed while awaiting `{method}`")
+                raise CliError(EXIT_FATAL, "cdp_ws_closed", f"等待 CDP 方法 `{method}` 期间连接已关闭")
             if opcode != 0x1:
                 continue
             msg = _as_json_dict(_parse_json_bytes(raw, context=f"cdp:{method}"))
@@ -887,7 +887,9 @@ class CdpConnection:
                 continue
             if msg.get("id") == req_id:
                 if "error" in msg and msg["error"] is not None:
-                    raise CliError(EXIT_FATAL, "cdp_method_error", f"CDP `{method}` failed: {msg['error']}")
+                    raise CliError(
+                        EXIT_FATAL, "cdp_method_error", f"CDP 方法 `{method}` 调用失败: {msg['error']}"
+                    )
                 result = _as_json_dict(msg.get("result"))
                 return result if result is not None else {}
             self.events.append(msg)
@@ -906,7 +908,7 @@ class CdpConnection:
             raise CliError(
                 EXIT_FATAL,
                 "cdp_eval_exception",
-                f"Runtime.evaluate threw exception: {result['exceptionDetails']}",
+                f"Runtime.evaluate 抛出异常: {result['exceptionDetails']}",
             )
         remote = _as_json_dict(result.get("result"))
         if remote is not None:
@@ -954,7 +956,7 @@ def _reconstruct_scanline(
         elif filter_type == 4:
             pred = _paeth_predictor(left, above, upper_left)
         else:
-            raise CliError(EXIT_FATAL, "invalid_png", f"Invalid PNG scanline filter type: {filter_type}")
+            raise CliError(EXIT_FATAL, "invalid_png", f"无效的 PNG 扫描线滤波类型: {filter_type}")
         out[i] = (val + pred) & 0xFF
     return out
 
@@ -974,10 +976,10 @@ def _iter_idat_ranges(data: bytes) -> Iterator[tuple[int, int]]:
 
 
 def validate_png_bytes(data: bytes, *, min_width: int = 64, min_height: int = 64) -> tuple[int, int]:
-    """Verify PNG signature, chunk CRCs, zlib scanlines, and minimum dimensions."""
+    """校验 PNG 文件签名、各数据块 CRC、zlib 扫描线及最小尺寸。"""
 
     if not data.startswith(_PNG_SIGNATURE):
-        raise CliError(EXIT_FATAL, "invalid_png", "Screenshot data lacks PNG signature")
+        raise CliError(EXIT_FATAL, "invalid_png", "截图数据缺少 PNG 文件签名")
     view = memoryview(data)
     offset = len(_PNG_SIGNATURE)
     width: int | None = None
@@ -990,26 +992,26 @@ def validate_png_bytes(data: bytes, *, min_width: int = 64, min_height: int = 64
 
     while offset < len(data):
         if offset + 12 > len(data):
-            raise CliError(EXIT_FATAL, "invalid_png", "Truncated PNG chunk header")
+            raise CliError(EXIT_FATAL, "invalid_png", "PNG 数据块头被截断")
         length = int(struct.unpack_from(">I", data, offset)[0])
         chunk_type = data[offset + 4 : offset + 8]
         chunk_end = offset + 12 + length
         if chunk_end > len(data):
-            raise CliError(EXIT_FATAL, "invalid_png", "PNG chunk extends past EOF")
+            raise CliError(EXIT_FATAL, "invalid_png", "PNG 数据块长度超出文件末尾")
         payload = view[offset + 8 : offset + 8 + length]
         expected_crc = int(struct.unpack_from(">I", data, offset + 8 + length)[0])
         actual_crc = binascii.crc32(payload, binascii.crc32(chunk_type)) & 0xFFFFFFFF
         if expected_crc != actual_crc:
-            raise CliError(EXIT_FATAL, "invalid_png", f"Invalid PNG CRC in chunk {chunk_type!r}")
+            raise CliError(EXIT_FATAL, "invalid_png", f"PNG 数据块 {chunk_type!r} 的 CRC 校验失败")
         if width is None:
             if chunk_type != b"IHDR" or length != 13:
-                raise CliError(EXIT_FATAL, "invalid_png", "First PNG chunk must be 13-byte IHDR")
+                raise CliError(EXIT_FATAL, "invalid_png", "PNG 首个数据块必须是 13 字节的 IHDR")
             width, height, bit_depth, color_type, comp, flt, interlace = struct.unpack(">IIBBBBB", payload)
             if width == 0 or height == 0 or comp != 0 or flt != 0 or interlace != 0:
-                raise CliError(EXIT_FATAL, "invalid_png", "Unsupported or zero-sized PNG IHDR")
+                raise CliError(EXIT_FATAL, "invalid_png", "PNG IHDR 尺寸为零或包含不支持的编码参数")
             bpp = _PNG_BITS_PER_PIXEL.get((color_type, bit_depth))
             if bpp is None:
-                raise CliError(EXIT_FATAL, "invalid_png", "Unsupported PNG color_type / bit_depth")
+                raise CliError(EXIT_FATAL, "invalid_png", "不支持的 PNG 色彩类型或位深度组合")
         elif chunk_type == b"IDAT":
             saw_idat = True
         elif chunk_type == b"IEND":
@@ -1019,12 +1021,12 @@ def validate_png_bytes(data: bytes, *, min_width: int = 64, min_height: int = 64
         offset = chunk_end
 
     if not saw_iend or not saw_idat or width is None or height is None or bpp is None or offset != len(data):
-        raise CliError(EXIT_FATAL, "invalid_png", "Incomplete PNG structure")
+        raise CliError(EXIT_FATAL, "invalid_png", "PNG 文件结构不完整")
     if width < min_width or height < min_height:
         raise CliError(
             EXIT_FATAL,
             "screenshot_too_small",
-            f"Captured screenshot {width}x{height} is smaller than {min_width}x{min_height}",
+            f"捕获的截图尺寸 {width}x{height} 小于最小要求 {min_width}x{min_height}",
         )
 
     row_bytes = (width * bpp + 7) // 8
@@ -1048,7 +1050,7 @@ def validate_png_bytes(data: bytes, *, min_width: int = 64, min_height: int = 64
                 pos += len(take)
                 if len(row) == row_size:
                     if row_count >= height:
-                        raise CliError(EXIT_FATAL, "invalid_png", "PNG has extra scanlines")
+                        raise CliError(EXIT_FATAL, "invalid_png", "PNG 包含多余的扫描线")
                     previous = _reconstruct_scanline(bytes(row[1:]), previous, row[0], filter_bpp)
                     row.clear()
                     row_count += 1
@@ -1060,10 +1062,10 @@ def validate_png_bytes(data: bytes, *, min_width: int = 64, min_height: int = 64
                 row.clear()
                 row_count += 1
     except zlib.error as err:
-        raise CliError(EXIT_FATAL, "invalid_png", f"PNG IDAT zlib decompression failed: {err}") from err
+        raise CliError(EXIT_FATAL, "invalid_png", f"PNG IDAT zlib 解压失败: {err}") from err
 
     if not decoder.eof or row or row_count != height:
-        raise CliError(EXIT_FATAL, "invalid_png", "PNG scanline count mismatch")
+        raise CliError(EXIT_FATAL, "invalid_png", "PNG 扫描线数量不匹配")
     return width, height
 
 
@@ -1077,9 +1079,9 @@ def _collect_cdp_errors(events: list[JsonDict]) -> tuple[list[JsonDict], list[Js
             continue
         if method == "Runtime.exceptionThrown":
             details = _as_json_dict(params.get("exceptionDetails"))
-            msg = "Runtime exception"
+            msg = "运行时异常"
             if details is not None:
-                text = str(details.get("text") or "Runtime exception")
+                text = str(details.get("text") or "运行时异常")
                 exc_obj = _as_json_dict(details.get("exception"))
                 desc = exc_obj.get("description") if exc_obj is not None else None
                 url = details.get("url")
@@ -1148,7 +1150,7 @@ def run_cdp_inspection(
     verify_pid_ownership: bool = False,
     poll_process: Callable[[], int | None] | None = None,
 ) -> tuple[JsonDict, int]:
-    """Attach to loopback CDP endpoint, wait for boot completion, and inspect state."""
+    """连接本机回环 CDP 端点, 等待游戏启动完成并采集运行态快照。"""
 
     deadline = time.monotonic() + timeout
     target: CdpTarget | None = None
@@ -1163,8 +1165,7 @@ def run_cdp_inspection(
                     raise CliError(
                         EXIT_FATAL,
                         "process_exited_early",
-                        f"NW.js process exited prematurely (exit code {rc}) "
-                        f"before exposing CDP on 127.0.0.1:{port}",
+                        f"NW.js 进程在 127.0.0.1:{port} 暴露 CDP 前已提前退出 (退出码 {rc})",
                         details={"returncode": rc, "port": port},
                     )
                 time.sleep(0.15)
@@ -1187,7 +1188,7 @@ def run_cdp_inspection(
             raise CliError(
                 EXIT_FATAL,
                 "process_exited_early",
-                f"NW.js process exited prematurely (exit code {rc}) before exposing CDP on 127.0.0.1:{port}",
+                f"NW.js 进程在 127.0.0.1:{port} 暴露 CDP 前已提前退出 (退出码 {rc})",
                 details={"returncode": rc, "port": port},
             )
         time.sleep(0.2)
@@ -1199,13 +1200,10 @@ def run_cdp_inspection(
             "port_bound": saw_port_bound,
             "process_alive": process_alive,
         }
-        timeout_msg = (
-            f"Timed out after {timeout:.1f}s waiting for NW.js CDP target matching `{expected_entry}`"
-        )
+        timeout_msg = f"等待匹配 `{expected_entry}` 的 NW.js CDP 目标超时 ({timeout:.1f}s)"
         if process_alive is True and not saw_port_bound:
             timeout_msg += (
-                " (executable stayed alive without opening `--remote-debugging-port`; "
-                "runtime may be a non-SDK NW.js build)"
+                " (进程仍在运行但未监听 `--remote-debugging-port`, 当前运行时可能为非 SDK 版 NW.js)"
             )
         raise CliError(EXIT_FATAL, "cdp_target_timeout", timeout_msg, details=timeout_details)
 
@@ -1229,7 +1227,7 @@ def run_cdp_inspection(
                 raise CliError(
                     EXIT_FATAL,
                     "process_exited_early",
-                    f"NW.js process exited prematurely (exit code {rc}) before completing Scene_Boot",
+                    f"NW.js 进程在完成 Scene_Boot 前已提前退出 (退出码 {rc})",
                     details={"returncode": rc, "port": port},
                 )
             time.sleep(0.25)
@@ -1255,7 +1253,7 @@ def run_cdp_inspection(
                 raise CliError(
                     EXIT_FATAL,
                     "screenshot_failed",
-                    "CDP Page.captureScreenshot returned empty data",
+                    "CDP Page.captureScreenshot 返回空数据",
                 )
             png_bytes = base64.b64decode(b64_data, validate=True)
             width, height = validate_png_bytes(png_bytes)
@@ -1302,12 +1300,12 @@ def inspect_nwjs_runtime(
     keep_temp: bool,
 ) -> tuple[JsonDict, int]:
     if not math.isfinite(timeout) or timeout <= 0.0:
-        raise CliError(EXIT_VALIDATION, "invalid_timeout", "`--timeout` must be a positive finite number")
+        raise CliError(EXIT_VALIDATION, "invalid_timeout", "`--timeout` 必须为正的有限数值")
     if screenshot_path is not None and screenshot_path.exists() and screenshot_path.is_dir():
         raise CliError(
             EXIT_VALIDATION,
             "invalid_screenshot_path",
-            f"`--screenshot` points to an existing directory: {screenshot_path}",
+            f"`--screenshot` 指向已存在的目录: {screenshot_path}",
         )
 
     layout = discover_runtime_layout(game_dir, explicit_exe=exe_path)
@@ -1403,31 +1401,31 @@ def _emit_json(
 def _build_parser() -> _JsonAwareArgumentParser:
     parser = _JsonAwareArgumentParser(
         prog="inspect_nwjs_runtime.py",
-        description="Stateless, isolated NW.js runtime inspector for RPG Maker MV/MZ.",
+        description="面向 RPG Maker MV/MZ 的无状态隔离式 NW.js 运行时巡检工具。",
     )
     subparsers = parser.add_subparsers(dest="command", required=True, parser_class=_JsonAwareArgumentParser)
 
-    inspect_p = subparsers.add_parser("inspect", help="Launch game in isolated copy and inspect via CDP")
-    inspect_p.add_argument("--game-dir", required=True, help="Path to RPG Maker MV/MZ game directory")
-    inspect_p.add_argument("--exe", default=None, help="Explicit NW.js executable path (default: Game.exe)")
+    inspect_p = subparsers.add_parser("inspect", help="在隔离副本中启动游戏并通过 CDP 巡检运行态")
+    inspect_p.add_argument("--game-dir", required=True, help="RPG Maker MV/MZ 游戏根目录路径")
+    inspect_p.add_argument("--exe", default=None, help="显式指定 NW.js 可执行文件路径 (默认查找 Game.exe)")
     inspect_p.add_argument(
         "--timeout",
         type=float,
         default=75.0,
-        help="Boot & inspection timeout in seconds (default: 75.0)",
+        help="启动与巡检超时时间 (秒; 默认 75.0)",
     )
-    inspect_p.add_argument("--screenshot", default=None, help="Optional PNG path to save viewport screenshot")
+    inspect_p.add_argument("--screenshot", default=None, help="可选: 保存视口截图的 PNG 输出路径")
     inspect_p.add_argument(
         "--in-place",
         action="store_true",
-        help="Run directly against --game-dir without temp isolation (profile still isolated)",
+        help="直接以 --game-dir 原地运行而不复制临时副本 (浏览器配置目录仍隔离)",
     )
     inspect_p.add_argument(
         "--keep-temp",
         action="store_true",
-        help="Keep isolated temporary workspace after exit",
+        help="退出后保留临时隔离工作区目录",
     )
-    inspect_p.add_argument("--json", action="store_true", help="Emit machine-readable JSON to stdout")
+    inspect_p.add_argument("--json", action="store_true", help="向标准输出打印机器可读的 JSON 结果")
     return parser
 
 
@@ -1460,19 +1458,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             error_obj = {
                 "code": "runtime_inspection_failed",
                 "message": (
-                    "Runtime or console errors detected"
+                    "检测到运行时错误或控制台错误"
                     if (data.get("runtime_errors") or data.get("console_errors"))
-                    else "Game did not complete Scene_Boot before timeout"
+                    else "游戏在超时前未完成 Scene_Boot 启动阶段"
                 ),
             }
         if args.json:
             _emit_json(ok=ok, command="inspect", exit_code=exit_code, data=data, error=error_obj)
         else:
-            status_label = "OK" if ok else "FAILED"
+            status_label = "通过" if ok else "失败"
             print(
-                f"{status_label}: title={data.get('title')!r}, scene={data.get('scene')}, "
-                f"runtime_errors={len(data.get('runtime_errors', []))}, "
-                f"console_errors={len(data.get('console_errors', []))}"
+                f"{status_label}: 标题={data.get('title')!r}, 场景={data.get('scene')}, "
+                f"运行时错误={len(data.get('runtime_errors', []))}, "
+                f"控制台错误={len(data.get('console_errors', []))}"
             )
         return exit_code
 
@@ -1483,10 +1481,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 command="inspect",
                 exit_code=EXIT_CANCELLED,
                 data={},
-                error={"code": "cancelled", "message": "Operation interrupted by SIGINT"},
+                error={"code": "cancelled", "message": "操作被 SIGINT 中断"},
             )
         else:
-            print("Interrupted (SIGINT)", file=sys.stderr)
+            print("已中断 (SIGINT)", file=sys.stderr)
         return EXIT_CANCELLED
 
     except CliError as err:
@@ -1496,7 +1494,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 error_obj["details"] = err.details
             _emit_json(ok=False, command="inspect", exit_code=err.exit_code, data={}, error=error_obj)
         else:
-            print(f"Error [{err.code}]: {err.message}", file=sys.stderr)
+            print(f"错误 [{err.code}]: {err.message}", file=sys.stderr)
         return err.exit_code
 
     except OSError as err:
@@ -1509,7 +1507,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 error={"code": "io_error", "message": str(err)},
             )
         else:
-            print(f"Fatal IO error: {err}", file=sys.stderr)
+            print(f"致命 IO 错误: {err}", file=sys.stderr)
         return EXIT_FATAL
 
     finally:

@@ -181,7 +181,7 @@ pub fn extract_array_db_scope(
                     role,
                     source_text: text,
                     source_hash,
-                    // IMPORTANT: M3 `src/kernel/placeholders.rs` matches `rpgm_db.file` against exact basename!
+                    // 注意：M3 的 `src/kernel/placeholders.rs` 按精确文件名（basename）匹配 `rpgm_db.file`。
                     locator_json: json!({
                         "kind": "rpgm_db",
                         "file": file_name,
@@ -849,7 +849,7 @@ pub fn extract_map_scope(
         }
     }
 
-    // Apply `Map*.json` file rules on this map
+    // 对当前地图应用 `Map*.json` 文件规则
     for rule in map_file_rules {
         super::apply_file_rule_to_groups(rule, root, &source_file, collisions, &mut groups)?;
     }
@@ -1213,7 +1213,7 @@ pub fn write_back_map_json(
             })?;
 
         for ((ev_idx_or_id, page_idx), ev_units) in by_ev_page {
-            // Prefer exact index if it has `event_index` or matching id; fallback to finding by id
+            // 若包含 `event_index` 则优先按精确索引定位，否则回退为按 `id` 查找
             let has_explicit_idx = ev_units[0].locator_json.get("event_index").is_some();
             let ev_obj = if has_explicit_idx {
                 events.get_mut(ev_idx_or_id).and_then(Value::as_object_mut)

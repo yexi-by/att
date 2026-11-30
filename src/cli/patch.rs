@@ -11,23 +11,23 @@ use crate::kernel::placeholders::validate_restored_patch_text;
 
 #[derive(Debug, Args)]
 pub struct PatchArgs {
-    /// Target unit_id for single-unit patch mode
+    /// 单单元修补模式的目标 unit_id
     #[arg(long)]
     pub unit_id: Option<i64>,
 
-    /// Replacement translated_text for single-unit patch mode
+    /// 单单元修补模式的替换译文（translated_text）
     #[arg(long)]
     pub text: Option<String>,
 
-    /// Expected SHA-256 source_hash optimistic lock for single-unit mode
+    /// 单单元模式的预期 SHA-256 source_hash 乐观锁
     #[arg(long)]
     pub expected_source_hash: Option<String>,
 
-    /// Batch patch file path, or `-` for stdin (JSON array or JSONL)
+    /// 批量修补文件路径，或使用 `-` 从 stdin 读取（JSON 数组或 JSONL）
     #[arg(long)]
     pub input: Option<String>,
 
-    /// Validate patches and locks inside a rolled-back transaction without committing
+    /// 在回滚事务中校验修补内容与乐观锁，不提交写入
     #[arg(long)]
     pub dry_run: bool,
 }

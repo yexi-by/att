@@ -292,7 +292,7 @@ pub async fn run_translate_with_client(
         }
     }
 
-    // Drop active in-flight futures and our sender handle before draining buffered outcomes.
+    // 先释放活跃中的异步任务与发送端句柄，再排空缓冲的结果队列。
     drop(workers);
     drop(tx);
 

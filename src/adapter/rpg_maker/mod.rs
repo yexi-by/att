@@ -207,7 +207,7 @@ pub fn parse_plugins_js_str(text: &str) -> AttResult<ParsedPluginsJs> {
         ));
     }
 
-    // Find matching closing `]` respecting JSON string literals
+    // 在跳过 JSON 字符串字面量的前提下查找配对的右括号 `]`
     let bytes = text.as_bytes();
     let mut depth = 0usize;
     let mut in_str = false;
@@ -447,7 +447,7 @@ impl FormatAdapter for RpgMakerAdapter {
         let mut collisions = CollisionRegistry::default();
         let mut scopes: Vec<IrScope> = Vec::new();
 
-        // 1. 8 standard extractable array DB files
+        // 1. 8 个标准可提取数组数据库文件
         for file_name in EXTRACTABLE_ARRAY_DB_FILES {
             if let Some(path) = exact_data_file_path(&layout.data_dir, file_name)? {
                 let source_file = format!("data/{file_name}");
@@ -493,7 +493,7 @@ impl FormatAdapter for RpgMakerAdapter {
             }
         }
 
-        // 2. System.json
+        // 2. 处理 System.json
         {
             let sys_path =
                 exact_data_file_path(&layout.data_dir, "System.json")?.ok_or_else(|| {
@@ -535,7 +535,7 @@ impl FormatAdapter for RpgMakerAdapter {
             }
         }
 
-        // 3. CommonEvents.json
+        // 3. 处理 CommonEvents.json
         if let Some(ce_path) = exact_data_file_path(&layout.data_dir, "CommonEvents.json")? {
             let ce_root = read_rpgm_json(&ce_path, "data/CommonEvents.json")?;
             let ord = scopes.len() as u32;
@@ -580,7 +580,7 @@ impl FormatAdapter for RpgMakerAdapter {
             }
         }
 
-        // 4. Troops.json
+        // 4. 处理 Troops.json
         if let Some(tr_path) = exact_data_file_path(&layout.data_dir, "Troops.json")? {
             let tr_root = read_rpgm_json(&tr_path, "data/Troops.json")?;
             let ord = scopes.len() as u32;
@@ -625,14 +625,14 @@ impl FormatAdapter for RpgMakerAdapter {
             }
         }
 
-        // Load MapInfos.json for canonical map titles (3 read-only DB files: MapInfos, Animations, Tilesets)
+        // 加载 MapInfos.json 获取规范地图标题（3 个只读数据库文件：MapInfos、Animations、Tilesets）
         let map_infos_val = match exact_data_file_path(&layout.data_dir, "MapInfos.json")? {
             Some(p) => Some(read_rpgm_json(&p, "data/MapInfos.json")?),
             None => None,
         };
         let map_names = load_map_names(map_infos_val.as_ref())?;
 
-        // 5. Canonical MapNNN.json sorted by map_id ascending
+        // 5. 按 map_id 升序处理规范的 MapNNN.json
         let mut canonical_maps: Vec<(u32, String, String, PathBuf)> = Vec::new();
         for entry in fs::read_dir(&layout.data_dir)? {
             let entry = entry?;
@@ -643,7 +643,7 @@ impl FormatAdapter for RpgMakerAdapter {
             let Some(name) = entry.file_name().to_str().map(str::to_string) else {
                 continue;
             };
-            // Ignore non-.json files in data/ (e.g., Quests.txt)
+            // 忽略 data/ 下的非 .json 文件（如 Quests.txt）
             if !name.ends_with(".json") {
                 continue;
             }
@@ -678,7 +678,7 @@ impl FormatAdapter for RpgMakerAdapter {
             }
         }
 
-        // 6. Remaining custom `file` rules (sorted lexicographically by filename)
+        // 6. 处理其余自定义 `file` 规则（按文件名字典序排序）
         for (file_name, rules) in exact_file_rules {
             let Some(path) = exact_data_file_path(&layout.data_dir, &file_name)? else {
                 continue;
@@ -703,9 +703,9 @@ impl FormatAdapter for RpgMakerAdapter {
             }
         }
 
-        // 7. `plugin` rules (`js/plugins.js`)
+        // 7. 处理 `plugin` 规则（`js/plugins.js`）
         if let Some(plugins_path) = &layout.plugins_js {
-            // Always validate plugins.js syntax if present
+            // 若存在 plugins.js，始终校验其语法
             let parsed_plugins = parse_plugins_js(plugins_path)?;
             if !plugin_rules.is_empty() {
                 let mut plugin_groups = Vec::new();
@@ -838,7 +838,7 @@ impl FormatAdapter for RpgMakerAdapter {
         let (_canon_source, resolved_target) =
             validate_isolated_target_root(input.source_root, input.target_root, true)?;
 
-        // Prefer persisted engine_flavor when provided; infer only as a fallback
+        // 优先使用已持久化的 engine_flavor；仅在缺失时回退推断
         let flavor = match input.engine_flavor {
             Some(f) => f,
             None => infer_flavor_for_write_back(input.source_root, input.units)?,
@@ -1180,7 +1180,7 @@ impl FormatAdapter for RpgMakerAdapter {
             synced_title_files = Some(files);
         }
 
-        // Roundtrip self-check on every modified file in target_root
+        // 对 target_root 下每个已修改文件执行回读自检
         for json_path in &written_json_files {
             read_rpgm_json(json_path, &json_path.to_string_lossy()).map_err(|err| {
                 AttError::fatal(
@@ -1327,7 +1327,7 @@ fn infer_flavor_for_write_back(
     if source_root.join("js").join("rpg_core.js").is_file() {
         return Ok(EngineFlavor::Mv);
     }
-    // Check System.json `advanced` key (MZ-specific)
+    // 检查 System.json 的 `advanced` 键（MZ 特有）
     let sys = source_root.join("data").join("System.json");
     if sys.is_file()
         && let Ok(val) = read_rpgm_json(&sys, "data/System.json")

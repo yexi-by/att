@@ -55,7 +55,7 @@ impl MvDialogueRules {
                 "mv-dialogue.toml cannot be empty",
             ));
         }
-        // Check for comment-only file
+        // 检查是否为仅含注释的文件
         if toml_str
             .lines()
             .all(|l| l.trim().is_empty() || l.trim_start().starts_with('#'))
@@ -552,7 +552,7 @@ pub fn parse_extract_path(input: &str, rule_num: usize) -> AttResult<Vec<PathSte
     let mut pos = 0usize;
     let mut steps = Vec::new();
 
-    // First segment: bare-key | bracket-step
+    // 首段：裸键名（bare-key）或方括号步进（bracket-step）
     if bytes[pos] == b'[' {
         let (step, next_pos) = parse_bracket_step(input, pos, rule_num)?;
         steps.push(step);
@@ -563,7 +563,7 @@ pub fn parse_extract_path(input: &str, rule_num: usize) -> AttResult<Vec<PathSte
         pos = next_pos;
     }
 
-    // Subsequent: (".", bare-key) | bracket-step
+    // 后续段：`.` 接裸键名或方括号步进
     while pos < bytes.len() {
         if bytes[pos] == b'.' {
             pos += 1;
@@ -631,7 +631,7 @@ fn parse_bracket_step(input: &str, start: usize, rule_num: usize) -> AttResult<(
         return Ok((PathStep::WildcardArray, pos + 1));
     }
     if bytes[pos] == b'"' {
-        // Parse JSON string token including closing quote
+        // 解析 JSON 字符串词元（包含闭合引号）
         let mut esc = false;
         let mut end_quote = None;
         let mut idx = pos + 1;
@@ -1101,7 +1101,7 @@ impl CollisionRegistry {
                         ),
                     ));
                 }
-                // Same exact physical path: permitted only when decode_json matches and match_spans are disjoint
+                // 同一物理路径仅在 decode_json 一致且 match_span 互不重叠时允许共存
                 let disjoint = match (prev.decode_json, decode_json, prev.match_span, match_span) {
                     (p_dec, dec, Some((s1, e1)), Some((s2, e2))) if p_dec == dec => {
                         e1 <= s2 || e2 <= s1
@@ -1151,7 +1151,7 @@ pub fn apply_rule_mutations_to_value(
     mutations: &[RuleWriteBackMutation],
     context_label: &str,
 ) -> AttResult<()> {
-    // Group by concrete physical path (resolved_steps)
+    // 按具体物理路径（resolved_steps）分组
     let mut grouped: BTreeMap<Vec<PhysStep>, Vec<&RuleWriteBackMutation>> = BTreeMap::new();
     for m in mutations {
         let key: Vec<PhysStep> = m.resolved_steps.iter().map(|rs| rs.step.clone()).collect();

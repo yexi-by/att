@@ -12,27 +12,27 @@ use crate::language::normalize_bcp47;
 
 #[derive(Debug, Args)]
 pub struct InitArgs {
-    /// Human-readable project name
+    /// 人类可读的项目名称
     #[arg(long)]
     pub name: String,
 
-    /// Source asset adapter
+    /// 源资产适配器
     #[arg(long, value_enum)]
     pub adapter: AdapterKind,
 
-    /// Engine flavor (required for rpg_maker: mv | mz; forbidden for jsonl)
+    /// 引擎版本（rpg_maker 必填：mv | mz；jsonl 禁用）
     #[arg(long, value_enum)]
     pub flavor: Option<EngineFlavor>,
 
-    /// Source language BCP-47 tag (e.g. ja, en)
+    /// 源语言 BCP-47 标签（如 ja、en）
     #[arg(long)]
     pub source_lang: String,
 
-    /// Target language BCP-47 tag (e.g. zh-Hans)
+    /// 目标语言 BCP-47 标签（如 zh-Hans）
     #[arg(long)]
     pub target_lang: String,
 
-    /// Source game or JSONL directory
+    /// 源游戏或 JSONL 目录
     #[arg(long)]
     pub source: PathBuf,
 }

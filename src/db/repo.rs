@@ -567,8 +567,8 @@ impl Database {
         Ok(runs)
     }
 
-    /// Idempotently synchronize extracted IR into SQLite using a two-phase
-    /// `+1_000_000_000` positive-offset ordinal update inside one transaction.
+    /// 在单个事务内通过两阶段 `+1_000_000_000` 正偏移序号更新，
+    /// 将提取的 IR 幂等同步到 SQLite。
     pub fn reextract_ir(
         &mut self,
         project_id: i64,
@@ -599,7 +599,7 @@ impl Database {
 
         let mut deleted_units: usize = 0;
 
-        // Step 1: Prune removed keys (scopes -> groups -> units).
+        // 步骤 1：清理已移除的键（scopes -> groups -> units）。
         let incoming_scopes_by_key: HashMap<&str, &crate::ir::IrScope> = ir
             .iter()
             .map(|scope| (scope.scope_key.as_str(), scope))
@@ -680,7 +680,7 @@ impl Database {
             }
         }
 
-        // Step 2: Phase 1 positive-offset shift (+1_000_000_000) on all surviving rows.
+        // 步骤 2：第 1 阶段对所有保留行施加正偏移（+1_000_000_000）。
         tx.execute(
             "UPDATE scopes SET scope_ordinal = scope_ordinal + ?1 WHERE project_id = ?2",
             params![ORDINAL_PHASE1_OFFSET, project_id],
@@ -709,7 +709,7 @@ impl Database {
             params![ORDINAL_PHASE1_OFFSET, project_id],
         )?;
 
-        // Step 3: Phase 2 upsert scopes, groups, units with final non-negative ordinals.
+        // 步骤 3：第 2 阶段以最终非负序号 upsert scopes、groups 与 units。
         let mut stats = ExtractStats {
             deleted_units,
             ..ExtractStats::default()

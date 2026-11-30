@@ -1,4 +1,4 @@
-"""Unit tests for scripts/inspect_nwjs_runtime.py."""
+"""`scripts/inspect_nwjs_runtime.py` 的单元测试。"""
 
 from __future__ import annotations
 
@@ -84,7 +84,7 @@ def _ws_recv_frame(conn: socket.socket) -> tuple[int, bytes]:
         while len(buf) < n:
             chunk = conn.recv(n - len(buf))
             if not chunk:
-                raise EOFError("unexpected EOF")
+                raise EOFError("意外到达流末尾 (EOF)")
             buf.extend(chunk)
         return bytes(buf)
 
@@ -258,7 +258,7 @@ def test_layout_and_isolated_workspace_with_brackets_and_mz_devtools(tmp_path: P
     mz_layout = inw.discover_runtime_layout(mz_dir)
     assert mz_layout.flavor == "mz"
 
-    # In isolated mode, --disable-devtools is stripped from temp copy ONLY.
+    # 隔离模式下, 仅从临时副本中移除 --disable-devtools。
     mz_temp = tmp_path / "iso_mz"
     eff_mz_root, _, _, _, mz_stripped = inw.prepare_isolated_workspace(
         mz_layout,
@@ -271,7 +271,7 @@ def test_layout_and_isolated_workspace_with_brackets_and_mz_devtools(tmp_path: P
     orig_pkg = json.loads((mz_dir / "package.json").read_text(encoding="utf-8"))
     assert "--disable-devtools" in orig_pkg["chromium-args"]
 
-    # In --in-place mode, package.json is NEVER touched.
+    # --in-place 原地模式下, 绝不修改 package.json。
     in_place_temp = tmp_path / "in_place_prof"
     _, _, _, _, in_place_stripped = inw.prepare_isolated_workspace(
         mz_layout,
@@ -431,7 +431,7 @@ def test_cli_mocked_popen_keep_temp_and_sigint(
         assert created_temp is not None
         assert not created_temp.exists()
 
-    # Verify SIGINT returns 130 with valid JSON and still cleans temp dir.
+    # 验证收到 SIGINT 时返回 130、输出合法 JSON, 并清理临时目录。
     sig_temp: Path | None = None
 
     def _sigint_cdp(**kwargs: Any) -> tuple[dict[str, Any], int]:
@@ -504,7 +504,7 @@ def test_cdp_target_timeout_reports_port_bound_and_process_alive(tmp_path: Path)
     err = exc_info.value
     assert err.code == "cdp_target_timeout"
     assert err.details == {"port": port, "port_bound": False, "process_alive": True}
-    assert "non-SDK" in err.message
+    assert "非 SDK" in err.message
 
 
 def test_live_sigint_with_real_child_process(

@@ -12,9 +12,9 @@ use super::terms::{
 const MIN_EN_COPIED_WORDS: usize = 2;
 const MIN_EN_COPIED_LETTERS: usize = 4;
 
-/// Non-blocking post-translation language quality review.
-/// Returns zero or more flags:
-/// `source_residual`, `target_script_missing`, `unexpected_script`, `replacement_character`.
+/// 译后非阻塞语言质量审校。
+/// 返回零个或多个审校标记：
+/// `source_residual`、`target_script_missing`、`unexpected_script`、`replacement_character`。
 pub fn review_translation(
     source_lang: &str,
     target_lang: &str,
@@ -379,7 +379,7 @@ mod tests {
                 "replacement_character"
             ]
         );
-        // Unknown target script or language should not emit false target_script_missing
+        // 未知的目标文字体系或语言不应误报 target_script_missing
         assert_eq!(
             review_translation("ja", "de", "テスト", "Weiter", &[]),
             Vec::<String>::new()

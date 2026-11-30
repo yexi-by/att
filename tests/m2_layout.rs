@@ -97,7 +97,7 @@ roles = ['description']
 
     assert!(rules.validate_against_units(&[u1, u2, u3]).is_ok());
 
-    // Empty rules reset clears and accepts even speaker/choice
+    // 空规则重置会清空限制，且允许包含 speaker/choice 单元
     let reset = LayoutRules::parse_toml("version = 2\nrule = []\n").unwrap();
     let speaker = make_unit(
         9,
@@ -184,7 +184,7 @@ continuation_indent = true
     )
     .unwrap();
 
-    // Even with rules enabling repair & indent, CLI force-disable flags win
+    // 即使规则中启用了标点修复与续行缩进，CLI 强制关闭标志仍优先
     let mut units = vec![make_unit(
         1,
         GroupKind::Dialogue,
@@ -207,7 +207,7 @@ continuation_indent = true
     .unwrap();
     assert_eq!(units[0].output_text, "”甲乙丙丁，\n戊己“");
 
-    // With force-disable off, rule overrides base `false`
+    // 未开启强制关闭时，规则中的配置覆盖基础 `false` 值
     let mut units2 = vec![make_unit(
         1,
         GroupKind::Dialogue,
@@ -244,8 +244,8 @@ roles = ['body']
 
     let warnings = apply_write_back_layout(&mut units, Some(&rules), true, true).unwrap();
     assert!(warnings.is_empty());
-    // Closing `“` is NOT repaired to `」` because status == Patched,
-    // yet line wrapping + U+3000 continuation indent DO run!
+    // 因 status == Patched，闭合 `“` 不会被修复为 `」`，
+    // 但自动换行与 U+3000 续行缩进仍会执行
     assert_eq!(units[0].output_text, "「甲乙，\n　丙丁“");
 }
 
@@ -386,7 +386,7 @@ fn repairs_nested_broken_quotes_brackets_and_preserves_topology_via_write_back()
         assert_eq!(units[i].output_text, *expected, "case #{i}");
     }
 
-    // Idempotency on second pass
+    // 第二次执行应满足幂等性
     let warnings_second = apply_write_back_layout(&mut units, None, true, false).unwrap();
     assert!(warnings_second.is_empty());
     for (i, (_, _, expected)) in cases.iter().enumerate() {
@@ -525,7 +525,7 @@ unit_ids = [2, 3]
     assert_eq!(warnings.len(), 3);
     assert!(warnings.iter().all(|w| w.code == "layout_overflow"));
 
-    // Disabling continuation indent omits U+3000 while keeping the multi-clause break
+    // 关闭续行缩进时省略 U+3000，同时保留多分句断行
     let mut no_indent_units = vec![make_unit(
         1,
         GroupKind::Dialogue,

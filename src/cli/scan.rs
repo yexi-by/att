@@ -11,23 +11,23 @@ use crate::ir::{AdapterKind, EngineFlavor, ResourceKind, RunCommand, RunStatus};
 
 #[derive(Debug, Args)]
 pub struct ScanArgs {
-    /// Source RPG Maker MV/MZ game directory (falls back to initialized project if omitted)
+    /// 源 RPG Maker MV/MZ 游戏目录（省略时回退至已初始化项目）
     #[arg(long)]
     pub source: Option<PathBuf>,
 
-    /// Explicit engine flavor override
+    /// 显式覆盖引擎版本
     #[arg(long, value_enum)]
     pub flavor: Option<EngineFlavor>,
 
-    /// Write JSON scan report to file instead of stdout
+    /// 将 JSON 扫描报告写入文件而非 stdout
     #[arg(long)]
     pub out: Option<PathBuf>,
 
-    /// Emit 2.0 seed scaffold files into directory
+    /// 向指定目录生成 2.0 种子脚手架文件
     #[arg(long)]
     pub emit_scaffold: Option<PathBuf>,
 
-    /// Save scan report into project database resources table
+    /// 将扫描报告保存到项目数据库的 resources 表
     #[arg(long)]
     pub save_to_db: bool,
 }

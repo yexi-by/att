@@ -66,7 +66,7 @@ pub struct LlmClient {
     epoch: Instant,
     cooldown_until_ms: AtomicU64,
     jitter_state: AtomicU64,
-    fallback_stage: AtomicU8, // 0 = JsonObject, 1 = PromptOnly (used in RepairFallback)
+    fallback_stage: AtomicU8, // 0 = JsonObject，1 = PromptOnly（用于 RepairFallback 模式）
     base_retry_delay_ms: u64,
 }
 

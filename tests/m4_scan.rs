@@ -112,7 +112,7 @@ fn scan_mv_and_mz_detects_candidates_excludes_tech_keys_and_emits_valid_scaffold
             .contains(&"MapInfos.json".to_string())
     );
 
-    // Custom JSON candidates
+    // 自定义 JSON 候选
     assert!(
         report
             .custom_json_candidates
@@ -126,7 +126,7 @@ fn scan_mv_and_mz_detects_candidates_excludes_tech_keys_and_emits_valid_scaffold
             .any(|c| c.file == "QuestEntries.json" && c.path == "[][\"kebab-key\"].text")
     );
 
-    // Active plugin candidates exclude technical keys & inactive plugins
+    // 活跃插件候选需排除技术性字段与未启用插件
     assert!(
         report
             .plugin_candidates
@@ -164,7 +164,7 @@ fn scan_mv_and_mz_detects_candidates_excludes_tech_keys_and_emits_valid_scaffold
         );
     }
 
-    // Event 356, 108/408, 355/655, MV speaker patterns, Aho-Corasick proper noun frequency
+    // 事件码 356、108/408、355/655、MV 说话人模式与 Aho-Corasick 专有名词频次
     assert!(
         report
             .event_356_candidates
@@ -186,14 +186,14 @@ fn scan_mv_and_mz_detects_candidates_excludes_tech_keys_and_emits_valid_scaffold
         .iter()
         .find(|n| n.text == "アリス")
         .unwrap();
-    // Actors.json (+1) + MV speaker (+1) + Items description (+1) + 401 line0/line1 (+2)
+    // Actors.json (+1) + MV 说话人 (+1) + Items 描述 (+1) + 401 第 0/1 行 (+2)
     assert!(
         alice.count >= 4,
         "expected Aho-Corasick mentions >= 4, got {}",
         alice.count
     );
 
-    // Generated scaffold files must pass strict 2.0 validators!
+    // 生成的脚手架文件必须通过 2.0 严格校验器
     let rules_toml = fs::read_to_string(scaffold_dir.join("extract-rules.seed.toml")).unwrap();
     let parsed_rules = ExtractRules::parse_toml(&rules_toml).unwrap();
     assert_eq!(parsed_rules.version, 2);
@@ -223,7 +223,7 @@ fn scan_mv_and_mz_detects_candidates_excludes_tech_keys_and_emits_valid_scaffold
             .any(|c| c.source_names.contains(&"ボブ".to_string()))
     );
 
-    // MZ scan with event code 357
+    // 含事件码 357 的 MZ 扫描
     let mz_root = tmp.path().join("mz_game");
     fs::create_dir_all(mz_root.join("data")).unwrap();
     fs::create_dir_all(mz_root.join("js")).unwrap();
@@ -263,7 +263,7 @@ fn cli_scan_modes_out_save_to_db_and_error_exits() {
     let mv_root = tmp.path().join("mv_game");
     build_scan_mv_game(&mv_root);
 
-    // 1. Standalone scan with --out and --json (no DB)
+    // 1. 无数据库模式独立扫描（配合 --out 与 --json）
     let out_file = tmp.path().join("reports/scan.json");
     let res1 = Command::new(att_bin())
         .args([
@@ -282,7 +282,7 @@ fn cli_scan_modes_out_save_to_db_and_error_exits() {
     assert_eq!(env1["ok"], true);
     assert_eq!(env1["data"]["flavor"], "mv");
 
-    // 2. Initialize RPG Maker project, then run `att scan --save-to-db` without --source
+    // 2. 初始化 RPG Maker 项目后，不传 --source 运行 `att scan --save-to-db`
     let db_path = tmp.path().join("proj.db");
     let init = Command::new(att_bin())
         .args([
@@ -328,7 +328,7 @@ fn cli_scan_modes_out_save_to_db_and_error_exits() {
     let runs = db.recent_runs(proj.project_id, 5).unwrap();
     assert!(runs.iter().any(|r| r.command == RunCommand::Scan));
 
-    // 3. `att scan` on initialized jsonl project -> exit 2
+    // 3. 在已初始化的 jsonl 项目上运行 `att scan` -> 退出码 2
     let jsonl_dir = tmp.path().join("jsonl_src");
     fs::create_dir_all(&jsonl_dir).unwrap();
     let jsonl_db = tmp.path().join("jsonl.db");
@@ -357,7 +357,7 @@ fn cli_scan_modes_out_save_to_db_and_error_exits() {
         .unwrap();
     assert_eq!(bad_scan.status.code(), Some(2));
 
-    // 4. Flavor mismatch -> exit 2
+    // 4. 引擎版本不匹配 -> 退出码 2
     let mismatch = Command::new(att_bin())
         .args([
             "--json",

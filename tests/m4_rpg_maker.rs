@@ -51,10 +51,10 @@ fn build_mv_fixture(root: &Path, use_www: bool) {
     fs::create_dir_all(content.join("js")).unwrap();
     fs::write(content.join("js").join("rpg_core.js"), "// MV core\n").unwrap();
 
-    // Non-JSON file in data/ must be ignored
+    // data/ 下的非 JSON 文件必须被忽略
     fs::write(content.join("data").join("Quests.txt"), "not json!").unwrap();
 
-    // UTF-8 BOM on System.json should be stripped cleanly on read
+    // 读取 System.json 时应自动剥离 UTF-8 BOM
     let sys_str = format!(
         "\u{FEFF}{}",
         serde_json::to_string(&minimal_system_json("勇者の冒険 ")).unwrap()
@@ -100,7 +100,7 @@ fn build_mv_fixture(root: &Path, use_www: bool) {
             }
         ]),
     );
-    // Read-only structural DB files (must NOT be extracted by default)
+    // 只读结构类数据库文件（默认不得提取）
     write_json(
         &content.join("data").join("MapInfos.json"),
         &json!([null, {"id": 1, "name": "王城広場"}, {"id": 1000, "name": "深淵"}]),
@@ -114,7 +114,7 @@ fn build_mv_fixture(root: &Path, use_www: bool) {
         &json!([null, {"id": 1, "name": "Field"}]),
     );
 
-    // CommonEvents & Troops
+    // CommonEvents 与 Troops
     write_json(
         &content.join("data").join("CommonEvents.json"),
         &json!([
@@ -150,7 +150,7 @@ fn build_mv_fixture(root: &Path, use_www: bool) {
         ]),
     );
 
-    // Canonical maps Map001.json & Map1000.json, plus non-canonical Map000.json & Map01.json
+    // 规范地图 Map001.json、Map1000.json，以及非规范地图 Map000.json、Map01.json
     write_json(
         &content.join("data").join("Map001.json"),
         &json!({
@@ -195,7 +195,7 @@ fn build_mv_fixture(root: &Path, use_www: bool) {
         &json!({"displayName": "NON_CANONICAL_01", "events": []}),
     );
 
-    // Custom JSON & plugins.js
+    // 自定义 JSON 与 plugins.js
     write_json(
         &content.join("data").join("QuestEntries.json"),
         &json!([
@@ -213,7 +213,7 @@ var $plugins =
 "#;
     fs::write(content.join("js").join("plugins.js"), plugins_js).unwrap();
 
-    // Dual package.json for MV www/ title sync
+    // MV www/ 布局下的双 package.json，用于测试标题同步
     if use_www {
         write_json(
             &root.join("package.json"),
@@ -292,7 +292,7 @@ role = 'message'
     let adapter = RpgMakerAdapter;
     let out = adapter.extract(&ctx).unwrap();
 
-    // Verify scope ordering: DB files -> System -> CommonEvents -> Troops -> Map001 -> Map1000 -> QuestEntries -> Plugins
+    // 校验 Scope 顺序：数据库文件 -> System -> CommonEvents -> Troops -> Map001 -> Map1000 -> QuestEntries -> Plugins
     let scope_keys: Vec<&str> = out.scopes.iter().map(|s| s.scope_key.as_str()).collect();
     assert!(scope_keys.contains(&"rpgm:data/Actors.json"));
     assert!(scope_keys.contains(&"rpgm:data/Skills.json"));
@@ -304,7 +304,7 @@ role = 'message'
     assert!(scope_keys.contains(&"rpgm:data/Map1000.json"));
     assert!(scope_keys.contains(&"rpgm:data/QuestEntries.json"));
     assert!(scope_keys.contains(&"rpgm:js/plugins.js"));
-    // Structural & non-canonical maps excluded by default
+    // 默认排除结构类文件与非规范地图
     assert!(!scope_keys.contains(&"rpgm:data/MapInfos.json"));
     assert!(!scope_keys.contains(&"rpgm:data/Animations.json"));
     assert!(!scope_keys.contains(&"rpgm:data/Tilesets.json"));
@@ -321,11 +321,11 @@ role = 'message'
         .unwrap();
     assert!(pos_map1 < pos_map1000);
 
-    // Check Map001 title from MapInfos.json
+    // 校验源自 MapInfos.json 的地图标题
     assert_eq!(out.scopes[pos_map1].title, "Map001: 王城広場");
     assert_eq!(out.scopes[pos_map1000].title, "Map1000: 深淵");
 
-    // Check Skills.json locator_json.file is exact basename "Skills.json" and integrates with M3 placeholders
+    // 校验 Skills.json 的 locator_json.file 为精确文件名 "Skills.json"，且与 M3 占位符联动
     let skills_scope = out
         .scopes
         .iter()
@@ -349,7 +349,7 @@ role = 'message'
     .unwrap();
     assert!(compiled.masked_source.contains("⟪v1⟫"));
 
-    // Check trailing whitespace preserved verbatim on System.json gameTitle
+    // 校验 System.json 中 gameTitle 的尾随空白原样保留
     let sys_scope = out
         .scopes
         .iter()
@@ -364,8 +364,8 @@ role = 'message'
         .clone();
     assert_eq!(title_unit.source_text, "勇者の冒険 ");
 
-    // Check MV speaker extraction: first 101 has speaker "アリス" + body "こんにちは\n元気ですか？";
-    // second 101 has blank speaker -> no speaker unit, body "名無しの台詞"
+    // 校验 MV 说话人提取：首段 101 含说话人 "アリス" 与正文 "こんにちは\n元気ですか？"；
+    // 第二段 101 说话人为空 -> 不生成 speaker 单元，正文为 "名無しの台詞"
     let map1_scope = &out.scopes[pos_map1];
     let dlg1 = map1_scope
         .groups
@@ -391,7 +391,7 @@ role = 'message'
         "mv_blank_prefix"
     );
 
-    // Check 102 choices (all-blank skipped, mixed keeps blank slot)
+    // 校验 102 选项（全空白选项组跳过，混合组保留空白槽位）
     let choice_groups: Vec<_> = map1_scope
         .groups
         .iter()
@@ -401,7 +401,7 @@ role = 'message'
     assert_eq!(choice_groups[0].units.len(), 3);
     assert_eq!(choice_groups[0].units[1].source_text, "   ");
 
-    // Build ResolvedUnits simulating translations for title, dialogue, choices, plugin, custom JSON, code 356
+    // 构造 ResolvedUnit，模拟标题、对话、选项、插件、自定义 JSON 与事件码 356 的译文
     let mut resolved = Vec::new();
     let mut uid = 1i64;
     for s in &out.scopes {
@@ -479,13 +479,13 @@ role = 'message'
     assert!(wb_report.files_copied > 0);
     assert!(wb_report.units_fallback_source > 0);
 
-    // Non-json file preserved in isolated copy
+    // 隔离输出副本中应保留非 JSON 文件
     assert_eq!(
         fs::read_to_string(out_dir.join("www/data/Quests.txt")).unwrap(),
         "not json!"
     );
 
-    // Title 3-place sync: System.json + root package.json + www/index.html (HTML-escaped)
+    // 三处标题同步：System.json + 根目录 package.json + www/index.html（HTML 转义）
     let out_sys: Value =
         serde_json::from_str(&fs::read_to_string(out_dir.join("www/data/System.json")).unwrap())
             .unwrap();
@@ -494,7 +494,7 @@ role = 'message'
     let out_root_pkg: Value =
         serde_json::from_str(&fs::read_to_string(out_dir.join("package.json")).unwrap()).unwrap();
     assert_eq!(out_root_pkg["window"]["title"], "勇者 & <冒险>");
-    // www/package.json was NOT the authoritative root package.json
+    // www/package.json 并非根目录的权威 package.json，应保持原样
     let out_www_pkg: Value =
         serde_json::from_str(&fs::read_to_string(out_dir.join("www/package.json")).unwrap())
             .unwrap();
@@ -503,7 +503,7 @@ role = 'message'
     let out_html = fs::read_to_string(out_dir.join("www/index.html")).unwrap();
     assert!(out_html.contains("<title>勇者 &amp; &lt;冒险&gt;</title>"));
 
-    // Verify Map001 401 reconstruction preserved indent=2, extra_flag=99, expanded 3 lines, kept 402 untouched!
+    // 校验 Map001 的 401 重建保留了 indent=2 与 extra_flag=99，扩展为 3 行且未改动 402
     let out_map1: Value =
         serde_json::from_str(&fs::read_to_string(out_dir.join("www/data/Map001.json")).unwrap())
             .unwrap();
@@ -516,18 +516,18 @@ role = 'message'
     assert_eq!(list[1]["parameters"][0], "\\N<爱丽丝>你好");
     assert_eq!(list[2]["parameters"][0], "最近好吗？");
     assert_eq!(list[3]["parameters"][0], "第三行");
-    // Next command is 101 + 401 (blank speaker prefix preserved)
+    // 下一组指令为 101 + 401（保留空白说话人前缀）
     assert_eq!(list[5]["parameters"][0], "\\N<>无名台词");
-    // Choice 102 updated, 402 untouched
+    // 102 选项已更新，402 保持不变
     assert_eq!(list[6]["code"], 102);
     assert_eq!(list[6]["parameters"][0], json!(["是", "   ", "否"]));
     assert_eq!(list[7]["code"], 402);
     assert_eq!(list[7]["parameters"], json!([0, "はい"]));
-    // Code 356 rule preserved prefix `DisplayNotice `
+    // 事件码 356 规则保留前缀 `DisplayNotice `
     let cmd_356 = list.iter().find(|c| c["code"] == 356).unwrap();
     assert_eq!(cmd_356["parameters"][0], "DisplayNotice 欢迎！");
 
-    // Custom JSON & plugin write-back
+    // 自定义 JSON 与插件回写结果
     let out_quest: Value = serde_json::from_str(
         &fs::read_to_string(out_dir.join("www/data/QuestEntries.json")).unwrap(),
     )
@@ -585,7 +585,7 @@ fn mz_extract_and_write_back_and_negative_validation_cases() {
         })
         .unwrap();
 
-    // MZ never descended into www/
+    // MZ 不会下钻读取 www/
     let sys = out
         .scopes
         .iter()
@@ -613,7 +613,7 @@ fn mz_extract_and_write_back_and_negative_validation_cases() {
     assert_eq!(d2.units.len(), 1);
     assert_eq!(d2.units[0].role, UnitRole::Body);
 
-    // Write back MZ speaker into 101.parameters[4]
+    // 将 MZ 说话人回写至 101.parameters[4]
     let resolved: Vec<ResolvedUnit> = out
         .scopes
         .iter()
@@ -663,7 +663,7 @@ fn mz_extract_and_write_back_and_negative_validation_cases() {
         "爱丽丝"
     );
 
-    // Negative: MZ truthy non-string 101.parameters[4] -> exit 2
+    // 异常用例：MZ 的 101.parameters[4] 为真值非字符串 -> 退出码 2
     let bad_mz = tmp.path().join("bad_mz");
     fs::create_dir_all(bad_mz.join("data")).unwrap();
     write_json(&bad_mz.join("data/System.json"), &minimal_system_json("T"));
@@ -682,7 +682,7 @@ fn mz_extract_and_write_back_and_negative_validation_cases() {
         .unwrap_err();
     assert_eq!(err.exit_code(), 2);
 
-    // Negative: orphan 401 -> exit 2
+    // 异常用例：孤立的 401 -> 退出码 2
     let orphan_401 = tmp.path().join("orphan_401");
     fs::create_dir_all(orphan_401.join("data")).unwrap();
     write_json(
@@ -707,7 +707,7 @@ fn mz_extract_and_write_back_and_negative_validation_cases() {
         2
     );
 
-    // Negative: orphan 405 -> exit 2
+    // 异常用例：孤立的 405 -> 退出码 2
     let orphan_405 = tmp.path().join("orphan_405");
     fs::create_dir_all(orphan_405.join("data")).unwrap();
     write_json(
@@ -739,7 +739,7 @@ fn extract_rules_collision_guard_ebnf_decode_json_and_isolation_guards() {
     let game = tmp.path().join("game");
     build_mv_fixture(&game, false);
 
-    // 1. Built-in vs file rule collision (`Skills.json` `[].name`) -> exit 2
+    // 1. 内置提取与 file 规则冲突（`Skills.json` `[].name`）-> 退出码 2
     let colliding_file_rule =
         ExtractRules::parse_toml("version = 2\n[[rule]]\nfile = 'Skills.json'\npath = '[].name'\n")
             .unwrap()
@@ -757,7 +757,7 @@ fn extract_rules_collision_guard_ebnf_decode_json_and_isolation_guards() {
     assert_eq!(err.exit_code(), 2);
     assert_eq!(err.error_code(), "extract_rule_path_collision");
 
-    // 2. Built-in vs code rule collision (`code = 401`, `parameter = 0`) -> exit 2
+    // 2. 内置提取与 code 规则冲突（`code = 401`、`parameter = 0`）-> 退出码 2
     let colliding_code_rule =
         ExtractRules::parse_toml("version = 2\n[[rule]]\ncode = 401\nparameter = 0\n")
             .unwrap()
@@ -774,7 +774,7 @@ fn extract_rules_collision_guard_ebnf_decode_json_and_isolation_guards() {
         .unwrap_err();
     assert_eq!(err2.exit_code(), 2);
 
-    // 3. Invalid extract-rules.toml & mv-dialogue.toml rejections -> exit 2
+    // 3. 非法 extract-rules.toml 与 mv-dialogue.toml 拒绝校验 -> 退出码 2
     for bad_rules in [
         "",
         "# comment only\n",
@@ -808,7 +808,7 @@ fn extract_rules_collision_guard_ebnf_decode_json_and_isolation_guards() {
         );
     }
 
-    // 4. Case-mismatch on disk on Windows (`questentries.json` vs `QuestEntries.json`)
+    // 4. Windows 磁盘文件名大小写不匹配（`questentries.json` 与 `QuestEntries.json`）
     let case_rule = ExtractRules::parse_toml(
         "version = 2\n[[rule]]\nfile = 'questentries.json'\npath = '[].title'\n",
     )
@@ -826,7 +826,7 @@ fn extract_rules_collision_guard_ebnf_decode_json_and_isolation_guards() {
         .unwrap_err();
     assert_eq!(case_err.exit_code(), 2);
 
-    // 5. Disjoint multi-match on same terminal string + `code = 357` `decode_json = true`
+    // 5. 同一终端字符串上的不重叠多匹配，以及 `code = 357` 的 `decode_json = true`
     write_json(
         &game.join("data/Map001.json"),
         &json!({
@@ -935,7 +935,7 @@ pattern = '\[B:(?<text>[^]]+)\]'
         serde_json::from_str(inner_val["payload"]["title"].as_str().unwrap()).unwrap();
     assert_eq!(decoded_title, "你好");
 
-    // 6. Isolation guards
+    // 6. 输出目录隔离校验
     assert_eq!(
         validate_isolated_target_root(&game, &game, true)
             .unwrap_err()
@@ -1020,7 +1020,7 @@ fn optional_read_only_corpus_adapter_probes() {
             .clone();
         assert_eq!(title_u.source_text, expected_title, "game={rel}");
 
-        // Write back with translated gameTitle to TempDir on the smallest MV dual-package.json game
+        // 对体积最小的双 package.json MV 样本，用译后 gameTitle 回写到 TempDir
         if rel == r"mv\プリンセス・ハニートラップ" {
             let mut units: Vec<ResolvedUnit> = Vec::new();
             for s in &extracted.scopes {
@@ -1208,7 +1208,7 @@ pattern = '<x>(?<text>[^<]+)</x>'
     let decoded_line: Value = serde_json::from_str(payload_val["line"].as_str().unwrap()).unwrap();
     assert_eq!(decoded_line, "<x>RIGHT</x> <x>LEFT</x>");
 
-    // Negative LayoutRules check: targeting `decode_json = true` units must fail with `unsupported_layout_target` (exit 2)
+    // LayoutRules 异常校验：命中 `decode_json = true` 单元时必须返回 `unsupported_layout_target`（退出码 2）
     let dm_resolved: Vec<ResolvedUnit> = resolved
         .iter()
         .filter(|u| u.source_file == "data/DecodedMulti.json")
@@ -1224,7 +1224,7 @@ pattern = '<x>(?<text>[^<]+)</x>'
     assert_eq!(layout_err.exit_code(), 2);
     assert_eq!(layout_err.error_code(), "unsupported_layout_target");
 
-    // Negative CollisionRegistry checks (`extract_rule_overlap`, exit 2)
+    // CollisionRegistry 异常校验（`extract_rule_overlap`，退出码 2）
     write_json(
         &game.join("data/Overlap.json"),
         &json!({ "s": "\"<a><b>hello</b></a>\"" }),
@@ -1234,7 +1234,7 @@ pattern = '<x>(?<text>[^<]+)</x>'
         &json!({ "s": "\"<a>foo</a> <b>bar</b>\"" }),
     );
     for bad_toml in [
-        // 1. Overlapping spans with decode_json = true
+        // 1. decode_json = true 下的重叠匹配区间
         r#"
 version = 2
 [[rule]]
@@ -1248,7 +1248,7 @@ path = 's'
 decode_json = true
 pattern = '<b>(?<text>.*)</b>'
 "#,
-        // 2. Mixed decode_json = true vs false on same physical path (even with disjoint spans)
+        // 2. 同一物理路径混用 decode_json = true 与 false（即使区间不重叠）
         r#"
 version = 2
 [[rule]]
@@ -1262,7 +1262,7 @@ path = 's'
 decode_json = false
 pattern = '<b>(?<text>[^<]+)</b>'
 "#,
-        // 3. decode_json = true with pattern = None vs pattern = Some(...) on same path
+        // 3. 同一路径在 decode_json = true 下混用 pattern = None 与 pattern = Some(...)
         r#"
 version = 2
 [[rule]]
@@ -1446,7 +1446,7 @@ fn write_back_pending_game_title_preserves_package_json_and_entry_html() {
         })
         .unwrap();
 
-    // Keep gameTitle Pending while translating an actor name
+    // 保持 gameTitle 为 Pending，同时翻译角色名称
     let resolved: Vec<ResolvedUnit> = extracted
         .scopes
         .iter()
@@ -1648,7 +1648,7 @@ fn map_event_group_key_uses_stable_event_id_across_insertion_permutation_and_wri
     )
     .unwrap();
 
-    // Insert new event id=10 at front, permute [10, 3, 1, 2], and revise E2 source text
+    // 在头部插入新事件 id=10，将顺序重排为 [10, 3, 1, 2]，并修改 E2 原文
     write_json(
         &game.join("data/Map001.json"),
         &json!({
@@ -1718,7 +1718,7 @@ fn map_event_group_key_uses_stable_event_id_across_insertion_permutation_and_wri
             .any(|f| f == "stale_patch_source_changed")
     );
 
-    // Verify write_back uses updated locator_json.event_index for the permuted array slots
+    // 校验 write_back 使用重排后更新的 locator_json.event_index 定位数组槽位
     let resolved = db.load_resolved_units(proj.project_id).unwrap();
     let out_dir = tmp.path().join("out");
     let wb = adapter
@@ -1817,7 +1817,7 @@ fn mz_write_back_uses_persisted_engine_flavor_over_decoy_www_data() {
     fs::create_dir_all(mz.join("data")).unwrap();
     fs::create_dir_all(mz.join("www").join("data")).unwrap();
 
-    // Decoy www/data/System.json with no js/rmmz_core.js, no System.json.advanced, and blank 101.parameters[4]
+    // 干扰项 www/data/System.json（不含 js/rmmz_core.js、不含 System.json.advanced，且 101.parameters[4] 为空）
     write_json(
         &mz.join("www/data/System.json"),
         &minimal_system_json("DECOY_WWW"),
@@ -2214,7 +2214,7 @@ fn title_sync_accepts_crlf_opening_title_tag_and_preserves_attributes() {
         "<!doctype html><html><head><title\r\n  lang=\"ja\">新标题</title></head><body></body></html>"
     );
 
-    // Ensure `<title2>` / `<titles>` remain rejected
+    // 确保 `<title2>` / `<titles>` 仍会被拒绝
     for bad_tag_html in [
         "<!doctype html><html><head><title2>Orig</title2></head></html>",
         "<!doctype html><html><head><titles>Orig</titles></head></html>",
@@ -2356,7 +2356,7 @@ fn plugins_js_ignores_leading_comments_strings_and_similar_identifiers_on_extrac
     )));
     assert!(out_plugins.contains("最初的任务"));
 
-    // Negative: only comment or `var $plugins_backup` without real `var $plugins` fails with exit 2
+    // 异常用例：仅有注释或 `var $plugins_backup` 而无实际 `var $plugins` 时，应返回退出码 2
     for bad_plugins in [
         "// var $plugins = [];\nvar $plugins_backup = [];\n",
         "/* var $plugins = []; */\nvar decoy = \"var $plugins = []\";\n",

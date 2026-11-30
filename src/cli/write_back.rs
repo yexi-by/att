@@ -15,19 +15,19 @@ use crate::layout::{
 
 #[derive(Debug, Args)]
 pub struct WriteBackArgs {
-    /// Isolated target output directory
+    /// 隔离的目标输出目录
     #[arg(long)]
     pub out: PathBuf,
 
-    /// Path to layout-rules.toml (v2)
+    /// layout-rules.toml (v2) 路径
     #[arg(long)]
     pub layout_rules: Option<PathBuf>,
 
-    /// Disable punctuation symbol_repair pass
+    /// 禁用标点修复（symbol_repair）阶段
     #[arg(long)]
     pub no_symbol_repair: bool,
 
-    /// Disable U+3000 continuation indent pass
+    /// 禁用 U+3000 续行缩进阶段
     #[arg(long)]
     pub no_continuation_indent: bool,
 }
@@ -37,7 +37,7 @@ pub fn run(cli: &Cli, args: &WriteBackArgs) -> AttResult<CommandOutput> {
     let project = db.get_project()?;
     let (cfg, _) = AppConfig::load(cli.config.as_deref(), false)?;
 
-    // 1. Strict isolation guard before loading/writing anything
+    // 1. 在读取或写入前执行严格的目录隔离检查
     let source_must_be_dir = project.adapter == AdapterKind::RpgMaker;
     let (_canon_source, _resolved_target) = validate_isolated_target_root(
         Path::new(&project.source_root),
@@ -45,11 +45,11 @@ pub fn run(cli: &Cli, args: &WriteBackArgs) -> AttResult<CommandOutput> {
         source_must_be_dir,
     )?;
 
-    // 2. Load resolved units & protected spans
+    // 2. 加载待回写单元与受保护片段
     let resolved_units = db.load_resolved_units(project.project_id)?;
     let spans_by_unit = db.load_unit_protected_spans(project.project_id)?;
 
-    // 3. Load & validate LayoutRules in memory (zero DB/disk writes on exit 2)
+    // 3. 在内存中加载并校验 LayoutRules（退出码 2 时零数据库与磁盘写入）
     let new_layout_rules: Option<LayoutRules> = match &args.layout_rules {
         Some(path) => {
             let bytes = std::fs::read(path).map_err(|err| {
@@ -78,7 +78,7 @@ pub fn run(cli: &Cli, args: &WriteBackArgs) -> AttResult<CommandOutput> {
         rules.validate_against_units(&resolved_units)?;
     }
 
-    // 4. Apply layout (symbol_repair + text_layout)
+    // 4. 应用排版处理（symbol_repair + text_layout）
     let mut wb_units: Vec<WriteBackUnit> = resolved_units
         .into_iter()
         .map(|u| WriteBackUnit {
@@ -111,7 +111,7 @@ pub fn run(cli: &Cli, args: &WriteBackArgs) -> AttResult<CommandOutput> {
         .collect();
     let units_total = final_units.len();
 
-    // 5. Execute FormatAdapter::write_back & commit DB run metadata
+    // 5. 执行 FormatAdapter::write_back 并提交数据库运行元数据
     let run_id = db.start_run(project.project_id, RunCommand::WriteBack, None, None)?;
     let adapter = adapter_for(project.adapter);
     let wb_res = adapter.write_back(WriteBackInput {

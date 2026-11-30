@@ -20,7 +20,7 @@ fn cli_help_exits_zero_and_rejects_legacy_subcommands_with_json_exit_2() {
     let help = Command::new(att_bin()).arg("--help").output().unwrap();
     assert_eq!(help.status.code(), Some(0));
 
-    // 1.0 subcommand `mv` must fail with exit code 2 and single-line JSON envelope when --json is passed
+    // 传入 --json 时，1.0 遗留子命令 `mv` 必须以退出码 2 失败并输出单行 JSON 信封
     let bad = Command::new(att_bin())
         .args(["--json", "mv", "extract"])
         .output()
@@ -35,7 +35,7 @@ fn cli_help_exits_zero_and_rejects_legacy_subcommands_with_json_exit_2() {
     assert_eq!(env["exit_code"], 2);
     assert_eq!(env["error"]["code"], "invalid_arguments");
 
-    // Unknown positional token followed by a valid subcommand must still report "cli"
+    // 未知位置参数后接合法子命令时，仍应将 command 上报为 "cli"
     let bad_mv_query = Command::new(att_bin())
         .args(["--db", "dummy.db", "--json", "mv", "query"])
         .output()
@@ -48,7 +48,7 @@ fn cli_help_exits_zero_and_rejects_legacy_subcommands_with_json_exit_2() {
     assert_eq!(env_mv_query["exit_code"], 2);
     assert_eq!(env_mv_query["error"]["code"], "invalid_arguments");
 
-    // Unknown flag on known subcommand preserves command name in JSON envelope
+    // 已知子命令携带未知选项时，JSON 信封应保留子命令名称
     let bad_query = Command::new(att_bin())
         .args(["query", "--json", "--unknown-flag"])
         .output()
@@ -85,7 +85,7 @@ fn cli_end_to_end_init_query_patch_and_status_with_json_envelopes() {
     let game_dir = tmp.path().join("game");
     std::fs::create_dir_all(&game_dir).unwrap();
 
-    // 1. init
+    // 1. 执行 init
     let init_out = Command::new(att_bin())
         .args([
             "--db",
@@ -119,7 +119,7 @@ fn cli_end_to_end_init_query_patch_and_status_with_json_envelopes() {
     assert_eq!(init_env["command"], "init");
     assert_eq!(init_env["data"]["target_lang"], "zh-Hans");
 
-    // Seed one unit via Database API to exercise query & patch CLI end-to-end
+    // 通过 Database API 预置一条单元，用于端到端测试 query 与 patch CLI
     let unit_hash = compute_source_hash("body", UnitRole::Body, "テスト");
     {
         let mut db = Database::open_existing(&db_path).unwrap();
@@ -155,7 +155,7 @@ fn cli_end_to_end_init_query_patch_and_status_with_json_envelopes() {
         .unwrap();
     }
 
-    // 2. query --json
+    // 2. 执行 query --json
     let query_out = Command::new(att_bin())
         .args([
             "--db",
@@ -173,7 +173,7 @@ fn cli_end_to_end_init_query_patch_and_status_with_json_envelopes() {
     assert_eq!(query_env["data"]["total_matched"], 1);
     let unit_id = query_env["data"]["results"][0]["unit_id"].as_i64().unwrap();
 
-    // 3. patch conflict -> exit 2 with data: {applied: 0, rolled_back: true}
+    // 3. patch 冲突 -> 退出码 2，且 data 为 {applied: 0, rolled_back: true}
     let bad_patch = Command::new(att_bin())
         .args([
             "--db",
@@ -201,7 +201,7 @@ fn cli_end_to_end_init_query_patch_and_status_with_json_envelopes() {
         "patch_validation_or_conflict"
     );
 
-    // 4. patch batch via --input JSONL -> exit 0
+    // 4. 通过 --input JSONL 批量 patch -> 退出码 0
     let patch_file = tmp.path().join("patches.jsonl");
     std::fs::write(
         &patch_file,
@@ -228,7 +228,7 @@ fn cli_end_to_end_init_query_patch_and_status_with_json_envelopes() {
     assert_eq!(good_patch_env["ok"], true);
     assert_eq!(good_patch_env["data"]["applied"], 1);
 
-    // 5. status --json (must remain read-only, i.e. no 'status' row in translation_runs)
+    // 5. 执行 status --json（必须保持只读，即 translation_runs 中不产生 'status' 记录）
     let status_out = Command::new(att_bin())
         .args(["--db", db_path.to_str().unwrap(), "--json", "status"])
         .output()
@@ -241,9 +241,9 @@ fn cli_end_to_end_init_query_patch_and_status_with_json_envelopes() {
     assert_eq!(
         status_env["data"]["recent_runs"].as_array().unwrap().len(),
         2
-    ); // init + patch
+    ); // 仅含 init 与 patch
 
-    // 6. patch via stdin (`--input -`) JSON array with --dry-run
+    // 6. 通过标准输入（`--input -`）传入 JSON 数组并执行 --dry-run
     use std::io::Write;
     let mut child = Command::new(att_bin())
         .args([
@@ -277,7 +277,7 @@ fn cli_end_to_end_init_query_patch_and_status_with_json_envelopes() {
     assert_eq!(dry_env["data"]["applied"], 0);
     assert_eq!(dry_env["data"]["validated"], 1);
 
-    // 7. duplicate init on existing DB -> exit 1
+    // 7. 对已有数据库重复执行 init -> 退出码 1
     let dup_init = Command::new(att_bin())
         .args([
             "--db",
@@ -310,7 +310,7 @@ fn cli_init_validation_and_config_parameters_parsing() {
     let game_dir = tmp.path().join("game");
     std::fs::create_dir_all(&game_dir).unwrap();
 
-    // jsonl + --flavor must exit 2
+    // jsonl 搭配 --flavor 必须返回退出码 2
     let bad_flavor = Command::new(att_bin())
         .args([
             "--db",
@@ -335,7 +335,7 @@ fn cli_init_validation_and_config_parameters_parsing() {
     assert_eq!(bad_flavor.status.code(), Some(2));
     assert!(!db_path.exists());
 
-    // Empty --name must exit 2 and MUST NOT create --db file
+    // --name 为空必须返回退出码 2 且不得创建 --db 文件
     let empty_name_db = tmp.path().join("empty_name.db");
     let bad_name = Command::new(att_bin())
         .args([
@@ -362,7 +362,7 @@ fn cli_init_validation_and_config_parameters_parsing() {
         "att init with empty --name must not create DB file"
     );
 
-    // Identical normalized source_lang and target_lang must exit 2 and MUST NOT create --db file
+    // 规范化后的 source_lang 与 target_lang 相同时，必须返回退出码 2 且不得创建 --db 文件
     let same_lang_db = tmp.path().join("same_lang.db");
     let bad_lang = Command::new(att_bin())
         .args([
@@ -389,7 +389,7 @@ fn cli_init_validation_and_config_parameters_parsing() {
         "att init with equal source/target lang must not create DB file"
     );
 
-    // Valid config with [llm.profiles.primary.parameters] parses under arbitrary_precision
+    // 含 [llm.profiles.primary.parameters] 的合法配置应在 arbitrary_precision 模式下正确解析
     let valid_toml = tmp.path().join("att.toml");
     std::fs::write(
         &valid_toml,
@@ -619,7 +619,7 @@ fn cli_patch_accepts_overlapping_opaque_spans_and_rejects_cross_nested_symmetric
         (q.results[0].unit_id, q.results[1].unit_id)
     };
 
-    // (a) Substring-overlapping opaque spans succeed -> exit 0
+    // (a) 子串重叠的 Opaque span 校验通过 -> 退出码 0
     let ok_overlap = Command::new(att_bin())
         .args([
             "--db",
@@ -643,7 +643,7 @@ fn cli_patch_accepts_overlapping_opaque_spans_and_rejects_cross_nested_symmetric
         String::from_utf8_lossy(&ok_overlap.stdout)
     );
 
-    // (b) Properly nested symmetric wrapper succeeds -> exit 0
+    // (b) 嵌套合法的对称 Wrapper 校验通过 -> 退出码 0
     let ok_wrapper = Command::new(att_bin())
         .args([
             "--db",
@@ -667,7 +667,7 @@ fn cli_patch_accepts_overlapping_opaque_spans_and_rejects_cross_nested_symmetric
         String::from_utf8_lossy(&ok_wrapper.stdout)
     );
 
-    // (b) Cross-nested symmetric wrapper rejected -> exit 2 with protected_span_mismatch
+    // (b) 交叉嵌套的对称 Wrapper 被拒绝 -> 退出码 2 且原因为 protected_span_mismatch
     let bad_wrapper = Command::new(att_bin())
         .args([
             "--db",
@@ -845,7 +845,7 @@ fn cli_patch_accepts_nested_sym_around_asym_and_substring_overlapping_wrappers()
         )
     };
 
-    // (a) Nested symmetric wrapper around asymmetric wrapper -> exit 0
+    // (a) 外层对称 Wrapper 包裹非对称 Wrapper -> 退出码 0
     let ok_sym_asym = Command::new(att_bin())
         .args([
             "--db",
@@ -869,7 +869,7 @@ fn cli_patch_accepts_nested_sym_around_asym_and_substring_overlapping_wrappers()
         String::from_utf8_lossy(&ok_sym_asym.stdout)
     );
 
-    // (a-neg) Cross-nested symmetric + asymmetric wrapper still rejected -> exit 2
+    // (a-neg) 交叉嵌套的对称 + 非对称 Wrapper 仍应被拒绝 -> 退出码 2
     let bad_asym_sym = Command::new(att_bin())
         .args([
             "--db",
@@ -894,7 +894,7 @@ fn cli_patch_accepts_nested_sym_around_asym_and_substring_overlapping_wrappers()
         "protected_span_mismatch"
     );
 
-    // (b) Substring-overlapping wrapper delimiters `<<hi>> <there>` -> exit 0
+    // (b) 定界符存在子串重叠的 Wrapper `<<hi>> <there>` -> 退出码 0
     let ok_substr = Command::new(att_bin())
         .args([
             "--db",
@@ -918,7 +918,7 @@ fn cli_patch_accepts_nested_sym_around_asym_and_substring_overlapping_wrappers()
         String::from_utf8_lossy(&ok_substr.stdout)
     );
 
-    // (b-neg) Cross-nested substring-overlapping wrapper delimiters `<<hi> <there>>` -> exit 2
+    // (b-neg) 交叉嵌套的子串重叠 Wrapper `<<hi> <there>>` -> 退出码 2
     let bad_substr = Command::new(att_bin())
         .args([
             "--db",
@@ -1139,7 +1139,7 @@ fn cli_patch_accepts_shared_wrapper_delimiters_and_opaque_containing_wrapper_del
             .unwrap()
     };
 
-    // (a) Shared closing delimiter: sequential and nested -> exit 0
+    // (a) 共享闭合定界符：并列与嵌套均通过 -> 退出码 0
     let ok_seq = run_dry_patch(
         uid_shared_close,
         "[color=1]a[/color] [color=2]b[/color]",
@@ -1164,7 +1164,7 @@ fn cli_patch_accepts_shared_wrapper_delimiters_and_opaque_containing_wrapper_del
         String::from_utf8_lossy(&ok_nested.stdout)
     );
 
-    // (a-neg) Cross-nested -> exit 2
+    // (a-neg) 交叉嵌套 -> 退出码 2
     let bad_cross = run_dry_patch(
         uid_cross_nest,
         "[color=1]a<msg>b[/color]</msg>",
@@ -1178,7 +1178,7 @@ fn cli_patch_accepts_shared_wrapper_delimiters_and_opaque_containing_wrapper_del
         "protected_span_mismatch"
     );
 
-    // (b) Opaque containing wrapper delimiter: `\V[12]` with `[`/`]` -> exit 0
+    // (b) 包含 Wrapper 定界符的 Opaque：`\V[12]` 与 `[`/`]` -> 退出码 0
     let ok_var_sep = run_dry_patch(uid_bracket_var, "\\V[12] [hp]", &bracket_var_hash);
     assert_eq!(
         ok_var_sep.status.code(),
@@ -1195,7 +1195,7 @@ fn cli_patch_accepts_shared_wrapper_delimiters_and_opaque_containing_wrapper_del
         String::from_utf8_lossy(&ok_var_nested.stdout)
     );
 
-    // (b) Opaque `<br>` with `<`/`>` -> exit 0; missing `>` -> exit 2
+    // (b) Opaque `<br>` 与 `<`/`>` -> 退出码 0；缺失 `>` -> 退出码 2
     let ok_br = run_dry_patch(uid_angle_br, "<br> <hi>", &angle_br_hash);
     assert_eq!(
         ok_br.status.code(),

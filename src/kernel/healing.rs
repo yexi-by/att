@@ -277,7 +277,7 @@ pub async fn execute_block_with_healing(
         return Err(AttError::Cancelled);
     }
 
-    // Initial attempt
+    // 首次尝试
     let mut latest_failure = match ctx.call_and_validate(block, None).await? {
         Ok(outcomes) => {
             ctx.emit_outcomes(outcomes).await?;
@@ -286,7 +286,7 @@ pub async fn execute_block_with_healing(
         Err(failure) => failure,
     };
 
-    // Tier 1: Block-level diagnostic retry
+    // Tier 1：块级诊断重试
     for _ in 0..ctx.tier1_max_retries {
         if ctx.cancel.is_cancelled() {
             return Err(AttError::Cancelled);
@@ -303,7 +303,7 @@ pub async fn execute_block_with_healing(
         }
     }
 
-    // Tier 2 -> Tier 3
+    // Tier 2 -> Tier 3：二分隔离与降级处理
     let mut local_translations: HashMap<i64, String> = HashMap::new();
     let initial_single_unit = block.target_groups.len() == 1 && block.target_units().len() == 1;
 
@@ -422,7 +422,7 @@ async fn split_and_heal_groups(
         return Ok(());
     }
 
-    // Single Group remaining -> isolate each target Unit (or go straight to Tier 3 if already retried alone)
+    // 仅剩单个 Group -> 逐一隔离每个目标 Unit（若已单独重试过则直接进入 Tier 3）
     let Some(group) = groups.first() else {
         return Ok(());
     };
@@ -500,7 +500,7 @@ async fn split_and_heal_groups(
                 ctx.emit_outcomes(outcomes).await?;
             }
             Err(unit_failure) => {
-                // Tier 3: persist structured rejection
+                // Tier 3：持久化结构化拒收记录
                 let err_json = unit_failure.to_tier3_error_json(target_uid);
                 ctx.emit_outcomes(vec![UnitTranslationOutcome::Rejected {
                     unit_id: target_uid,
