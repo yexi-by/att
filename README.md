@@ -1,8 +1,21 @@
-# ATT 2.0
+<p align="center">
+  <img src="assets/logo.png" alt="ATT Logo" width="128" />
+</p>
 
-ATT（`att`）是一款面向游戏本地化的生产级 CLI 工具链，采用 **单一内核 IR（`Scope -> Group -> Unit`）+ 唯一 6 表 SQLite + 原生 Structured Outputs 翻译内核**，原生支持 RPG Maker MV / MZ 并通过薄 `jsonl` 适配器覆盖外部引擎，配合 Agent 完成从扫描、提取、翻译、定点修补到排版写回的完整闭环。
+<h1 align="center">ATT 2.0</h1>
 
-[使用文档](docs/README.md) · [架构与 CLI 契约](docs/architecture-and-cli.md) · [翻译与排版内核](docs/translation-kernel.md) · [Agent 技能说明](skills/translate-with-att/SKILL.md)
+<p align="center">
+  面向游戏本地化的单一内核 CLI 工具链：<code>Scope -> Group -> Unit</code> IR · 6 表 SQLite · 原生 Structured Outputs · 三级自愈
+</p>
+
+<p align="center">
+  <a href="docs/README.md">使用文档</a> ·
+  <a href="docs/architecture-and-cli.md">架构与 CLI 契约</a> ·
+  <a href="docs/translation-kernel.md">翻译与排版内核</a> ·
+  <a href="skills/translate-with-att/SKILL.md">Agent 技能说明</a>
+</p>
+
+ATT（`att`）采用 **单一内核 IR（`Scope -> Group -> Unit`）+ 唯一 6 表 SQLite + 原生 Structured Outputs 翻译内核**，原生支持 RPG Maker MV / MZ 并通过薄 `jsonl` 适配器覆盖外部引擎，配合 Agent 完成从扫描、提取、翻译、定点修补到排版写回的完整闭环。
 
 ## 核心特性
 
@@ -87,7 +100,7 @@ uv run python scripts/inspect_nwjs_runtime.py inspect --game-dir D:\games\my-gam
 - `docs/`：2.0 架构与 CLI 手册、翻译内核规范、JSONL 契约、RPG Maker 规则与各引擎客观技术参考
 - `skills/translate-with-att/`：自包含 2.0 Agent 技能包
 - `scripts/`：基于 `uv` 的无状态 Python 辅具
-- `assets/`：随仓开源字体（`assets/fonts/`）与 MV 姓名牌插件（`assets/plugins/ATT_NamePlate.js`）
+- `assets/`：项目图标（`assets/logo.png`、`assets/att.ico`）、随仓开源字体（`assets/fonts/`）与 MV 姓名牌插件（`assets/plugins/ATT_NamePlate.js`）
 - `licenses/`：上游组件与字体许可说明
 
 ## 许可
