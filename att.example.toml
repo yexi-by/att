@@ -1,0 +1,58 @@
+# ATT 2.0 配置文件模板（UTF-8）
+# 发现顺序：./att.toml -> ~/.config/att/att.toml -> <att 可执行文件同目录>/att.toml
+# 也可通过全局参数 --config <PATH> 显式指定。
+# 注意：所有配置表均严格校验字段名，未声明键将触发校验错误。
+
+[translation]
+# 默认使用的 LLM Profile 名称（对应 [llm.profiles.<ID>]）
+default_profile = "primary"
+
+# TaskBlock 装箱目标字符数（按静态 masked_source 累加，不跨 Scope 或拆散完整 Group）
+target_task_user_message_characters = 16000
+
+# 同 Scope 内向下一块注入的前文滑窗 Group 数（跨 Scope 自动归零）
+sliding_window_groups = 3
+
+# 语义校验失败时的 Tier 1 块级诊断重试次数
+tier1_max_retries = 1
+
+[write_back]
+# 写回前对 status = 'translated' 的译文执行保守标点配对修复（跳过 patched 人工定稿）
+repair_punctuation = true
+
+# 在 11 组成对符号内续行行首（零宽控制符之后）自动补全 U+3000 全角空格
+complete_continuation_whitespace = true
+
+[llm.profiles.primary]
+# 接口协议："chat_completions" 或 "responses"
+protocol = "chat_completions"
+
+# OpenAI 兼容服务基础地址或完整端点
+url = "https://api.example.com/v1"
+
+# 优先从指定环境变量读取 API 密钥；也可使用 api_key 直接填写（切勿提交真实密钥）
+api_key_env = "ATT_LLM_API_KEY"
+# api_key = "replace-with-api-key"
+
+# 目标模型 ID
+model = "gpt-4o-mini"
+
+# 结构化输出模式："strict"（原生 JSON Schema）或 "repair_fallback"（兼容降级修复）
+structured_outputs = "strict"
+
+# 并发请求数上限、每分钟请求数（RPM）限速、传输层重试次数与单次请求总超时（毫秒）
+max_concurrent_requests = 16
+rpm_limit = 500
+max_transport_retries = 5
+request_timeout_ms = 120000
+
+# 可选 HTTP/SOCKS 代理地址（字符串；省略表示直连）
+# proxy = "http://127.0.0.1:7890"
+
+# 可选自定义 HTTP 请求头
+# [llm.profiles.primary.extra_headers]
+# x-session-id = "att-project"
+
+# 可选模型附加请求参数（透传至底层请求体）
+# [llm.profiles.primary.parameters]
+# reasoning_effort = "medium"

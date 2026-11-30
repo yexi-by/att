@@ -3,7 +3,7 @@
     {
       "alias": "noto-sans-sc",
       "copyright": "© 2014-2021 Adobe (http://www.adobe.com/).",
-      "file": "skills/translate-with-att/assets/fonts/NotoSansCJKsc-Regular.otf",
+      "file": "assets/fonts/NotoSansCJKsc-Regular.otf",
       "internal_family": "Noto Sans CJK SC",
       "internal_version": "Version 2.004;hotconv 1.0.118;makeotfexe 2.5.65603",
       "license": "licenses/fonts/Noto-CJK-OFL-1.1.txt",
@@ -19,7 +19,7 @@
     {
       "alias": "noto-serif-sc",
       "copyright": "© 2017-2024 Adobe (http://www.adobe.com/).",
-      "file": "skills/translate-with-att/assets/fonts/NotoSerifCJKsc-Regular.otf",
+      "file": "assets/fonts/NotoSerifCJKsc-Regular.otf",
       "internal_family": "Noto Serif CJK SC",
       "internal_version": "Version 2.003;hotconv 1.1.1;makeotfexe 2.6.0",
       "license": "licenses/fonts/Noto-CJK-OFL-1.1.txt",
@@ -35,7 +35,7 @@
     {
       "alias": "lxgw-wenkai",
       "copyright": "Copyright 2022-2026 LXGW; Copyright 2020 The Klee Project Authors",
-      "file": "skills/translate-with-att/assets/fonts/LXGWWenKaiGB-Regular.ttf",
+      "file": "assets/fonts/LXGWWenKaiGB-Regular.ttf",
       "internal_family": "LXGW WenKai GB",
       "internal_version": "Version 1.522; March 17, 2026",
       "license": "licenses/fonts/LXGW-WenKai-GB-OFL-1.1.txt",

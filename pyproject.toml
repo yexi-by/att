@@ -1,0 +1,36 @@
+[project]
+name = "att-scripts"
+version = "2.0.0"
+description = "Stateless Python 3.14+ utility scripts for ATT 2.0"
+requires-python = ">=3.14"
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "pytest>=9.0",
+    "ruff>=0.17",
+    "ty>=0.0.113",
+    "basedpyright>=1.40",
+]
+
+[tool.uv]
+package = false
+
+[tool.ruff]
+target-version = "py314"
+line-length = 110
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "I", "SIM", "UP", "PTH", "RUF"]
+
+[tool.ty.environment]
+python-version = "3.14"
+
+[tool.basedpyright]
+pythonVersion = "3.14"
+typeCheckingMode = "strict"
+include = ["scripts"]
+
+[tool.pytest.ini_options]
+testpaths = ["scripts/tests"]
+pythonpath = ["scripts"]

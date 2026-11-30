@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "characters": [
+    {
+      "id": "alice",
+      "source_names": ["アリス", "Alice"],
+      "zh_name": "爱丽丝",
+      "gender": "female",
+      "first_person": "私（わたし）",
+      "speech_style": "平时礼貌克制使用敬语，情绪失控时转为破碎短句与直白表达",
+      "personality": "外冷内热、骄傲但敏感",
+      "relationships": [
+        {
+          "target_id": "hero",
+          "relation": "搭档 / 暗恋",
+          "address_as": "大人 / 你"
+        }
+      ],
+      "nsfw_register_notes": "亲密场景从羞耻抗拒自然过渡到放荡语域"
+    }
+  ]
+}

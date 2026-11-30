@@ -1,0 +1,11 @@
+version = 2
+
+[[rule]]
+kinds = ['dialogue', 'narration']
+roles = ['body']
+pattern = '\[wait:[0-9]+\]'
+
+[[rule]]
+scopes = ['jsonl:story/chapter-01.ks']
+kinds = ['dialogue', 'ui']
+pattern = '<ruby>(?<text>.*?)</ruby>'

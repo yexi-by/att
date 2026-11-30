@@ -1,0 +1,15 @@
+version = 2
+
+[[rule]]
+pattern = '\\SE\[[^]]+\]'
+
+[[rule]]
+kinds = ['dialogue', 'choice']
+roles = ['body', 'choice']
+pattern = '<msg>(?<text>.*?)</msg>'
+
+[[rule]]
+scopes = ['rpgm:data/Map023.json']
+kinds = ['database', 'system', 'scrolling', 'plugin']
+unit_keys = ['body']
+pattern = '\{icon:[0-9]+\}'

@@ -1,0 +1,22 @@
+version = 2
+
+[defaults]
+repair_punctuation = true
+continuation_indent = true
+
+[[rule]]
+max_fullwidth_chars = 22
+kinds = ['dialogue', 'scrolling']
+roles = ['body']
+exclude_unit_ids = [1042]
+
+[[rule]]
+max_fullwidth_chars = 18
+unit_ids = [1042]
+continuation_indent = true
+
+[[rule]]
+max_fullwidth_chars = 26
+source_files = ['data/Items.json', 'data/Skills.json']
+kinds = ['database']
+roles = ['description']

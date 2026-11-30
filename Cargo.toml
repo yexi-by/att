@@ -1,0 +1,53 @@
+[workspace]
+members = [".", "crates/att-json-repair"]
+default-members = [".", "crates/att-json-repair"]
+resolver = "3"
+
+[workspace.package]
+version = "2.0.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+repository = "https://github.com/yexi-by/att"
+
+[package]
+name = "att"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "ATT 2.0: 单一内核游戏翻译引擎与批处理状态机"
+
+[dependencies]
+att-json-repair = { path = "crates/att-json-repair" }
+aho-corasick = "1.1.4"
+clap = { version = "4.6.1", features = ["derive"] }
+futures-util = "0.3.31"
+governor = "0.10.4"
+httpdate = "1.0.3"
+icu_properties = "2.2.0"
+pcre2 = "0.2.11"
+rayon = "1.12.0"
+reqwest = { version = "0.13.4", default-features = false, features = ["native-tls", "json", "stream"] }
+rusqlite = { version = "0.40.1", default-features = false, features = ["bundled"] }
+secrecy = { version = "0.10.3", features = ["serde"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = { version = "1.0.149", features = ["arbitrary_precision", "preserve_order", "raw_value"] }
+sha2 = "0.10.9"
+tempfile = "3.27.0"
+thiserror = "2"
+time = { version = "0.3.53", features = ["formatting", "macros", "parsing"] }
+tokio = { version = "1.52.3", features = ["rt-multi-thread", "time", "sync", "net", "signal", "macros", "io-util"] }
+tokio-util = "0.7"
+toml = "1.1.4"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicode-normalization = "0.1.25"
+unicode-segmentation = "1.12.0"
+unicode-width = "0.2.1"
+url = "2.5.8"
+zeroize = "1.9.0"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"

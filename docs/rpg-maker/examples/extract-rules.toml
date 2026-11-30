@@ -1,0 +1,30 @@
+version = 2
+
+[[rule]]
+file = 'QuestEntries.json'
+path = '[].title'
+decode_json = false
+pattern = '\A(?<text>.+)\z'
+kind = 'database'
+role = 'title'
+
+[[rule]]
+plugin = 'QuestWindow'
+path = 'entries[].title'
+kind = 'plugin'
+role = 'title'
+
+[[rule]]
+code = 356
+parameter = 0
+pattern = '\ADisplayNotice\s+(?<text>.+)\z'
+kind = 'plugin'
+role = 'message'
+
+[[rule]]
+code = 357
+parameter = 3
+path = '[""].payload.title'
+decode_json = true
+kind = 'plugin'
+role = 'title'

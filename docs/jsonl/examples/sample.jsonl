@@ -1,0 +1,3 @@
+{"scope":"story/chapter-01.ks","scope_title":"第一章 序幕","group_id":"opening-scene","kind":"dialogue","context_note":"主角初次进入房间","units":[{"unit_id":"speaker","role":"speaker","text":"アリス"},{"unit_id":"body","role":"body","text":"こんにちは。\n一緒に行きませんか？"}]}
+{"scope":"story/chapter-01.ks","group_id":"opening-choice","kind":"choice","units":[{"unit_id":"prompt","role":"prompt","text":"一緒に行きますか？"},{"unit_id":"accept","role":"choice","text":"はい"},{"unit_id":"decline","role":"choice","text":"いいえ"}]}
+{"scope":"ui/settings.json","scope_title":"系统设置","group_id":"settings-menu","kind":"ui","units":[{"unit_id":"title","role":"title","text":"設定"},{"unit_id":"volume","role":"label","text":"音量","meta":{"widget":"slider"}}]}

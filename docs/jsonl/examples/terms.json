@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "terms": [
+    {
+      "source": "アリス",
+      "target": "爱丽丝",
+      "note": "女主角姓名"
+    },
+    {
+      "source": "王都",
+      "target": "王都",
+      "note": "地名专名"
+    }
+  ]
+}

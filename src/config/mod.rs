@@ -1,0 +1,344 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use secrecy::{ExposeSecret, SecretString};
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::error::{AttError, AttResult};
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppConfig {
+    #[serde(default)]
+    pub translation: TranslationConfig,
+    #[serde(default)]
+    pub write_back: WriteBackConfig,
+    #[serde(default)]
+    pub llm: LlmConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TranslationConfig {
+    #[serde(default = "default_profile_name")]
+    pub default_profile: String,
+    #[serde(default = "default_target_task_chars")]
+    pub target_task_user_message_characters: usize,
+    #[serde(default = "default_sliding_window_groups")]
+    pub sliding_window_groups: usize,
+    #[serde(default = "default_tier1_max_retries")]
+    pub tier1_max_retries: usize,
+}
+
+impl Default for TranslationConfig {
+    fn default() -> Self {
+        Self {
+            default_profile: default_profile_name(),
+            target_task_user_message_characters: default_target_task_chars(),
+            sliding_window_groups: default_sliding_window_groups(),
+            tier1_max_retries: default_tier1_max_retries(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WriteBackConfig {
+    #[serde(default = "default_true")]
+    pub repair_punctuation: bool,
+    #[serde(default = "default_true")]
+    pub complete_continuation_whitespace: bool,
+}
+
+impl Default for WriteBackConfig {
+    fn default() -> Self {
+        Self {
+            repair_punctuation: true,
+            complete_continuation_whitespace: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LlmConfig {
+    #[serde(default)]
+    pub profiles: BTreeMap<String, LlmProfileConfig>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LlmProtocol {
+    ChatCompletions,
+    Responses,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StructuredOutputsMode {
+    #[default]
+    Strict,
+    RepairFallback,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LlmProfileConfig {
+    pub protocol: LlmProtocol,
+    pub url: String,
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<SecretString>,
+    pub model: String,
+    #[serde(default)]
+    pub structured_outputs: StructuredOutputsMode,
+    #[serde(default = "default_max_concurrent")]
+    pub max_concurrent_requests: usize,
+    #[serde(default = "default_rpm_limit")]
+    pub rpm_limit: u32,
+    #[serde(default = "default_max_transport_retries")]
+    pub max_transport_retries: usize,
+    #[serde(default = "default_request_timeout_ms")]
+    pub request_timeout_ms: u64,
+    #[serde(default)]
+    pub proxy: Option<String>,
+    #[serde(default)]
+    pub extra_headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub parameters: BTreeMap<String, Value>,
+}
+
+impl LlmProfileConfig {
+    pub fn resolve_api_key(&self) -> AttResult<SecretString> {
+        if let Some(env_name) = &self.api_key_env
+            && let Ok(val) = std::env::var(env_name)
+            && !val.trim().is_empty()
+        {
+            return Ok(SecretString::from(val));
+        }
+        if let Some(key) = &self.api_key
+            && !key.expose_secret().trim().is_empty()
+        {
+            return Ok(key.clone());
+        }
+        if let Some(env_name) = &self.api_key_env {
+            return Err(AttError::fatal(
+                "missing_api_key",
+                format!(
+                    "environment variable `{env_name}` is unset or empty and no fallback `api_key` is configured"
+                ),
+            ));
+        }
+        Err(AttError::fatal(
+            "missing_api_key",
+            "neither `api_key_env` nor `api_key` is configured for this LLM profile",
+        ))
+    }
+}
+
+fn default_profile_name() -> String {
+    "primary".to_string()
+}
+
+fn default_target_task_chars() -> usize {
+    16_000
+}
+
+fn default_sliding_window_groups() -> usize {
+    3
+}
+
+fn default_tier1_max_retries() -> usize {
+    1
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_max_concurrent() -> usize {
+    16
+}
+
+fn default_rpm_limit() -> u32 {
+    500
+}
+
+fn default_max_transport_retries() -> usize {
+    5
+}
+
+fn default_request_timeout_ms() -> u64 {
+    120_000
+}
+
+impl AppConfig {
+    pub fn load(explicit: Option<&Path>, required: bool) -> AttResult<(Self, Option<PathBuf>)> {
+        let candidate = match explicit {
+            Some(path) => {
+                if !path.is_file() {
+                    return Err(AttError::fatal(
+                        "config_not_found",
+                        format!("config file does not exist: {}", path.display()),
+                    ));
+                }
+                Some(path.to_path_buf())
+            }
+            None => discover_default_config_path(),
+        };
+
+        let Some(path) = candidate else {
+            if required {
+                return Err(AttError::fatal(
+                    "config_not_found",
+                    "no `att.toml` found in `./att.toml`, `~/.config/att/att.toml`, or next to `att` executable",
+                ));
+            }
+            return Ok((Self::default(), None));
+        };
+
+        let raw = std::fs::read_to_string(&path).map_err(|err| {
+            AttError::fatal(
+                "config_read_failed",
+                format!("failed to read config `{}`: {err}", path.display()),
+            )
+        })?;
+        let cfg: AppConfig = toml::from_str(&raw).map_err(|err| {
+            AttError::fatal(
+                "invalid_config",
+                format!("failed to parse `{}`: {err}", path.display()),
+            )
+        })?;
+        cfg.validate()?;
+        Ok((cfg, Some(path)))
+    }
+
+    pub fn validate(&self) -> AttResult<()> {
+        if self.translation.target_task_user_message_characters == 0 {
+            return Err(AttError::fatal(
+                "invalid_config",
+                "`translation.target_task_user_message_characters` must be > 0",
+            ));
+        }
+        for (id, profile) in &self.llm.profiles {
+            if id.trim().is_empty() {
+                return Err(AttError::fatal(
+                    "invalid_config",
+                    "LLM profile id cannot be empty",
+                ));
+            }
+            if profile.model.trim().is_empty() {
+                return Err(AttError::fatal(
+                    "invalid_config",
+                    format!("LLM profile `{id}` has empty `model`"),
+                ));
+            }
+            let parsed_url = url::Url::parse(&profile.url).map_err(|_| {
+                AttError::fatal(
+                    "invalid_config",
+                    format!("LLM profile `{id}` has invalid `url`: {}", profile.url),
+                )
+            })?;
+            if !matches!(parsed_url.scheme(), "http" | "https") || parsed_url.host_str().is_none() {
+                return Err(AttError::fatal(
+                    "invalid_config",
+                    format!(
+                        "LLM profile `{id}` `url` must be an http/https URL with a host: {}",
+                        profile.url
+                    ),
+                ));
+            }
+            if let Some(env_name) = &profile.api_key_env
+                && env_name.trim().is_empty()
+            {
+                return Err(AttError::fatal(
+                    "invalid_config",
+                    format!("LLM profile `{id}` has blank `api_key_env`"),
+                ));
+            }
+            if let Some(proxy_raw) = &profile.proxy {
+                if proxy_raw.trim().is_empty() {
+                    return Err(AttError::fatal(
+                        "invalid_config",
+                        format!("LLM profile `{id}` has blank `proxy`"),
+                    ));
+                }
+                let parsed_proxy = url::Url::parse(proxy_raw).map_err(|_| {
+                    AttError::fatal(
+                        "invalid_config",
+                        format!("LLM profile `{id}` has invalid `proxy` URL: {proxy_raw}"),
+                    )
+                })?;
+                if !matches!(
+                    parsed_proxy.scheme(),
+                    "http" | "https" | "socks5" | "socks5h"
+                ) || parsed_proxy.host_str().is_none()
+                {
+                    return Err(AttError::fatal(
+                        "invalid_config",
+                        format!(
+                            "LLM profile `{id}` `proxy` must use http/https/socks5/socks5h with a host: {proxy_raw}"
+                        ),
+                    ));
+                }
+            }
+            if profile.max_concurrent_requests == 0 {
+                return Err(AttError::fatal(
+                    "invalid_config",
+                    format!("LLM profile `{id}` requires `max_concurrent_requests > 0`"),
+                ));
+            }
+            if profile.rpm_limit == 0 {
+                return Err(AttError::fatal(
+                    "invalid_config",
+                    format!("LLM profile `{id}` requires `rpm_limit > 0`"),
+                ));
+            }
+            if profile.request_timeout_ms == 0 {
+                return Err(AttError::fatal(
+                    "invalid_config",
+                    format!("LLM profile `{id}` requires `request_timeout_ms > 0`"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn profile(&self, requested: Option<&str>) -> AttResult<(String, &LlmProfileConfig)> {
+        let id = requested.unwrap_or(&self.translation.default_profile);
+        let profile = self.llm.profiles.get(id).ok_or_else(|| {
+            AttError::fatal(
+                "profile_not_found",
+                format!("LLM profile `{id}` not found in `att.toml`"),
+            )
+        })?;
+        Ok((id.to_string(), profile))
+    }
+}
+
+fn discover_default_config_path() -> Option<PathBuf> {
+    let cwd = PathBuf::from("att.toml");
+    if cwd.is_file() {
+        return Some(cwd);
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+    {
+        let user_cfg = home.join(".config").join("att").join("att.toml");
+        if user_cfg.is_file() {
+            return Some(user_cfg);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let exe_cfg = dir.join("att.toml");
+        if exe_cfg.is_file() {
+            return Some(exe_cfg);
+        }
+    }
+    None
+}
