@@ -784,3 +784,230 @@ roles = ['body']
     );
     assert_eq!(warnings.len(), 4);
 }
+
+#[test]
+fn write_back_layout_with_spans_does_not_blindly_scan_unlisted_rpgm_controls() {
+    // 传入 Some(&spans_by_unit) 时完全信任落库 protected_spans：
+    // MV 游戏的 \PX[5] 与 Plain 槽位的 \C[1] 若不在 spans 中，不得被盲扫当作 0 宽控制码。
+    let mut spans_by_unit: HashMap<i64, Vec<ProtectedSpan>> = HashMap::new();
+    spans_by_unit.insert(1, Vec::new());
+    spans_by_unit.insert(2, Vec::new());
+
+    let mut plain_unit = make_unit(
+        2,
+        GroupKind::Ui,
+        UnitRole::Title,
+        UnitStatus::Translated,
+        "「甲\n\\C[1]乙」",
+        "「甲\n\\C[1]乙」",
+    );
+    plain_unit.resolved.locator_json = json!({"kind": "rpgm_map_display"});
+
+    let mut units = vec![
+        make_unit(
+            1,
+            GroupKind::Dialogue,
+            UnitRole::Body,
+            UnitStatus::Translated,
+            "「甲\n\\PX[5]乙」",
+            "「甲\n\\PX[5]乙」",
+        ),
+        plain_unit,
+    ];
+
+    let rules = LayoutRules::parse_toml(
+        r#"
+version = 2
+[[rule]]
+max_fullwidth_chars = 5
+unit_ids = [1, 2]
+"#,
+    )
+    .unwrap();
+
+    let warnings = apply_write_back_layout_with_spans(
+        &mut units,
+        Some(&spans_by_unit),
+        Some(&rules),
+        LayoutOptions {
+            repair_punctuation: false,
+            continuation_indent: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // U+3000 必须插在可见文本 `\PX[5]` / `\C[1]` 之前（而不是被误认控制符后插到其后）
+    assert_eq!(units[0].output_text, "「甲\n　\\PX[5]乙」");
+    assert_eq!(units[1].output_text, "「甲\n　\\C[1]乙」");
+    // 两行宽度均为 2 + 6 + 4 = 12 cells 与 2 + 5 + 4 = 11 cells，超过上限 10 cells 必须上报溢出
+    assert_eq!(warnings.len(), 2);
+    assert!(warnings[0].message.contains("12"));
+    assert!(warnings[1].message.contains("11"));
+}
+
+#[test]
+fn write_back_layout_default_path_exempts_prohibited_roles_and_partial_rpgm_rules() {
+    let mut choice_loc_unit = make_unit(
+        3,
+        GroupKind::Choice,
+        UnitRole::Text,
+        UnitStatus::Translated,
+        "「甲\n乙」",
+        "「甲\n乙」",
+    );
+    choice_loc_unit.resolved.locator_json = json!({"kind": "rpgm_event_choice"});
+
+    let mut partial_rule_unit = make_unit(
+        4,
+        GroupKind::Plugin,
+        UnitRole::Text,
+        UnitStatus::Translated,
+        "「甲\n乙」",
+        "「甲\n乙」",
+    );
+    partial_rule_unit.resolved.locator_json = json!({
+        "kind": "rpgm_rule",
+        "decode_json": false,
+        "partial_match": true,
+        "literal_prefix": "",
+        "literal_suffix": ""
+    });
+
+    let mut nested_rule_unit = make_unit(
+        5,
+        GroupKind::Plugin,
+        UnitRole::Text,
+        UnitStatus::Translated,
+        "「甲\n乙」",
+        "「甲\n乙」",
+    );
+    nested_rule_unit.resolved.locator_json = json!({
+        "kind": "rpgm_rule",
+        "decode_json": true,
+        "literal_prefix": "",
+        "literal_suffix": ""
+    });
+
+    let mut full_rule_unit = make_unit(
+        6,
+        GroupKind::Plugin,
+        UnitRole::Text,
+        UnitStatus::Translated,
+        "「甲\n乙」",
+        "「甲\n乙」",
+    );
+    full_rule_unit.resolved.locator_json = json!({
+        "kind": "rpgm_rule",
+        "decode_json": false,
+        "partial_match": false,
+        "match_span": null,
+        "literal_prefix": "",
+        "literal_suffix": ""
+    });
+
+    let mut units = vec![
+        make_unit(
+            1,
+            GroupKind::Dialogue,
+            UnitRole::Speaker,
+            UnitStatus::Translated,
+            "「甲\n乙」",
+            "「甲\n乙」",
+        ),
+        make_unit(
+            2,
+            GroupKind::Choice,
+            UnitRole::Choice,
+            UnitStatus::Translated,
+            "「甲\n乙」",
+            "「甲\n乙」",
+        ),
+        choice_loc_unit,
+        partial_rule_unit,
+        nested_rule_unit,
+        full_rule_unit,
+        make_unit(
+            7,
+            GroupKind::Dialogue,
+            UnitRole::Body,
+            UnitStatus::Translated,
+            "「甲\n乙」",
+            "「甲\n乙」",
+        ),
+    ];
+
+    let spans_by_unit: HashMap<i64, Vec<ProtectedSpan>> = HashMap::new();
+    let warnings = apply_write_back_layout_with_spans(
+        &mut units,
+        Some(&spans_by_unit),
+        None,
+        LayoutOptions {
+            repair_punctuation: true,
+            continuation_indent: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(warnings.is_empty());
+
+    // 禁止排版的角色与局部/嵌套 rpgm_rule 在默认路径下绝不插入 U+3000
+    assert_eq!(units[0].output_text, "「甲\n乙」");
+    assert_eq!(units[1].output_text, "「甲\n乙」");
+    assert_eq!(units[2].output_text, "「甲\n乙」");
+    assert_eq!(units[3].output_text, "「甲\n乙」");
+    assert_eq!(units[4].output_text, "「甲\n乙」");
+    // 整串 rpgm_rule 与普通对话正文仍正常执行续行缩进
+    assert_eq!(units[5].output_text, "「甲\n　乙」");
+    assert_eq!(units[6].output_text, "「甲\n　乙」");
+}
+
+#[test]
+fn write_back_layout_preserves_global_span_quota_across_lines() {
+    let spans = vec![ProtectedSpan::Opaque {
+        token: "⟪p1⟫".into(),
+        original: "　".into(),
+        start_byte: 0,
+        end_byte: "　".len(),
+    }];
+    let mut spans_by_unit = HashMap::new();
+    spans_by_unit.insert(1, spans);
+
+    let rules = LayoutRules::parse_toml(
+        r#"
+version = 2
+[[rule]]
+max_fullwidth_chars = 5
+unit_ids = [1]
+"#,
+    )
+    .unwrap();
+
+    // 第 1 行消费掉唯一的 `　` 保护段（0 宽）；第 2 行自动插入的续行缩进 `　` 必须计入 2 cells，
+    // 总宽 12 cells > 10 cells 上限，绝不可因按行重扫而误算成 0 宽掩盖溢出！
+    let mut units = vec![make_unit(
+        1,
+        GroupKind::Dialogue,
+        UnitRole::Body,
+        UnitStatus::Translated,
+        "　「甲乙丙丁\n戊己庚辛」",
+        "　「甲乙丙丁\n戊己庚辛」",
+    )];
+
+    let warnings = apply_write_back_layout_with_spans(
+        &mut units,
+        Some(&spans_by_unit),
+        Some(&rules),
+        LayoutOptions {
+            repair_punctuation: false,
+            continuation_indent: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    assert_eq!(units[0].output_text, "　「甲乙丙丁\n　戊己庚辛」");
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].message.contains("12"));
+    assert!(warnings[0].message.contains("10"));
+}

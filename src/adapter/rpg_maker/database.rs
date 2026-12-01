@@ -4,7 +4,8 @@ use serde_json::{Map, Value, json};
 
 use crate::adapter::rpg_maker::events::{EventContext, extract_event_list, write_back_event_list};
 use crate::adapter::rpg_maker::rules::{
-    CollisionRegistry, CompiledExtractRule, CompiledMvDialogueRule, PhysStep, RuleWriteBackMutation,
+    CollisionRegistry, CompiledExtractRule, CompiledMvDialogueRule, ExtractTelemetry, PhysStep,
+    RuleWriteBackMutation,
 };
 use crate::error::{AttError, AttResult};
 use crate::ir::{
@@ -519,6 +520,7 @@ pub fn extract_common_events_scope(
     mv_dialogue_rules: &[CompiledMvDialogueRule],
     code_rules: &[&CompiledExtractRule],
     collisions: &mut CollisionRegistry,
+    telemetry: &mut ExtractTelemetry,
 ) -> AttResult<Option<IrScope>> {
     let arr = root.as_array().ok_or_else(|| {
         AttError::validation(
@@ -572,6 +574,7 @@ pub fn extract_common_events_scope(
             mv_dialogue_rules,
             code_rules,
             collisions,
+            telemetry,
             &mut groups,
         )?;
     }
@@ -598,6 +601,7 @@ pub fn extract_troops_scope(
     mv_dialogue_rules: &[CompiledMvDialogueRule],
     code_rules: &[&CompiledExtractRule],
     collisions: &mut CollisionRegistry,
+    telemetry: &mut ExtractTelemetry,
 ) -> AttResult<Option<IrScope>> {
     let arr = root.as_array().ok_or_else(|| {
         AttError::validation(
@@ -665,6 +669,7 @@ pub fn extract_troops_scope(
                 mv_dialogue_rules,
                 code_rules,
                 collisions,
+                telemetry,
                 &mut groups,
             )?;
         }
@@ -697,6 +702,7 @@ pub fn extract_map_scope(
     code_rules: &[&CompiledExtractRule],
     map_file_rules: &[&CompiledExtractRule],
     collisions: &mut CollisionRegistry,
+    telemetry: &mut ExtractTelemetry,
 ) -> AttResult<Option<IrScope>> {
     let obj = root.as_object().ok_or_else(|| {
         AttError::validation(
@@ -843,6 +849,7 @@ pub fn extract_map_scope(
                     mv_dialogue_rules,
                     code_rules,
                     collisions,
+                    telemetry,
                     &mut groups,
                 )?;
             }
@@ -851,7 +858,15 @@ pub fn extract_map_scope(
 
     // 对当前地图应用 `Map*.json` 文件规则
     for rule in map_file_rules {
-        super::apply_file_rule_to_groups(rule, root, &source_file, collisions, &mut groups)?;
+        super::apply_file_rule_to_groups(
+            rule,
+            root,
+            &source_file,
+            flavor,
+            collisions,
+            telemetry,
+            &mut groups,
+        )?;
     }
 
     if groups.is_empty() {
@@ -909,8 +924,8 @@ pub fn write_back_array_db(
     rule_mutations: &[RuleWriteBackMutation],
 ) -> AttResult<usize> {
     let arr = root.as_array_mut().ok_or_else(|| {
-        AttError::fatal(
-            "write_back_target_mismatch",
+        AttError::validation(
+            "write_back_source_mismatch",
             format!("`data/{file_name}` must be a JSON array"),
         )
     })?;
@@ -940,11 +955,20 @@ pub fn write_back_array_db(
             .get_mut(entry_idx)
             .and_then(Value::as_object_mut)
             .ok_or_else(|| {
-                AttError::fatal(
-                    "write_back_target_mismatch",
+                AttError::validation(
+                    "write_back_source_mismatch",
                     format!("`data/{file_name}[{entry_idx}]` is not an object"),
                 )
             })?;
+        let actual_text = obj.get(field).and_then(Value::as_str);
+        if actual_text != Some(u.source_text.as_str()) {
+            return Err(AttError::validation(
+                "write_back_source_mismatch",
+                format!(
+                    "`data/{file_name}[{entry_idx}].{field}` source text mismatch; re-run `att extract`"
+                ),
+            ));
+        }
         obj.insert(field.to_string(), Value::String(u.final_text.clone()));
         written += 1;
     }
@@ -979,11 +1003,19 @@ pub fn write_back_system_json(
                 )
             })?;
         let slot = root.pointer_mut(ptr).ok_or_else(|| {
-            AttError::fatal(
-                "write_back_target_mismatch",
+            AttError::validation(
+                "write_back_source_mismatch",
                 format!("`data/System.json` missing JSON pointer `{ptr}`"),
             )
         })?;
+        if slot.as_str() != Some(u.source_text.as_str()) {
+            return Err(AttError::validation(
+                "write_back_source_mismatch",
+                format!(
+                    "`data/System.json` pointer `{ptr}` source text mismatch; re-run `att extract`"
+                ),
+            ));
+        }
         *slot = Value::String(u.final_text.clone());
         written += 1;
 
@@ -1038,8 +1070,8 @@ pub fn write_back_common_events(
 
     if !by_ce.is_empty() {
         let arr = root.as_array_mut().ok_or_else(|| {
-            AttError::fatal(
-                "write_back_target_mismatch",
+            AttError::validation(
+                "write_back_source_mismatch",
                 "`data/CommonEvents.json` must be a JSON array",
             )
         })?;
@@ -1050,8 +1082,8 @@ pub fn write_back_common_events(
                 .and_then(|o| o.get_mut("list"))
                 .and_then(Value::as_array_mut)
                 .ok_or_else(|| {
-                    AttError::fatal(
-                        "write_back_target_mismatch",
+                    AttError::validation(
+                        "write_back_source_mismatch",
                         format!("`data/CommonEvents.json[{ce_idx}].list` not found"),
                     )
                 })?;
@@ -1106,8 +1138,8 @@ pub fn write_back_troops(
 
     if !by_page.is_empty() {
         let arr = root.as_array_mut().ok_or_else(|| {
-            AttError::fatal(
-                "write_back_target_mismatch",
+            AttError::validation(
+                "write_back_source_mismatch",
                 "`data/Troops.json` must be a JSON array",
             )
         })?;
@@ -1122,8 +1154,8 @@ pub fn write_back_troops(
                 .and_then(|p| p.get_mut("list"))
                 .and_then(Value::as_array_mut)
                 .ok_or_else(|| {
-                    AttError::fatal(
-                        "write_back_target_mismatch",
+                    AttError::validation(
+                        "write_back_source_mismatch",
                         format!("`data/Troops.json[{troop_idx}].pages[{page_idx}].list` not found"),
                     )
                 })?;
@@ -1167,11 +1199,19 @@ pub fn write_back_map_json(
                 .and_then(Value::as_str)
                 .unwrap_or("/displayName");
             let slot = root.pointer_mut(ptr).ok_or_else(|| {
-                AttError::fatal(
-                    "write_back_target_mismatch",
+                AttError::validation(
+                    "write_back_source_mismatch",
                     format!("`data/{file_name}` missing `{ptr}`"),
                 )
             })?;
+            if slot.as_str() != Some(u.source_text.as_str()) {
+                return Err(AttError::validation(
+                    "write_back_source_mismatch",
+                    format!(
+                        "`data/{file_name}` `{ptr}` source text mismatch; re-run `att extract`"
+                    ),
+                ));
+            }
             *slot = Value::String(u.final_text.clone());
             written += 1;
         } else {
@@ -1206,8 +1246,8 @@ pub fn write_back_map_json(
             .and_then(|o| o.get_mut("events"))
             .and_then(Value::as_array_mut)
             .ok_or_else(|| {
-                AttError::fatal(
-                    "write_back_target_mismatch",
+                AttError::validation(
+                    "write_back_source_mismatch",
                     format!("`data/{file_name}.events` not found"),
                 )
             })?;
@@ -1225,11 +1265,26 @@ pub fn write_back_map_json(
                 })
             }
             .ok_or_else(|| {
-                AttError::fatal(
-                    "write_back_target_mismatch",
+                AttError::validation(
+                    "write_back_source_mismatch",
                     format!("`data/{file_name}` missing event {ev_idx_or_id}"),
                 )
             })?;
+
+            if let Some(expected_ev_id) = ev_units[0]
+                .locator_json
+                .get("event_id")
+                .and_then(Value::as_u64)
+                && let Some(actual_ev_id) = ev_obj.get("id").and_then(Value::as_u64)
+                && actual_ev_id != expected_ev_id
+            {
+                return Err(AttError::validation(
+                    "write_back_source_mismatch",
+                    format!(
+                        "`data/{file_name}` events[{ev_idx_or_id}] event id mismatch: expected {expected_ev_id}, found {actual_ev_id}"
+                    ),
+                ));
+            }
 
             let list = ev_obj
                 .get_mut("pages")
@@ -1239,8 +1294,8 @@ pub fn write_back_map_json(
                 .and_then(|p| p.get_mut("list"))
                 .and_then(Value::as_array_mut)
                 .ok_or_else(|| {
-                    AttError::fatal(
-                        "write_back_target_mismatch",
+                    AttError::validation(
+                        "write_back_source_mismatch",
                         format!(
                             "`data/{file_name}` missing event {ev_idx_or_id} page {page_idx} list"
                         ),

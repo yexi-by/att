@@ -1335,3 +1335,640 @@ fn cli_explicit_invalid_or_missing_config_exits_1_across_init_mine_query_patch()
         assert_eq!(patch_env["error"]["code"], expected_code);
     }
 }
+
+#[test]
+fn cli_patch_reset_to_pending_batch_reset_and_single_clear_review_flags() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join(".att").join("att.db");
+    let src_dir = tmp.path().join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+
+    let h1 = compute_source_hash("u1", UnitRole::Body, "テスト一");
+    let h2 = compute_source_hash("u2", UnitRole::Body, "テスト二");
+    let (u1, u2) = {
+        let mut db = Database::open_or_create(&db_path).unwrap();
+        let proj = db
+            .init_project(&att::db::repo::InitProjectParams {
+                name: "patch-cli-enh".to_string(),
+                adapter: att::ir::AdapterKind::Jsonl,
+                engine_flavor: None,
+                source_lang: "ja".to_string(),
+                target_lang: "zh-Hans".to_string(),
+                source_root: src_dir.to_string_lossy().into_owned(),
+            })
+            .unwrap();
+        db.reextract_ir(
+            proj.project_id,
+            &[IrScope {
+                scope_key: "jsonl:ch01.jsonl".to_string(),
+                scope_ordinal: 0,
+                title: "ch01".to_string(),
+                source_file: "ch01.jsonl".to_string(),
+                metadata_json: serde_json::json!({}),
+                groups: vec![IrGroup {
+                    group_key: "g0".to_string(),
+                    group_ordinal: 0,
+                    kind: GroupKind::Dialogue,
+                    context_note: "序章".to_string(),
+                    metadata_json: serde_json::json!({}),
+                    units: vec![
+                        IrUnit {
+                            unit_key: "u1".to_string(),
+                            unit_ordinal: 0,
+                            role: UnitRole::Body,
+                            source_text: "テスト一".to_string(),
+                            source_hash: h1.clone(),
+                            locator_json: serde_json::json!({"kind": "jsonl", "file": "ch01.jsonl", "line": 1, "group_id": "g0", "unit_id": "u1"}),
+                            protected_spans: vec![],
+                            initial_status: UnitStatus::Pending,
+                        },
+                        IrUnit {
+                            unit_key: "u2".to_string(),
+                            unit_ordinal: 1,
+                            role: UnitRole::Body,
+                            source_text: "テスト二".to_string(),
+                            source_hash: h2.clone(),
+                            locator_json: serde_json::json!({"kind": "jsonl", "file": "ch01.jsonl", "line": 2, "group_id": "g0", "unit_id": "u2"}),
+                            protected_spans: vec![],
+                            initial_status: UnitStatus::Pending,
+                        },
+                    ],
+                }],
+            }],
+            false,
+        )
+        .unwrap();
+        let q = db
+            .query_units(proj.project_id, &att::db::repo::QueryFilter::default())
+            .unwrap();
+        (q.results[0].unit_id, q.results[1].unit_id)
+    };
+
+    // 1. 单条 patch 不传 --clear-review-flags 时自动重算 review_flags（检出假名残余）
+    let p_res = Command::new(att_bin())
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "--json",
+            "patch",
+            "--unit-id",
+            &u1.to_string(),
+            "--text",
+            "测试テスト",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(p_res.status.code(), Some(0));
+
+    let q1 = Command::new(att_bin())
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "--json",
+            "query",
+            "--unit-id",
+            &u1.to_string(),
+        ])
+        .output()
+        .unwrap();
+    let q1_env: Value = serde_json::from_slice(&q1.stdout).unwrap();
+    assert_eq!(
+        q1_env["data"]["results"][0]["review_flags"],
+        serde_json::json!(["source_residual"])
+    );
+
+    // 2. 单条 patch 传 --clear-review-flags 清空标旗
+    let p_clear = Command::new(att_bin())
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "--json",
+            "patch",
+            "--unit-id",
+            &u1.to_string(),
+            "--text",
+            "测试テスト",
+            "--clear-review-flags",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(p_clear.status.code(), Some(0));
+    let q2 = Command::new(att_bin())
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "--json",
+            "query",
+            "--unit-id",
+            &u1.to_string(),
+        ])
+        .output()
+        .unwrap();
+    let q2_env: Value = serde_json::from_slice(&q2.stdout).unwrap();
+    assert_eq!(
+        q2_env["data"]["results"][0]["review_flags"],
+        serde_json::json!([])
+    );
+
+    // 3. --reset-to-pending 不带任何筛选条件 -> 退出码 2 防误清全库
+    let bad_reset = Command::new(att_bin())
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "--json",
+            "patch",
+            "--reset-to-pending",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_reset.status.code(), Some(2));
+    let bad_reset_env: Value = serde_json::from_slice(&bad_reset.stdout).unwrap();
+    assert_eq!(bad_reset_env["error"]["code"], "missing_reset_filter");
+
+    // 4. --reset-to-pending --dry-run 返回受影响数与样例但不写库
+    let dry_reset = Command::new(att_bin())
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "--json",
+            "patch",
+            "--reset-to-pending",
+            "--status",
+            "patched",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(dry_reset.status.code(), Some(0));
+    let dry_reset_env: Value = serde_json::from_slice(&dry_reset.stdout).unwrap();
+    assert_eq!(dry_reset_env["data"]["matched"], 1);
+    assert_eq!(dry_reset_env["data"]["reset"], 0);
+    assert_eq!(dry_reset_env["data"]["dry_run"], true);
+    assert_eq!(dry_reset_env["data"]["samples"][0]["unit_id"], u1);
+
+    // 5. 批量 JSONL 混合 patch u2 与 action="reset" 重置 u1（无需 translated_text）
+    let batch_file = tmp.path().join("mixed.jsonl");
+    std::fs::write(
+        &batch_file,
+        format!(
+            "{{\"unit_id\":{u1},\"action\":\"reset\",\"expected_source_hash\":\"{h1}\"}}\n{{\"unit_id\":{u2},\"translated_text\":\"测试二\",\"expected_source_hash\":\"{h2}\"}}\n"
+        ),
+    )
+    .unwrap();
+    let mix_out = Command::new(att_bin())
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "--json",
+            "patch",
+            "--input",
+            batch_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        mix_out.status.code(),
+        Some(0),
+        "stdout={}",
+        String::from_utf8_lossy(&mix_out.stdout)
+    );
+    let mix_env: Value = serde_json::from_slice(&mix_out.stdout).unwrap();
+    assert_eq!(mix_env["data"]["applied"], 2);
+    assert_eq!(mix_env["data"]["patched"], 1);
+    assert_eq!(mix_env["data"]["reset"], 1);
+
+    // 6. --reset-to-pending 实际提交重置 u2
+    let real_reset = Command::new(att_bin())
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "--json",
+            "patch",
+            "--reset-to-pending",
+            "--unit-id",
+            &u2.to_string(),
+            "--scope",
+            "jsonl:ch01.jsonl",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(real_reset.status.code(), Some(0));
+    let real_reset_env: Value = serde_json::from_slice(&real_reset.stdout).unwrap();
+    assert_eq!(real_reset_env["data"]["reset"], 1);
+}
+
+#[test]
+fn cli_human_mode_prints_warnings_and_error_details_and_write_back_guards_and_lock() {
+    let tmp = TempDir::new().unwrap();
+    let src_dir = tmp.path().join("jsonl_src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::write(
+        src_dir.join("ch01.jsonl"),
+        concat!(
+            "{\"scope\":\"ch01\",\"group_id\":\"g0\",\"kind\":\"dialogue\",\"units\":[{\"unit_id\":\"body\",\"role\":\"body\",\"text\":\"こんにちは世界\"}]}\n",
+            "{\"scope\":\"ch01\",\"group_id\":\"g1\",\"kind\":\"ui\",\"units\":[{\"unit_id\":\"title\",\"role\":\"title\",\"text\":\"長いタイトル文字列\"}]}\n"
+        ),
+    )
+    .unwrap();
+
+    let db_path = tmp.path().join(".att").join("att.db");
+    let init = Command::new(att_bin())
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "init",
+            "--name",
+            "human-guard-test",
+            "--adapter",
+            "jsonl",
+            "--source-lang",
+            "ja",
+            "--target-lang",
+            "zh-Hans",
+            "--source",
+            src_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(init.status.code(), Some(0));
+
+    let ext = Command::new(att_bin())
+        .args(["--db", db_path.to_str().unwrap(), "extract"])
+        .output()
+        .unwrap();
+    assert_eq!(ext.status.code(), Some(0));
+
+    let q_out = Command::new(att_bin())
+        .args(["--db", db_path.to_str().unwrap(), "--json", "query"])
+        .output()
+        .unwrap();
+    let q_env: Value = serde_json::from_slice(&q_out.stdout).unwrap();
+    let body_id = q_env["data"]["results"][0]["unit_id"].as_i64().unwrap();
+    let title_id = q_env["data"]["results"][1]["unit_id"].as_i64().unwrap();
+
+    // 1. 非 --json 模式下，patch 冲突必须在 stderr 打印可读 details（含原因与哈希对比）
+    let bad_patch_human = Command::new(att_bin())
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "patch",
+            "--unit-id",
+            &body_id.to_string(),
+            "--text",
+            "你好世界",
+            "--expected-source-hash",
+            &"a".repeat(64),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_patch_human.status.code(), Some(2));
+    let stderr_bad = String::from_utf8_lossy(&bad_patch_human.stderr);
+    assert!(stderr_bad.contains("error [patch_validation_or_conflict]:"));
+    assert!(stderr_bad.contains("source_hash_mismatch"));
+    assert!(stderr_bad.contains(&"a".repeat(64)));
+
+    // 2. 写入一条超长不可断词的合法译文以在 write-back 触发 layout_overflow 告警
+    let ok_patch = Command::new(att_bin())
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "patch",
+            "--unit-id",
+            &body_id.to_string(),
+            "--text",
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+            "--clear-review-flags",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(ok_patch.status.code(), Some(0));
+
+    let layout_rules = tmp.path().join("layout.toml");
+    std::fs::write(
+        &layout_rules,
+        "version = 2\n\n[[rule]]\nmax_fullwidth_chars = 6\nroles = ['body']\n",
+    )
+    .unwrap();
+    let out_warn = tmp.path().join("out_warn");
+    let wb_human = Command::new(att_bin())
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "write-back",
+            "--out",
+            out_warn.to_str().unwrap(),
+            "--layout-rules",
+            layout_rules.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(wb_human.status.code(), Some(0));
+    let wb_stderr = String::from_utf8_lossy(&wb_human.stderr);
+    assert!(
+        wb_stderr.contains("warning [layout_overflow]:"),
+        "expected layout_overflow warning on stderr, got: {wb_stderr}"
+    );
+
+    // --quiet 静默成功路径的人类输出与告警
+    let out_quiet = tmp.path().join("out_quiet");
+    let wb_quiet = Command::new(att_bin())
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "--quiet",
+            "write-back",
+            "--out",
+            out_quiet.to_str().unwrap(),
+            "--layout-rules",
+            layout_rules.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(wb_quiet.status.code(), Some(0));
+    assert!(wb_quiet.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&wb_quiet.stderr).contains("warning ["));
+
+    // 3. 排版后守卫：若 layout-rules 将单行 Title 折行，write-back 必须以退出码 2 拒绝写出坏文件
+    let p_title = Command::new(att_bin())
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "patch",
+            "--unit-id",
+            &title_id.to_string(),
+            "--text",
+            "第一部分，第二部分标题",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(p_title.status.code(), Some(0));
+
+    let bad_title_layout = tmp.path().join("bad_title_layout.toml");
+    std::fs::write(
+        &bad_title_layout,
+        "version = 2\n\n[[rule]]\nmax_fullwidth_chars = 4\nroles = ['title']\n",
+    )
+    .unwrap();
+    let out_post_fail = tmp.path().join("out_post_fail");
+    let wb_post = Command::new(att_bin())
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "--json",
+            "write-back",
+            "--out",
+            out_post_fail.to_str().unwrap(),
+            "--layout-rules",
+            bad_title_layout.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(wb_post.status.code(), Some(2));
+    let wb_post_env: Value = serde_json::from_slice(&wb_post.stdout).unwrap();
+    assert_eq!(wb_post_env["error"]["code"], "write_back_validation_failed");
+    assert_eq!(wb_post_env["error"]["details"]["stage"], "post_layout");
+    assert!(
+        !out_post_fail.exists(),
+        "post-layout failure must not write output files"
+    );
+
+    // 4. 排版前守卫：绕过 patch 直接把脏空白译文写入 DB -> write-back 拒绝写出任何文件
+    {
+        let db = Database::open_existing(&db_path).unwrap();
+        db.connection()
+            .execute(
+                "UPDATE units SET status = 'translated', translated_text = '   ' WHERE unit_id = ?1",
+                [body_id],
+            )
+            .unwrap();
+    }
+    let out_pre_fail = tmp.path().join("out_pre_fail");
+    let wb_pre = Command::new(att_bin())
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "--json",
+            "write-back",
+            "--out",
+            out_pre_fail.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(wb_pre.status.code(), Some(2));
+    let wb_pre_env: Value = serde_json::from_slice(&wb_pre.stdout).unwrap();
+    assert_eq!(wb_pre_env["error"]["code"], "write_back_validation_failed");
+    assert_eq!(wb_pre_env["error"]["details"]["stage"], "pre_layout");
+    assert!(
+        !out_pre_fail.exists(),
+        "pre-layout failure must not write output files"
+    );
+
+    // 5. 跨进程项目锁：持有 ProjectLock 时写命令返回 project_locked，读命令（query/status）仍正常放行
+    let lock = att::db::ProjectLock::try_acquire(&db_path).unwrap();
+    let locked_patch = Command::new(att_bin())
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "--json",
+            "patch",
+            "--unit-id",
+            &body_id.to_string(),
+            "--text",
+            "恢复有效译文",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(locked_patch.status.code(), Some(1));
+    let locked_env: Value = serde_json::from_slice(&locked_patch.stdout).unwrap();
+    assert_eq!(locked_env["error"]["code"], "project_locked");
+
+    let unlocked_query = Command::new(att_bin())
+        .args(["--db", db_path.to_str().unwrap(), "--json", "query"])
+        .output()
+        .unwrap();
+    assert_eq!(unlocked_query.status.code(), Some(0));
+
+    let unlocked_status = Command::new(att_bin())
+        .args(["--db", db_path.to_str().unwrap(), "--json", "status"])
+        .output()
+        .unwrap();
+    assert_eq!(unlocked_status.status.code(), Some(0));
+
+    drop(lock);
+    let after_unlock = Command::new(att_bin())
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "--json",
+            "patch",
+            "--unit-id",
+            &body_id.to_string(),
+            "--text",
+            "恢复有效译文",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(after_unlock.status.code(), Some(0));
+}
+
+#[test]
+fn cli_query_all_role_source_file_and_init_update_source_migration() {
+    let tmp = TempDir::new().unwrap();
+    let src_v1 = tmp.path().join("src_v1");
+    let src_v2 = tmp.path().join("src_v2");
+    std::fs::create_dir_all(&src_v1).unwrap();
+    std::fs::create_dir_all(&src_v2).unwrap();
+
+    let mut ch1_lines = String::new();
+    for i in 0..55 {
+        let role = if i % 5 == 0 { "speaker" } else { "body" };
+        ch1_lines.push_str(&format!(
+            "{{\"scope\":\"ch01\",\"group_id\":\"g{i}\",\"kind\":\"dialogue\",\"context_note\":\"scene_{i}\",\"units\":[{{\"unit_id\":\"u{i}\",\"role\":\"{role}\",\"text\":\"台詞{i}\"}}]}}\n"
+        ));
+    }
+    let ch2_lines = "{\"scope\":\"ch02\",\"group_id\":\"g0\",\"kind\":\"ui\",\"context_note\":\"chapter2\",\"units\":[{\"unit_id\":\"u0\",\"role\":\"title\",\"text\":\"第二章\"}]}\n";
+    std::fs::write(src_v1.join("ch01.jsonl"), &ch1_lines).unwrap();
+    std::fs::write(src_v1.join("ch02.jsonl"), ch2_lines).unwrap();
+    std::fs::write(src_v2.join("ch01.jsonl"), &ch1_lines).unwrap();
+    std::fs::write(src_v2.join("ch02.jsonl"), ch2_lines).unwrap();
+
+    let db_path = tmp.path().join(".att").join("att.db");
+    let init = Command::new(att_bin())
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "--json",
+            "init",
+            "--name",
+            "query-migrate-test",
+            "--adapter",
+            "jsonl",
+            "--source-lang",
+            "ja",
+            "--target-lang",
+            "zh-Hans",
+            "--source",
+            src_v1.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(init.status.code(), Some(0));
+
+    let ext = Command::new(att_bin())
+        .args(["--db", db_path.to_str().unwrap(), "--json", "extract"])
+        .output()
+        .unwrap();
+    assert_eq!(ext.status.code(), Some(0));
+
+    // 默认 query 截断为 50 条；--all 返回全部 56 条
+    let q_default = Command::new(att_bin())
+        .args(["--db", db_path.to_str().unwrap(), "--json", "query"])
+        .output()
+        .unwrap();
+    let q_default_env: Value = serde_json::from_slice(&q_default.stdout).unwrap();
+    assert_eq!(q_default_env["data"]["total_matched"], 56);
+    assert_eq!(
+        q_default_env["data"]["results"].as_array().unwrap().len(),
+        50
+    );
+
+    let q_all = Command::new(att_bin())
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "--json",
+            "query",
+            "--all",
+            "--before",
+            "0",
+            "--after",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    let q_all_env: Value = serde_json::from_slice(&q_all.stdout).unwrap();
+    assert_eq!(q_all_env["data"]["total_matched"], 56);
+    assert_eq!(q_all_env["data"]["results"].as_array().unwrap().len(), 56);
+
+    // --role 与 --source-file 筛选，且暴露 source_file 与 context_note
+    let q_filtered = Command::new(att_bin())
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "--json",
+            "query",
+            "--role",
+            "title",
+            "--source-file",
+            "ch02.jsonl",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(q_filtered.status.code(), Some(0));
+    let q_filtered_env: Value = serde_json::from_slice(&q_filtered.stdout).unwrap();
+    assert_eq!(q_filtered_env["data"]["total_matched"], 1);
+    assert_eq!(
+        q_filtered_env["data"]["results"][0]["source_file"],
+        "ch02.jsonl"
+    );
+    assert_eq!(
+        q_filtered_env["data"]["results"][0]["context_note"],
+        "chapter2"
+    );
+
+    // att init --update-source 安全迁移 source_root（无需重复传 --name/--adapter 等必填项）
+    let bad_meta = Command::new(att_bin())
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "--json",
+            "init",
+            "--update-source",
+            "--adapter",
+            "rpg_maker",
+            "--source",
+            src_v2.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_meta.status.code(), Some(2));
+    let bad_meta_env: Value = serde_json::from_slice(&bad_meta.stdout).unwrap();
+    assert_eq!(bad_meta_env["error"]["code"], "immutable_project_metadata");
+
+    let migrate = Command::new(att_bin())
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "--json",
+            "init",
+            "--update-source",
+            "--source",
+            src_v2.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        migrate.status.code(),
+        Some(0),
+        "stdout={}",
+        String::from_utf8_lossy(&migrate.stdout)
+    );
+    let migrate_env: Value = serde_json::from_slice(&migrate.stdout).unwrap();
+    assert_eq!(migrate_env["data"]["updated_source"], true);
+    assert!(
+        migrate_env["data"]["source_root"]
+            .as_str()
+            .unwrap()
+            .ends_with("src_v2")
+    );
+
+    // 删除旧目录 src_v1 后，extract 应直接使用新路径 src_v2 正常成功
+    std::fs::remove_dir_all(&src_v1).unwrap();
+    let ext_after = Command::new(att_bin())
+        .args(["--db", db_path.to_str().unwrap(), "--json", "extract"])
+        .output()
+        .unwrap();
+    assert_eq!(ext_after.status.code(), Some(0));
+    let ext_after_env: Value = serde_json::from_slice(&ext_after.stdout).unwrap();
+    assert_eq!(ext_after_env["data"]["unchanged"], 56);
+}

@@ -70,17 +70,25 @@ Project (1)
 
 `units.status` 严格限定为 5 个状态：
 
-- `pending`：等待翻译（Extract 准入通过的新增条目，或 `source_hash` 变化后重置的 `translated`/`rejected` 条目）。
+- `pending`：等待翻译（Extract 准入通过的新增条目、`source_hash` 变化后重置的 `translated`/`rejected` 条目，或经 `att patch --reset-to-pending` / 批量 `"action": "reset"` 重置回待译的条目）。
 - `skipped`：Extract 译前语言准入判定无需翻译（纯空白、全占位符或非源语），作为同组只读上下文；`write-back` 原样输出 `source_text`。
 - `translated`：LLM 翻译及占位符双向校验通过，等待写出或人工定稿。
-- `patched`：经 `att patch` 写入的人工/Agent 定稿；常规 `att translate` 一律跳过（除非传入 `--overwrite-patched`）；重提取若 `source_hash` 变化，默认保留 `patched` 并追加 `stale_patch_source_changed` 标记（除非传入 `--reset-changed-patched`）。
-- `rejected`：翻译内核 Tier 3 隔离后仍未通过校验（结构化错误记入 `units.error_json`），由 `att query --status rejected` 与 `att patch` 接管，或经 `att translate --retry-rejected` 重试。
+- `patched`：经 `att patch` 写入的人工/Agent 定稿；常规 `att translate` 在 SQL 写入层默认附加 `AND status != 'patched'` 保护不覆写人工定稿（除非显式传入 `--overwrite-patched`）；重提取若 `source_hash` 变化，默认保留 `patched` 并追加 `stale_patch_source_changed` 标记（除非传入 `--reset-changed-patched`）。
+- `rejected`：翻译内核 Tier 3 隔离后仍未通过校验，或重提取 `placeholders.toml` 变更导致既有译文不兼容新保护段（结构化错误记入 `units.error_json`），由 `att query --status rejected` 与 `att patch` 接管，或经 `att translate --retry-rejected` 重试。
 
-### 3.2 幂等重提取与两阶段正偏移更新
+### 3.2 幂等重提取、占位符规则联动与两阶段正偏移更新
 
 重新运行 `att extract` 时按 `(scope_key, group_key, unit_key)` 匹配现有记录：
-- `source_hash` 未变：保留已有 `translated_text`、`status`、`review_flags_json` 与 `error_json`，仅更新变化的序号或 `locator_json`。
+- `source_hash` 未变且 `protected_spans_json` 未变：保留已有 `translated_text`、`status`、`review_flags_json` 与 `error_json`，仅更新变化的序号或 `locator_json`。
+- `source_hash` 未变但 `protected_spans_json` 发生变化（如调整 `placeholders.toml`）：
+  - `pending`/`skipped` 单元同步更新为新的 `initial_status`；
+  - `translated`/`patched` 单元按新 `protected_spans` 复验既有译文：兼容则保留原状态，不兼容则**保留原 `translated_text` 文本**并转为 `rejected`（向 `error_json` 写入 `placeholder_rules_changed_incompatible` 并上报告警），防止陈旧译文静默写回。
 - 因 `CHECK (*_ordinal >= 0)` 与 `UNIQUE (..., *_ordinal)` 约束，重排或插入序号时在同一 SQLite 事务内先加上正偏移 `+1_000_000_000` 腾出非负区间，再写入归一化序号 `0..N-1`。
+
+### 3.3 跨进程项目锁与精确取消
+
+- **轻量排他项目锁**：全部写命令（`init`、`extract`、`mine`、`translate`、`patch`、`write-back`）基于 `<db_path>.lock` 与 OS 非阻塞排他文件锁防并发写库冲突；若项目已被其他写进程锁定，立即返回错误码 `project_locked`（退出码 `1`），进程退出时由操作系统自动释放。只读命令（`query`、`status`）不加排他锁，可在长任务运行期间并发检索。
+- **精确取消**：进程内登记自身启动的活跃 `run_id`；收到 `SIGINT` 时仅将本进程尚未结束的活跃 `run_id` 标记为 `cancelled`，不误改其他进程或无关运行记录。
 
 ## 4. `att.toml` 配置契约
 
@@ -100,16 +108,16 @@ Project (1)
 
 | 子命令 | 参数契约 | 核心职责 |
 |---|---|---|
-| `att init` | `--name <NAME> --adapter <rpg_maker\|jsonl> [--flavor <mv\|mz>] --source-lang <BCP47> --target-lang <BCP47> --source <DIR>` | 初始化 6 表 `att.db` 并冻结项目元数据 |
-| `att extract` | `[--rules <FILE>] [--dialogue-rules <FILE>] [--placeholders <FILE>] [--reset-changed-patched]` | 提取 IR、执行占位符保护与语言准入判定 |
+| `att init` | `--name <NAME> --adapter <rpg_maker\|jsonl> [--flavor <mv\|mz>] --source-lang <BCP47> --target-lang <BCP47> --source <DIR>`；或 `--update-source --source <NEW_DIR>` | 初始化 6 表 `att.db` 并冻结项目元数据；传入 `--update-source` 时在源目录移动后安全更新已有项目的 `source_root`（免重复填必填元数据，若显式传入则校验与既有冻结元数据一致） |
+| `att extract` | `[--rules <FILE>] [--dialogue-rules <FILE>] [--placeholders <FILE>] [--reset-changed-patched]` | 提取 IR、执行占位符保护与语言准入判定，汇总适配器与规则变更告警 |
 | `att mine` | `[--profile <ID>] [--model <MODEL>] [--reasoning-effort <LEVEL>] [--out <DIR>] [--scope <KEY...>] [--chunk-chars <N>] [--limit <N>] [--reset]` | 全引擎并发 LLM 挖掘术语与角色卡候选、Aho-Corasick 反幻觉频次校验、`mine_state` 断点续跑并写出 `terms.candidates.json` 与 `characters.candidates.json` |
-| `att translate` | `[--profile <ID>] [--model <MODEL>] [--reasoning-effort <LEVEL>] [--terms <FILE>] [--cards <FILE>] [--retry-rejected] [--overwrite-patched] [--limit <N>] [--fail-on-rejected]` | 装箱 TaskBlock、Prompt Caching、并发请求与三级自愈 |
-| `att query` | `[--status <STATUS...>] [--scope <KEY>] [--kind <KIND>] [--unit-id <ID...>] [--search <SUBSTR>] [--flag <FLAG>] [--before <N>] [--after <N>] [--limit <N>] [--offset <N>]` | 检索状态与诊断，返回同 Scope 内前后各 `N` 条只读上下文（跨 Scope 自动截断） |
-| `att patch` | `[--unit-id <ID> --text <STR> [--expected-source-hash <SHA256>]] [--input <FILE\|->] [--dry-run]` | 单条或批量 JSON/JSONL 原子修补（`BEGIN IMMEDIATE`，校验乐观锁与保护段还原） |
-| `att write-back` | `--out <TARGET_DIR> [--layout-rules <FILE>] [--no-symbol-repair] [--no-continuation-indent]` | 执行 `symbol_repair`、`text_layout` 并输出到隔离目标目录 |
+| `att translate` | `[--profile <ID>] [--model <MODEL>] [--reasoning-effort <LEVEL>] [--terms <FILE>] [--cards <FILE>] [--scope <KEY>] [--retry-rejected] [--overwrite-patched] [--limit <N>] [--fail-on-rejected]` | 装箱 TaskBlock、Prompt Caching、并发请求与三级自愈；`--scope` 限定仅翻译指定 Scope |
+| `att query` | `[--status <STATUS...>] [--scope <KEY>] [--kind <KIND>] [--role <ROLE>] [--source-file <REL_PATH>] [--unit-id <ID...>] [--search <SUBSTR>] [--flag <FLAG>] [--before <N>] [--after <N>] [--limit <N> \| --all] [--offset <N>]` | 检索状态与诊断（返回 `source_file`、`context_note` 及同 Scope 内前后各 `N` 条只读上下文，跨 Scope 自动截断） |
+| `att patch` | `[--unit-id <ID> --text <STR> [--expected-source-hash <SHA256>] [--clear-review-flags]]` \| `[--input <FILE\|->]` \| `[--reset-to-pending (--unit-id <ID...> \| --scope <KEY> \| --flag <FLAG> \| --status <translated\|patched\|rejected>...)]` `[--dry-run]` | 单条/批量 JSON/JSONL 原子修补与按条件重置回 `pending`（`BEGIN IMMEDIATE`，校验乐观锁、译文硬不变量与保护段还原） |
+| `att write-back` | `--out <TARGET_DIR> [--layout-rules <FILE>] [--no-symbol-repair] [--no-continuation-indent]` | 排版前后复验全部 `translated`/`patched` 单元的占位符完整性与译文硬不变量，执行 `symbol_repair`、`text_layout` 并输出到隔离目标目录 |
 | `att status` | `[--check-llm] [--profile <ID>] [--model <MODEL>] [--reasoning-effort <LEVEL>]` | 汇总 6 表计数、Review 分布与运行记录；`--check-llm` 支持未初始化 DB 时直接探测指定配置档端点与结构化输出 |
 
-### 5.1 `--json` 全局输出信封
+### 5.1 `--json` 全局输出信封、人类模式与日志详细度
 
 启用 `--json` 时，`stdout` 输出单行 JSON（诊断日志走 `stderr`）：
 
@@ -124,19 +132,30 @@ Project (1)
 }
 ```
 
+- **人类可读模式（未传 `--json`）**：
+  - 成功路径（未传 `--quiet`）：在人类摘要输出后，若存在 `warnings`，于 `stderr` 输出告警总数与前 20 条明细（`warning [<code>]: <message>`），超出 20 条时提示总数与 `--json` 查看全量。
+  - 错误路径：在 `error [<code>]: <message>` 之后，若存在结构化 `details`，于 `stderr` 格式化输出可读详情（包括 `patch` 冲突清单、`write-back` 违例清单、`llm_http_error` 状态码/重试次数/响应摘录等）。
+- **默认日志级别（`stderr`）**：长耗时子命令 `translate` 与 `mine` 在未传 `--quiet` 且 `verbose == 0` 时默认启用 `att=info,warn` 输出实时进度与降级日志（不写入 `stdout`，保持 `--json` 单行输出纯净）；其余短命令默认保持 `warn`，可通过 `-v`/`-vv`/`-vvv` 提升至 `info`/`debug`/`trace`，`-q/--quiet` 降至 `error`。
+
 ### 5.2 退出码表
 
 | 退出码 | 名称 | 触发条件与事务语义 |
 |---:|---|---|
 | `0` | `SUCCESS` | 命令成功完成；`att translate` 存在 `rejected` 且未传 `--fail-on-rejected` 时仍返回 `0`；`--dry-run` 无冲突返回 `0` |
-| `1` | `FATAL_ERROR` | 数据库未初始化/非 v2 Schema、配置无效、IO 错误、往返失败、LLM 传输耗尽或 `--fail-on-rejected` 命中 `rejected` |
-| `2` | `VALIDATION_OR_CONFLICT` | CLI 参数错误、TOML/JSONL 校验失败、规则路径冲突、`att patch` 乐观锁或保护段校验冲突（**整批零写入回滚**） |
-| `130` | `CANCELLED` | 收到 `SIGINT` / `Ctrl-C` / `Ctrl-Break`：停止派发新请求，已提交原子批次保留，进行中任务回滚并写入 `translation_runs.status = 'cancelled'` |
+| `1` | `FATAL_ERROR` | 数据库未初始化/非 v2 Schema、项目被并发写锁占用（`project_locked`）、配置无效、IO 错误、往返失败、LLM 传输耗尽或 `--fail-on-rejected` 命中 `rejected` |
+| `2` | `VALIDATION_OR_CONFLICT` | CLI 参数错误、TOML/JSONL 校验失败、规则路径冲突、`att patch` 乐观锁/硬不变量/保护段校验冲突（**整批零写入回滚**）、`att write-back` 排版前后强不变量或保护段复验失败（`write_back_validation_failed`，**零文件写出**） |
+| `130` | `CANCELLED` | 收到 `SIGINT` / `Ctrl-C` / `Ctrl-Break`：停止派发新请求，已提交原子批次保留，进行中任务回滚并仅将本进程活跃 `run_id` 写入 `translation_runs.status = 'cancelled'` |
 
-## 6. `att query` 与 `att patch` 契约要点
+## 6. `att query`、`att patch` 与 `att write-back` 契约要点
 
-- **`att query`**：默认 `--before 2 --after 2`、`--limit 50 --offset 0`。上下文严格沿 `(scope_ordinal, group_ordinal, unit_ordinal)` 在同一 Scope 内切片，不混入其他 Scope 文本。
+- **`att query`**：默认 `--before 2 --after 2`、`--limit 50 --offset 0`。支持 `--role`、`--source-file`（自动将 `\` 规范化为 `/`）及 `--all`（关闭默认 50 条截断导出全量，与 `--limit` 互斥）；每条结果暴露 `source_file` 与 `context_note`。上下文严格沿 `(scope_ordinal, group_ordinal, unit_ordinal)` 在同一 Scope 内切片，不混入其他 Scope 文本。
 - **`att patch`**：
   - 接收**还原后的最终目标文本**（直接书写 `\V[12]`、`<msg>...</msg>` 或字面量 `⟪`/`⟫`，不可使用临时 `⟪v1⟫` 等短占位符）。
-  - 批量模式支持 JSON 数组或 JSONL 每行对象：`{"unit_id": 1042, "translated_text": "...", "expected_source_hash": "<64-hex>", "clear_review_flags": true}`。
-  - 任意一条存在 `unit_id` 缺失、`expected_source_hash` 不匹配，或破坏 `"opaque"` 多重集 / `"wrapper"` 成对嵌套时，整批事务立即回滚并返回退出码 `2`。
+  - 强校验译文硬不变量（非空原文不得产出空/纯空白译文，豁免含 `\u{000c}`；禁止 `\r`/`\0`/BOM `\u{FEFF}`；`speaker`/`choice`/`name`/`title`/`label` 在原文无 `\n` 时禁止含 `\n`）与单元级保护段还原（含 RPG Maker 新增内置控制符拦截）。
+  - 审校标记重算：单条传 `--clear-review-flags` 或批量置 `"clear_review_flags": true` 时清空 `review_flags_json = '[]'`；否则按项目语言、数据库已存术语/角色卡 `allowed_terms` 与 `terminology_mismatch` 自动重算最新 `review_flags_json`。
+  - 批量模式支持 JSON 数组或 JSONL 每行对象：
+    - 修补：`{"unit_id": 1042, "translated_text": "...", "expected_source_hash": "<64-hex>", "clear_review_flags": true}`（`"action": "patch"` 可省略）；
+    - 重置：`{"unit_id": 1042, "action": "reset", "expected_source_hash": "<64-hex>"}`（不可传 `translated_text`，将单元重置为 `status = 'pending', translated_text = NULL, review_flags_json = '[]', error_json = NULL, retry_count = 0`）。
+  - 条件重置模式：`--reset-to-pending` 须至少指定 `--unit-id`、`--scope`、`--flag` 或 `--status <translated|patched|rejected>` 之一（防误清全库；未指定 `--status` 时默认仅命中 `translated`/`patched`/`rejected`，不触碰 `skipped`），支持 `--dry-run` 返回受影响总数与最多 20 条样例。
+  - 任意一条存在 `unit_id` 缺失、`expected_source_hash` 不匹配、硬不变量违规或破坏保护段结构时，整批事务立即回滚并返回退出码 `2`。
+- **`att write-back`**：在排版前（`pre_layout`）与排版后（`post_layout`）两阶段对全部 `translated`/`patched` 单元复验保护段完整性与译文硬不变量；任何违例均以 `write_back_validation_failed`（退出码 `2`）中止，不写入任何目标文件。

@@ -1221,3 +1221,194 @@ pattern = '\A(?<text>[^:]+)'
         "这是一段很长的前半部分译文内容，应该被拒绝换行:これは後半部分"
     );
 }
+
+#[test]
+fn cli_extract_rule_reorder_preserves_patched_and_incremental_write_back_preserves_fonts() {
+    let tmp = TempDir::new().unwrap();
+    let game = tmp.path().join("mz_cli_incremental");
+    fs::create_dir_all(game.join("data")).unwrap();
+    fs::create_dir_all(game.join("fonts")).unwrap();
+    write_json(
+        &game.join("data/System.json"),
+        &json!({
+            "gameTitle": "元のタイトル",
+            "terms": {"basic": [], "commands": [], "params": [], "messages": {}}
+        }),
+    );
+    write_json(&game.join("data/Extra0.json"), &json!({"title": "ゼロ"}));
+    write_json(&game.join("data/Extra1.json"), &json!({"title": "イチ"}));
+    write_json(&game.join("data/Extra2.json"), &json!({"title": "ニ"}));
+    fs::write(game.join("fonts/mplus.ttf"), b"ORIG_FONT").unwrap();
+
+    let db_path = tmp.path().join(".att/att.db");
+    assert_eq!(
+        Command::new(att_bin())
+            .args([
+                "--db",
+                db_path.to_str().unwrap(),
+                "--json",
+                "init",
+                "--name",
+                "cli-incremental",
+                "--adapter",
+                "rpg_maker",
+                "--flavor",
+                "mz",
+                "--source-lang",
+                "ja",
+                "--target-lang",
+                "zh-Hans",
+                "--source",
+                game.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(0)
+    );
+
+    let rules_v1 = tmp.path().join("rules_v1.toml");
+    fs::write(
+        &rules_v1,
+        "version = 2\n[[rule]]\nfile = 'Extra1.json'\npath = 'title'\n[[rule]]\nfile = 'Extra2.json'\npath = 'title'\n",
+    )
+    .unwrap();
+    let ext1 = Command::new(att_bin())
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "--json",
+            "extract",
+            "--rules",
+            rules_v1.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(ext1.status.code(), Some(0));
+
+    let extra2_uid = {
+        let db = Database::open_existing(&db_path).unwrap();
+        let proj = db.get_project().unwrap();
+        db.load_resolved_units(proj.project_id)
+            .unwrap()
+            .into_iter()
+            .find(|u| u.scope_key == "rpgm:data/Extra2.json")
+            .unwrap()
+            .unit_id
+    };
+    assert_eq!(
+        Command::new(att_bin())
+            .args([
+                "--db",
+                db_path.to_str().unwrap(),
+                "--json",
+                "patch",
+                "--unit-id",
+                &extra2_uid.to_string(),
+                "--text",
+                "二号定稿",
+            ])
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(0)
+    );
+
+    // 头部插入新规则并颠倒顺序重提，验证 Extra2 的 Patched 定稿零丢失
+    let rules_v2 = tmp.path().join("rules_v2.toml");
+    fs::write(
+        &rules_v2,
+        "version = 2\n[[rule]]\nfile = 'Extra0.json'\npath = 'title'\n[[rule]]\nfile = 'Extra2.json'\npath = 'title'\n[[rule]]\nfile = 'Extra1.json'\npath = 'title'\n",
+    )
+    .unwrap();
+    let ext2 = Command::new(att_bin())
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "--json",
+            "extract",
+            "--rules",
+            rules_v2.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(ext2.status.code(), Some(0));
+    let ext2_env: Value =
+        serde_json::from_str(String::from_utf8(ext2.stdout).unwrap().trim()).unwrap();
+    assert_eq!(ext2_env["data"]["deleted_units"], 0);
+    {
+        let db = Database::open_existing(&db_path).unwrap();
+        let proj = db.get_project().unwrap();
+        let u = db
+            .load_resolved_units(proj.project_id)
+            .unwrap()
+            .into_iter()
+            .find(|u| u.scope_key == "rpgm:data/Extra2.json")
+            .unwrap();
+        assert_eq!(u.unit_id, extra2_uid);
+        assert_eq!(u.status, UnitStatus::Patched);
+        assert_eq!(u.final_text, "二号定稿");
+    }
+
+    // 首次写回 -> 替换字体 -> 二次增量写回不覆盖已有字体
+    let out_dir = tmp.path().join("wb_inc_out");
+    let wb1 = Command::new(att_bin())
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "--json",
+            "write-back",
+            "--out",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(wb1.status.code(), Some(0));
+    assert_eq!(
+        fs::read(out_dir.join("fonts/mplus.ttf")).unwrap(),
+        b"ORIG_FONT"
+    );
+
+    fs::write(out_dir.join("fonts/mplus.ttf"), b"CUSTOM_FONT").unwrap();
+    let wb2 = Command::new(att_bin())
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "--json",
+            "write-back",
+            "--out",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(wb2.status.code(), Some(0));
+    let wb2_env: Value =
+        serde_json::from_str(String::from_utf8(wb2.stdout).unwrap().trim()).unwrap();
+    assert_eq!(wb2_env["data"]["files_copied"], 0);
+    assert_eq!(
+        fs::read(out_dir.join("fonts/mplus.ttf")).unwrap(),
+        b"CUSTOM_FONT"
+    );
+
+    // 篡改源文件后写回 -> 退出码 2 且返回 write_back_source_mismatch
+    write_json(&game.join("data/Extra2.json"), &json!({"title": "改変済"}));
+    let bad_out = tmp.path().join("wb_mismatch_out");
+    let wb3 = Command::new(att_bin())
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "--json",
+            "write-back",
+            "--out",
+            bad_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(wb3.status.code(), Some(2));
+    let wb3_env: Value =
+        serde_json::from_str(String::from_utf8(wb3.stdout).unwrap().trim()).unwrap();
+    assert_eq!(wb3_env["error"]["code"], "write_back_source_mismatch");
+    assert!(!bad_out.exists());
+}

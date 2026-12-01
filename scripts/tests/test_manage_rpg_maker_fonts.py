@@ -281,23 +281,28 @@ def test_mv_multiface_comments_plugins_and_bracket_path(
     orig_css_bytes = (game_dir / "www" / "fonts" / "gamefont.css").read_bytes()
     orig_plugins_bytes = (game_dir / "www" / "js" / "plugins.js").read_bytes()
 
-    # 预演模式 (dry-run) 不执行任何磁盘写入。
+    # 预演模式 (dry-run) 不执行任何磁盘写入, 默认备份路径位于游戏目录外部同级。
+    default_backup_dir = game_dir.parent / f"{game_dir.name}.att-font-backup"
     dry_code, dry_payload = _run_cli(
         ["apply", "--game-dir", str(game_dir), "--font", str(new_font), "--dry-run", "--json"],
         capsys,
     )
     assert dry_code == 0
     assert dry_payload["data"]["dry_run"] is True
+    assert Path(dry_payload["data"]["backup_dir"]) == default_backup_dir.resolve(strict=False)
     assert not (game_dir / ".att-font-backup").exists()
+    assert not default_backup_dir.exists()
     assert (game_dir / "www" / "fonts" / "gamefont.css").read_bytes() == orig_css_bytes
 
-    # 使用默认备份目录执行字体替换。
+    # 默认安全模式: 优先改写主字体 GameFont, 保留非主字体 MaleFont / ENFont 并记入 review_items 与 warnings。
     app_code, app_payload = _run_cli(
         ["apply", "--game-dir", str(game_dir), "--font", str(new_font), "--json"],
         capsys,
     )
     assert app_code == 0
     assert app_payload["ok"] is True
+    assert not (game_dir / ".att-font-backup").exists()
+    assert default_backup_dir.is_dir()
 
     updated_css = (game_dir / "www" / "fonts" / "gamefont.css").read_text(encoding="utf-8")
     assert "font-family: GameFont;" in updated_css
@@ -305,7 +310,15 @@ def test_mv_multiface_comments_plugins_and_bracket_path(
     assert "font-family: ENFont;" in updated_css
     assert "/*src: url('kf-b.ttf');*/" in updated_css
     assert "url('MySCFont.otf') format('opentype')" in updated_css
-    assert "woff2" not in updated_css
+    assert "url('GenEiLateMin_v2.woff2')" not in updated_css
+    assert "url('kf-b.woff2') format('woff2')" in updated_css
+    assert "url('JosefinSans-Bold.ttf')" in updated_css
+    preserved_reviews = [
+        item for item in app_payload["data"]["review_items"] if item["kind"] == "css_font_face_preserved"
+    ]
+    assert len(preserved_reviews) == 2
+    assert any("MaleFont" in w for w in app_payload["warnings"])
+    assert any("ENFont" in w for w in app_payload["warnings"])
     assert (game_dir / "www" / "fonts" / "MySCFont.otf").is_file()
 
     updated_plugins = (game_dir / "www" / "js" / "plugins.js").read_text(encoding="utf-8")
@@ -329,6 +342,22 @@ def test_mv_multiface_comments_plugins_and_bracket_path(
     assert (game_dir / "www" / "fonts" / "gamefont.css").read_bytes() == orig_css_bytes
     assert (game_dir / "www" / "js" / "plugins.js").read_bytes() == orig_plugins_bytes
     assert not (game_dir / "www" / "fonts" / "MySCFont.otf").exists()
+
+    # 显式传入 --all-font-faces 时替换全部 @font-face 规则并保留注释。
+    all_code, all_payload = _run_cli(
+        ["apply", "--game-dir", str(game_dir), "--font", str(new_font), "--all-font-faces", "--json"],
+        capsys,
+    )
+    assert all_code == 0
+    assert all_payload["data"]["all_font_faces"] is True
+    all_css = (game_dir / "www" / "fonts" / "gamefont.css").read_text(encoding="utf-8")
+    assert "/*src: url('kf-b.ttf');*/" in all_css
+    assert "woff2" not in all_css
+    assert all_css.count("url('MySCFont.otf')") == 3
+
+    res2_code, _ = _run_cli(["restore", "--game-dir", str(game_dir), "--json"], capsys)
+    assert res2_code == 0
+    assert (game_dir / "www" / "fonts" / "gamefont.css").read_bytes() == orig_css_bytes
 
 
 def test_mz_system_json_and_restore_drift_detection(
@@ -695,3 +724,461 @@ def test_plugins_js_lexical_scanner_preserves_comments_and_decoys(
     assert res_code == 0
     assert res_payload["ok"] is True
     assert plugins_path.read_bytes() == orig_plugins_bytes
+
+
+def test_coverage_text_json_jsonl_and_game_data_missing_and_complete(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    game_dir = _create_mv_game(
+        tmp_path / "mv_cov",
+        css_text="@font-face {\n  font-family: GameFont;\n  src: url('mplus-1m-regular.ttf');\n}\n",
+        plugins_js=(
+            "var $plugins = "
+            + json.dumps(
+                [
+                    {
+                        "name": "QuestPlugin",
+                        "status": True,
+                        "description": "ignored",
+                        "parameters": {"nested": json.dumps({"label": "魅影"}, ensure_ascii=False)},
+                    },
+                    {
+                        "name": "DisabledPlugin",
+                        "status": False,
+                        "description": "",
+                        "parameters": {"label": "鬾"},
+                    },
+                ],
+                ensure_ascii=False,
+            )
+            + ";\n"
+        ),
+    )
+    # 写回后的游戏数据: System.json 含未翻译 switches (应跳过) 与中文 gameTitle, Map001.json 含对话译文
+    (game_dir / "www" / "data" / "System.json").write_text(
+        json.dumps(
+            {
+                "gameTitle": "龙之城",
+                "switches": ["", "鬱蒼フラグ"],
+                "variables": ["", "薔薇変数"],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (game_dir / "www" / "data" / "Map001.json").write_text(
+        json.dumps(
+            {
+                "displayName": "圣殿",
+                "events": [None, {"pages": [{"list": [{"code": 401, "parameters": ["遇见了魑怪。"]}]}]}],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    # --coverage-text: 纯文本 + att query --json + ATT 2.0 写回 JSONL
+    plain_txt = tmp_path / "extra.txt"
+    plain_txt.write_text("龙饕", encoding="utf-8")
+
+    query_json = tmp_path / "query.json"
+    query_json.write_text(
+        json.dumps(
+            {
+                "ok": True,
+                "command": "query",
+                "exit_code": 0,
+                "data": {
+                    "total_matched": 2,
+                    "results": [
+                        {
+                            "unit_id": 1,
+                            "source_text": "憂鬱な薔薇",
+                            "translated_text": "餮宴",
+                        },
+                        {
+                            "unit_id": 2,
+                            "source_text": "未翻訳",
+                            "translated_text": None,
+                        },
+                    ],
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    out_jsonl = tmp_path / "written.jsonl"
+    out_jsonl.write_text(
+        json.dumps(
+            {
+                "scope": "ch01.ks",
+                "group_id": "g1",
+                "kind": "dialogue",
+                "units": [
+                    {
+                        "unit_id": "u1",
+                        "role": "body",
+                        "text": "檸檬",
+                        "translation": "魍",
+                        "status": "translated",
+                        "review_flags": [],
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # 仅包含基准字符 + "龙之城圣殿遇见了怪影宴" (故意缺少 "饕", "餮", "魑", "魅", "魍")
+    partial_chars = "龙之城圣殿遇见了怪影宴"
+    partial_font = tmp_path / "PartialSC.ttf"
+    partial_font.write_bytes(
+        build_synthetic_sfnt(
+            [*_baseline_codepoints(), *(ord(ch) for ch in partial_chars)],
+            cmap_formats=(4,),
+        )
+    )
+
+    ins_code, ins_payload = _run_cli(
+        [
+            "inspect",
+            "--game-dir",
+            str(game_dir),
+            "--font",
+            str(partial_font),
+            "--coverage-text",
+            str(plain_txt),
+            "--coverage-text",
+            str(query_json),
+            "--coverage-text",
+            str(out_jsonl),
+            "--coverage-game-data",
+            str(game_dir),
+            "--json",
+        ],
+        capsys,
+    )
+    assert ins_code == 0
+    target_rep = ins_payload["data"]["target_font"]
+    assert ins_payload["data"]["coverage_complete"] is False
+    assert target_rep["coverage_complete"] is False
+    assert target_rep["coverage_ok"] is False
+    assert target_rep["baseline_missing_characters"] == ""
+    assert set(target_rep["extra_missing_characters"]) == {"饕", "餮", "魑", "魅", "魍"}
+    assert target_rep["missing_count"] == 5
+    # 确认日语 source_text、switches 与禁用插件中的字符没有混入缺字列表
+    for excluded in ("鬱", "蒼", "薔", "薇", "檸", "檬", "鬾"):
+        assert excluded not in target_rep["extra_missing_characters"]
+    assert any("项目译文字符" in w for w in ins_payload["warnings"])
+
+    # apply --dry-run 同样携带完整覆盖度诊断
+    dry_code, dry_payload = _run_cli(
+        [
+            "apply",
+            "--game-dir",
+            str(game_dir),
+            "--font",
+            str(partial_font),
+            "--coverage-text",
+            str(query_json),
+            "--coverage-game-data",
+            str(game_dir / "www" / "data"),
+            "--dry-run",
+            "--json",
+        ],
+        capsys,
+    )
+    assert dry_code == 0
+    assert dry_payload["data"]["coverage_complete"] is False
+    assert set(dry_payload["data"]["target_font_cmap"]["extra_missing_characters"]) == {"餮", "魑", "魅"}
+    assert dry_payload["data"]["target_font_cmap"]["missing_count"] == 3
+    assert any("项目译文字符" in w for w in dry_payload["warnings"])
+
+    # 补齐全部缺字后的字体覆盖完整 -> coverage_complete=True 且无缺字告警
+    full_font = tmp_path / "CompleteSC.ttf"
+    full_font.write_bytes(
+        build_synthetic_sfnt(
+            [*_baseline_codepoints(), *(ord(ch) for ch in (partial_chars + "饕餮魑魅魍"))],
+            cmap_formats=(4,),
+        )
+    )
+    ok_code, ok_payload = _run_cli(
+        [
+            "inspect",
+            "--game-dir",
+            str(game_dir),
+            "--font",
+            str(full_font),
+            "--coverage-text",
+            str(plain_txt),
+            "--coverage-text",
+            str(query_json),
+            "--coverage-text",
+            str(out_jsonl),
+            "--coverage-game-data",
+            str(game_dir),
+            "--json",
+        ],
+        capsys,
+    )
+    assert ok_code == 0
+    assert ok_payload["data"]["coverage_complete"] is True
+    assert ok_payload["data"]["target_font"]["missing_count"] == 0
+    assert ok_payload["data"]["target_font"]["extra_missing_characters"] == ""
+    assert not any("缺少" in w for w in ok_payload["warnings"])
+
+    # 无效路径应返回退出码 2
+    bad_code, bad_payload = _run_cli(
+        [
+            "inspect",
+            "--game-dir",
+            str(game_dir),
+            "--coverage-text",
+            str(tmp_path / "missing.txt"),
+            "--json",
+        ],
+        capsys,
+    )
+    assert bad_code == 2
+    assert bad_payload["error"]["code"] == "coverage_text_not_found"
+
+
+def test_plugin_generic_param_font_and_js_loader_scan(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    plugins_data = [
+        {
+            "name": "YEP_LoadCustomFonts",
+            "status": True,
+            "description": "",
+            "parameters": {
+                "Font Filenames": "AutoFont.ttf",
+                "Font Families": "AutoFont",
+            },
+        },
+        {
+            "name": "CustomDialogUI",
+            "status": True,
+            "description": "",
+            "parameters": {
+                "MainFontFile": "fonts/custom_ui.woff2",
+                "NestedConfig": json.dumps(
+                    {"subFont": "SubTitle.otf", "fallback": "plain_text"},
+                    ensure_ascii=False,
+                ),
+            },
+        },
+        {
+            "name": "DisabledPlugin",
+            "status": False,
+            "description": "",
+            "parameters": {"FontFile": "ignored_disabled.ttf"},
+        },
+    ]
+    game_dir = _create_mv_game(
+        tmp_path / "mv_plugin_scan",
+        css_text="@font-face {\n  font-family: GameFont;\n  src: url('mplus-1m-regular.ttf');\n}\n",
+        plugins_js=f"var $plugins = {json.dumps(plugins_data, ensure_ascii=False, indent=2)};\n",
+    )
+    plugins_dir = game_dir / "www" / "js" / "plugins"
+    plugins_dir.mkdir(parents=True, exist_ok=True)
+    # 已被自动处理的 YEP_LoadCustomFonts.js 不应重复噪音告警
+    (plugins_dir / "YEP_LoadCustomFonts.js").write_text(
+        "Graphics.loadFont('AutoFont', 'fonts/AutoFont.ttf');\n",
+        encoding="utf-8",
+    )
+    # 已禁用插件 JS 应跳过
+    (plugins_dir / "DisabledPlugin.js").write_text(
+        "Graphics.loadFont('OffFont', 'fonts/off.ttf');\n",
+        encoding="utf-8",
+    )
+    # 未自动改写的自定义插件 JS 应检出三种字体加载调用, 且跳过注释中的示例
+    (plugins_dir / "CustomLoader.js").write_text(
+        "/*:\n"
+        " * Example: Graphics.loadFont('CommentedFont', 'fonts/comment.ttf');\n"
+        " */\n"
+        "// new FontFace('LineComment', 'url(fonts/line.otf)');\n"
+        "Graphics.loadFont('TitleFont', 'fonts/title.ttf');\n"
+        "FontManager.load('rmmz-alt', 'alt.woff2');\n"
+        "const ff = new FontFace('Banner', 'url(fonts/banner.otf)');\n",
+        encoding="utf-8",
+    )
+
+    ins_code, ins_payload = _run_cli(["inspect", "--game-dir", str(game_dir), "--json"], capsys)
+    assert ins_code == 0
+    reviews = ins_payload["data"]["review_items"]
+    param_reviews = [r for r in reviews if r["kind"] == "plugin_parameter_font"]
+    js_reviews = [r for r in reviews if r["kind"] == "plugin_js_font_loader"]
+
+    assert {(r["location"], r["value"]) for r in param_reviews} == {
+        ("CustomDialogUI.MainFontFile", "fonts/custom_ui.woff2"),
+        ("CustomDialogUI.NestedConfig.subFont", "SubTitle.otf"),
+    }
+    assert len(js_reviews) == 3
+    js_values = " ".join(r["value"] for r in js_reviews)
+    assert "Graphics.loadFont('TitleFont', 'fonts/title.ttf')" in js_values
+    assert "FontManager.load('rmmz-alt', 'alt.woff2')" in js_values
+    assert "new FontFace('Banner', 'url(fonts/banner.otf)')" in js_values
+    assert "CommentedFont" not in js_values
+    assert "LineComment" not in js_values
+    assert "OffFont" not in js_values
+    assert len(ins_payload["warnings"]) >= 5
+
+
+def test_css_cp932_fallback_invalid_encoding_and_icon_number_preservation(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cp932_css = (
+        "/* ゲームフォント定義 */\n"
+        "@font-face {\n"
+        "  font-family: GameFont;\n"
+        "  src: url('main_orig.woff2') format('woff2');\n"
+        "}\n"
+        "@font-face {\n"
+        "  font-family: DialogueAlias;\n"
+        "  src: url('main_orig.woff2') format('woff2');\n"
+        "}\n"
+        "@font-face {\n"
+        "  font-family: IconFont;\n"
+        "  src: url('icomoon.woff2') format('woff2');\n"
+        "}\n"
+        "@font-face {\n"
+        "  font-family: DamageNumber;\n"
+        "  src: url('digital-7.ttf') format('truetype');\n"
+        "}\n"
+    )
+    game_dir = _create_mv_game(tmp_path / "mv_cp932_css", css_text="placeholder")
+    css_path = game_dir / "www" / "fonts" / "gamefont.css"
+    css_path.write_bytes(cp932_css.encode("cp932"))
+
+    new_font = tmp_path / "SafeSC.otf"
+    new_font.write_bytes(build_synthetic_sfnt(_baseline_codepoints(), sfnt_tag=b"OTTO", cmap_formats=(4,)))
+
+    ins_code, ins_payload = _run_cli(["inspect", "--game-dir", str(game_dir), "--json"], capsys)
+    assert ins_code == 0
+    assert any("cp932" in w for w in ins_payload["warnings"])
+
+    app_code, app_payload = _run_cli(
+        ["apply", "--game-dir", str(game_dir), "--font", str(new_font), "--json"],
+        capsys,
+    )
+    assert app_code == 0
+    rewritten = css_path.read_bytes().decode("cp932")
+    assert "/* ゲームフォント定義 */" in rewritten
+    # GameFont 与复用同一主字体资产的 DialogueAlias 都被改写, 而图标与数字字体保持原样
+    assert rewritten.count("url('SafeSC.otf') format('opentype')") == 2
+    assert "url('icomoon.woff2') format('woff2')" in rewritten
+    assert "url('digital-7.ttf') format('truetype')" in rewritten
+    preserved = [r for r in app_payload["data"]["review_items"] if r["kind"] == "css_font_face_preserved"]
+    assert len(preserved) == 2
+
+    # 无法按 UTF-8 / CP932 / Shift_JIS 解码的损坏 CSS 必须返回结构化 CliError (退出码 2) 而非未捕获 traceback
+    bad_game = _create_mv_game(tmp_path / "mv_bad_css", css_text="placeholder")
+    (bad_game / "www" / "fonts" / "gamefont.css").write_bytes(b"\x81\x20\x82\x00@font-face{}")
+    bad_code, bad_payload = _run_cli(["inspect", "--game-dir", str(bad_game), "--json"], capsys)
+    assert bad_code == 2
+    assert bad_payload["ok"] is False
+    assert bad_payload["error"]["code"] == "invalid_css_encoding"
+
+
+def test_apply_rollback_success_and_recovery_required_on_rollback_failure(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    game_dir = _create_mv_game(
+        tmp_path / "mv_rb_fail",
+        css_text="@font-face {\n  font-family: GameFont;\n  src: url('orig.ttf');\n}\n",
+    )
+    new_font = tmp_path / "RollbackSC.otf"
+    new_font.write_bytes(build_synthetic_sfnt(_baseline_codepoints(), sfnt_tag=b"OTTO", cmap_formats=(4,)))
+    backup_dir = tmp_path / "rb_backup"
+
+    real_replace = Path.replace
+    real_unlink = Path.unlink
+
+    # 场景 1: 第 2 个目标文件写入失败, 且回滚第 1 个已创建文件 (unlink) 也失败 -> status = recovery_required
+    def _fail_on_css_replace(self: Path, target: Path) -> Path:
+        if target.name == "gamefont.css":
+            raise OSError("disk full on css")
+        return real_replace(self, target)
+
+    def _fail_font_unlink(self: Path, missing_ok: bool = False) -> None:
+        if self.name == "RollbackSC.otf":
+            raise OSError("font file locked during rollback")
+        real_unlink(self, missing_ok=missing_ok)
+
+    with (
+        patch.object(Path, "replace", autospec=True, side_effect=_fail_on_css_replace),
+        patch.object(Path, "unlink", autospec=True, side_effect=_fail_font_unlink),
+    ):
+        code, payload = _run_cli(
+            [
+                "apply",
+                "--game-dir",
+                str(game_dir),
+                "--font",
+                str(new_font),
+                "--backup-dir",
+                str(backup_dir),
+                "--json",
+            ],
+            capsys,
+        )
+
+    assert code == 1
+    assert payload["error"]["code"] == "rollback_failed_recovery_required"
+    assert payload["error"]["details"]["status"] == "recovery_required"
+    assert len(payload["error"]["details"]["rollback_failures"]) == 1
+    assert payload["error"]["details"]["rollback_failures"][0]["relative_path"] == "www/fonts/RollbackSC.otf"
+
+    manifest = json.loads((backup_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["status"] == "recovery_required"
+    assert len(manifest["rollback_failures"]) == 1
+
+    # 处于 recovery_required 状态的备份目录应拒绝再次 apply 覆盖
+    re_code, re_payload = _run_cli(
+        [
+            "apply",
+            "--game-dir",
+            str(game_dir),
+            "--font",
+            str(new_font),
+            "--backup-dir",
+            str(backup_dir),
+            "--json",
+        ],
+        capsys,
+    )
+    assert re_code == 2
+    assert re_payload["error"]["code"] == "unrestored_backup_exists"
+
+    # 场景 2: 回滚全部成功时, 正确写入 status = rolled_back 并清理已创建字体文件
+    (game_dir / "www" / "fonts" / "RollbackSC.otf").unlink()
+    backup_dir_ok = tmp_path / "rb_backup_ok"
+    with patch.object(Path, "replace", autospec=True, side_effect=_fail_on_css_replace):
+        code_ok, payload_ok = _run_cli(
+            [
+                "apply",
+                "--game-dir",
+                str(game_dir),
+                "--font",
+                str(new_font),
+                "--backup-dir",
+                str(backup_dir_ok),
+                "--json",
+            ],
+            capsys,
+        )
+    assert code_ok == 1
+    assert payload_ok["error"]["code"] == "apply_failed"
+    assert payload_ok["error"]["details"]["status"] == "rolled_back"
+    manifest_ok = json.loads((backup_dir_ok / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest_ok["status"] == "rolled_back"
+    assert not (game_dir / "www" / "fonts" / "RollbackSC.otf").exists()

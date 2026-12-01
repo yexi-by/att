@@ -331,8 +331,21 @@ pub async fn run_mine_with_client(
     let mut chunks_mined = 0usize;
     let mut chunks_failed = 0usize;
     let mut warnings = Vec::new();
+    let mut partial_results: Vec<LlmMineResponse> = Vec::new();
+    let chunks_to_mine = to_mine.len();
     let mut pending_iter = to_mine.into_iter();
     let mut in_flight = FuturesUnordered::new();
+
+    tracing::info!(
+        run_id,
+        profile = %profile_name,
+        model = %active_model,
+        chunks_total,
+        chunks_reused,
+        chunks_to_mine,
+        max_concurrent,
+        "starting mine run"
+    );
 
     for _ in 0..max_concurrent {
         if let Some(chunk) = pending_iter.next() {
@@ -350,15 +363,56 @@ pub async fn run_mine_with_client(
 
     while let Some(res) = in_flight.next().await {
         match res {
-            Ok((chunk, Ok(mine_resp))) => {
+            Ok((chunk, MineChunkResult::Complete(mine_resp))) => {
                 chunks_mined += 1;
                 state
                     .completed_chunks
                     .insert(chunk.chunk_hash.clone(), mine_resp);
                 persist_mine_state(db, project.project_id, &state)?;
+                tracing::info!(
+                    run_id,
+                    chunk_index = chunk.chunk_index,
+                    scope = %chunk.scope_key,
+                    chunks_done = chunks_reused + chunks_mined,
+                    chunks_total,
+                    chunks_failed,
+                    "mine chunk completed"
+                );
             }
-            Ok((chunk, Err(failure))) => {
+            Ok((chunk, MineChunkResult::Partial { response, failures })) => {
                 chunks_failed += 1;
+                partial_results.push(response);
+                let detail = failures
+                    .iter()
+                    .map(|f| format!("{}: {}", f.error_code, f.message))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                tracing::warn!(
+                    run_id,
+                    chunk_index = chunk.chunk_index,
+                    scope = %chunk.scope_key,
+                    failed_subchunks = failures.len(),
+                    detail = %detail,
+                    "mine_chunk_partial_failed"
+                );
+                warnings.push(format!(
+                    "mine_chunk_partial_failed: 块 #{}（scope `{}`）二分拆块部分失败（已保留成功半块用于聚合，但未记入 completed_chunks 以便续跑重试，失败子块 {} 个）: {}",
+                    chunk.chunk_index,
+                    chunk.scope_key,
+                    failures.len(),
+                    detail
+                ));
+            }
+            Ok((chunk, MineChunkResult::Failed(failure))) => {
+                chunks_failed += 1;
+                tracing::warn!(
+                    run_id,
+                    chunk_index = chunk.chunk_index,
+                    scope = %chunk.scope_key,
+                    error_code = failure.error_code,
+                    message = %failure.message,
+                    "mine chunk failed"
+                );
                 warnings.push(format!(
                     "块 #{}（scope `{}`）语义挖掘失败（{}）: {}",
                     chunk.chunk_index, chunk.scope_key, failure.error_code, failure.message
@@ -384,9 +438,9 @@ pub async fn run_mine_with_client(
         }
     }
 
-    // 排空已取消的并发任务，并保留此前已持久化的断点结果
+    // 排空已取消的并发任务，并保留此前已持久化的完整断点结果（部分失败块不记入 completed_chunks）
     while let Some(res) = in_flight.next().await {
-        if let Ok((chunk, Ok(mine_resp))) = res {
+        if let Ok((chunk, MineChunkResult::Complete(mine_resp))) = res {
             chunks_mined += 1;
             state
                 .completed_chunks
@@ -401,6 +455,14 @@ pub async fn run_mine_with_client(
         } else {
             RunStatus::Failed
         };
+        tracing::warn!(
+            run_id,
+            status = %run_status,
+            chunks_mined,
+            chunks_failed,
+            error = %err,
+            "mine run terminated early"
+        );
         let stats_json = json!({
             "chunks_total": chunks_total,
             "chunks_reused": chunks_reused,
@@ -412,6 +474,7 @@ pub async fn run_mine_with_client(
     }
 
     if cancel.is_cancelled() {
+        tracing::warn!(run_id, chunks_mined, chunks_failed, "mine run cancelled");
         let stats_json = json!({
             "chunks_total": chunks_total,
             "chunks_reused": chunks_reused,
@@ -432,11 +495,12 @@ pub async fn run_mine_with_client(
         persist_mine_state(db, project.project_id, &state)?;
     }
 
-    // 仅汇总当前选中块集合中已完成的挖掘结果，并用全库原文执行 Aho-Corasick 反幻觉频次校验
-    let active_results: Vec<&LlmMineResponse> = chunks
+    // 汇总当前选中块集合中已完成的挖掘结果（以及二分部分成功半块的结果），并用全库原文执行 Aho-Corasick 反幻觉频次校验
+    let mut active_results: Vec<&LlmMineResponse> = chunks
         .iter()
         .filter_map(|c| state.completed_chunks.get(&c.chunk_hash))
         .collect();
+    active_results.extend(partial_results.iter());
 
     let (terms_file_obj, chars_file_obj) = aggregate_and_verify(&all_scopes, &active_results)?;
 
@@ -482,6 +546,19 @@ pub async fn run_mine_with_client(
         Some(warnings.join("; "))
     };
     db.finish_run(run_id, status, &stats_json, err_summary.as_deref())?;
+
+    tracing::info!(
+        run_id,
+        status = %status,
+        chunks_total,
+        chunks_reused,
+        chunks_mined,
+        chunks_failed,
+        chunks_remaining,
+        term_candidates = terms_file_obj.total_candidates,
+        character_candidates = chars_file_obj.total_candidates,
+        "mine run finished"
+    );
 
     Ok(MineReport {
         run_id,
@@ -665,13 +742,28 @@ fn build_mine_user_message(
     Ok(body)
 }
 
+enum MineChunkResult {
+    Complete(LlmMineResponse),
+    Partial {
+        response: LlmMineResponse,
+        failures: Vec<LlmSemanticFailure>,
+    },
+    Failed(LlmSemanticFailure),
+}
+
 async fn spawn_mine_chunk(
     client: Arc<LlmClient>,
     prefix: Arc<StaticPromptPrefix>,
     schema: Arc<Value>,
     chunk: MineChunk,
     cancel: CancellationToken,
-) -> AttResult<(MineChunk, Result<LlmMineResponse, LlmSemanticFailure>)> {
+) -> AttResult<(MineChunk, MineChunkResult)> {
+    tracing::debug!(
+        chunk_index = chunk.chunk_index,
+        scope = %chunk.scope_key,
+        groups = chunk.groups.len(),
+        "spawning mine chunk"
+    );
     let res = execute_groups_with_resilience(
         &client,
         &prefix,
@@ -685,7 +777,7 @@ async fn spawn_mine_chunk(
     Ok((chunk, res))
 }
 
-type MineOutcome = AttResult<Result<LlmMineResponse, LlmSemanticFailure>>;
+type MineOutcome = AttResult<MineChunkResult>;
 type BoxMineFuture<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = MineOutcome> + Send + 'a>>;
 
@@ -711,11 +803,17 @@ fn execute_groups_with_resilience<'a>(
             .await?;
 
         let first_err = match first {
-            Ok((resp, _)) => return Ok(Ok(resp)),
+            Ok((resp, _)) => return Ok(MineChunkResult::Complete(resp)),
             Err(fail) => fail,
         };
 
         // Tier 1：附带精确解析错误反馈重试 1 次
+        tracing::debug!(
+            scope = %scope_key,
+            groups = groups.len(),
+            error_code = first_err.error_code,
+            "mine Tier 1 diagnostic retry"
+        );
         let diag_msg =
             build_mine_user_message(scope_key, scope_title, groups, Some(&first_err.message))?;
         let retry = client
@@ -728,13 +826,21 @@ fn execute_groups_with_resilience<'a>(
             )
             .await?;
         let second_err = match retry {
-            Ok((resp, _)) => return Ok(Ok(resp)),
+            Ok((resp, _)) => return Ok(MineChunkResult::Complete(resp)),
             Err(fail) => fail,
         };
 
         // Tier 2：多 Group 块二分拆解独立挖掘并合并结果
         if groups.len() > 1 {
             let mid = groups.len() / 2;
+            tracing::warn!(
+                scope = %scope_key,
+                groups = groups.len(),
+                left_groups = mid,
+                right_groups = groups.len() - mid,
+                error_code = second_err.error_code,
+                "mine Tier 2 binary split"
+            );
             let left = execute_groups_with_resilience(
                 client,
                 prefix,
@@ -755,20 +861,102 @@ fn execute_groups_with_resilience<'a>(
                 cancel,
             )
             .await?;
-            match (left, right) {
-                (Ok(mut l), Ok(r)) => {
-                    l.terms.extend(r.terms);
-                    l.characters.extend(r.characters);
-                    return Ok(Ok(l));
-                }
-                (Ok(l), Err(_)) => return Ok(Ok(l)),
-                (Err(_), Ok(r)) => return Ok(Ok(r)),
-                (Err(err), Err(_)) => return Ok(Err(err)),
-            }
+            return Ok(merge_split_mine_results(left, right));
         }
 
-        Ok(Err(second_err))
+        Ok(MineChunkResult::Failed(second_err))
     })
+}
+
+fn merge_split_mine_results(left: MineChunkResult, right: MineChunkResult) -> MineChunkResult {
+    match (left, right) {
+        (MineChunkResult::Complete(mut l), MineChunkResult::Complete(r)) => {
+            l.terms.extend(r.terms);
+            l.characters.extend(r.characters);
+            MineChunkResult::Complete(l)
+        }
+        (
+            MineChunkResult::Complete(mut l),
+            MineChunkResult::Partial {
+                response: r,
+                failures,
+            },
+        ) => {
+            l.terms.extend(r.terms);
+            l.characters.extend(r.characters);
+            MineChunkResult::Partial {
+                response: l,
+                failures,
+            }
+        }
+        (
+            MineChunkResult::Partial {
+                response: mut l,
+                failures,
+            },
+            MineChunkResult::Complete(r),
+        ) => {
+            l.terms.extend(r.terms);
+            l.characters.extend(r.characters);
+            MineChunkResult::Partial {
+                response: l,
+                failures,
+            }
+        }
+        (
+            MineChunkResult::Partial {
+                response: mut l,
+                mut failures,
+            },
+            MineChunkResult::Partial {
+                response: r,
+                failures: rf,
+            },
+        ) => {
+            l.terms.extend(r.terms);
+            l.characters.extend(r.characters);
+            failures.extend(rf);
+            MineChunkResult::Partial {
+                response: l,
+                failures,
+            }
+        }
+        (MineChunkResult::Complete(l), MineChunkResult::Failed(err)) => MineChunkResult::Partial {
+            response: l,
+            failures: vec![err],
+        },
+        (MineChunkResult::Failed(err), MineChunkResult::Complete(r)) => MineChunkResult::Partial {
+            response: r,
+            failures: vec![err],
+        },
+        (
+            MineChunkResult::Partial {
+                response: l,
+                mut failures,
+            },
+            MineChunkResult::Failed(err),
+        ) => {
+            failures.push(err);
+            MineChunkResult::Partial {
+                response: l,
+                failures,
+            }
+        }
+        (
+            MineChunkResult::Failed(err),
+            MineChunkResult::Partial {
+                response: r,
+                mut failures,
+            },
+        ) => {
+            failures.insert(0, err);
+            MineChunkResult::Partial {
+                response: r,
+                failures,
+            }
+        }
+        (MineChunkResult::Failed(err), MineChunkResult::Failed(_)) => MineChunkResult::Failed(err),
+    }
 }
 
 fn load_mine_state(db: &Database, project_id: i64) -> AttResult<MineState> {

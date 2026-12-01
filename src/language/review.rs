@@ -1,12 +1,19 @@
+use std::collections::BTreeMap;
+
 use icu_properties::{
     CodePointMapData,
     props::{GeneralCategory, GeneralCategoryGroup, Script},
 };
 
+use crate::ir::ProtectedSpan;
+
 use super::admission::{extract_english_runs, is_japanese_kana_letter, reaches_word_threshold};
 use super::bcp47::{ParsedLangTag, parse_lang_tag_lossy};
 use super::terms::{
-    NaturalSegment, TermComparison, find_excluded_ranges, is_in_ranges, split_natural_segments,
+    NaturalSegment, TermComparison, extract_natural_text_from_spans,
+    extract_target_natural_from_spans, find_excluded_ranges,
+    find_longest_non_overlapping_term_hits, is_in_ranges, split_natural_segments,
+    target_natural_contains_any_alternative,
 };
 
 const MIN_EN_COPIED_WORDS: usize = 2;
@@ -29,11 +36,14 @@ pub fn review_translation(
     } else {
         TermComparison::AsciiInsensitive
     };
+    let expected = expected_target_scripts(&target_tag);
 
     let mut flags = Vec::new();
 
     if has_source_residual(
         &source_tag,
+        &target_tag,
+        expected,
         source_natural,
         target_natural,
         allowed_terms,
@@ -42,7 +52,6 @@ pub fn review_translation(
         flags.push("source_residual".to_string());
     }
 
-    let expected = expected_target_scripts(&target_tag);
     if let Some(expected_scripts) = expected
         && is_target_script_missing(target_natural, expected_scripts, allowed_terms, term_cmp)
     {
@@ -66,8 +75,209 @@ pub fn review_translation(
     flags
 }
 
+/// 按最长不重叠匹配检测原文命中 `term.source` 时译文是否缺失对应 `term.target`。
+/// 支持多译法以 `/`（或全角 `／`）分隔，任一候选命中即视为通过。
+/// 检测到术语不一致返回 `true`，否则返回 `false`。
+pub fn check_terminology_mismatch(
+    source_text: &str,
+    translated_text: &str,
+    spans: &[ProtectedSpan],
+    terms: &[(String, String)],
+) -> bool {
+    if terms.is_empty() || source_text.is_empty() {
+        return false;
+    }
+
+    // 归并相同术语原文的多条译法，支持 `/` 或 `／` 拆分为多译法候选
+    struct TermGroup {
+        source: String,
+        alternatives: Vec<String>,
+    }
+
+    let mut key_to_idx: BTreeMap<String, usize> = BTreeMap::new();
+    let mut grouped: Vec<TermGroup> = Vec::new();
+
+    for (raw_src, raw_tgt) in terms {
+        let src = raw_src.trim();
+        let tgt = raw_tgt.trim();
+        if src.is_empty() || tgt.is_empty() {
+            continue;
+        }
+        let alts: Vec<String> = tgt
+            .split(['/', '／'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        if alts.is_empty() {
+            continue;
+        }
+        let key = if src.is_ascii() {
+            src.to_ascii_lowercase()
+        } else {
+            src.to_string()
+        };
+        if let Some(&idx) = key_to_idx.get(&key) {
+            for alt in alts {
+                if !grouped[idx].alternatives.contains(&alt) {
+                    grouped[idx].alternatives.push(alt);
+                }
+            }
+        } else {
+            let idx = grouped.len();
+            key_to_idx.insert(key, idx);
+            grouped.push(TermGroup {
+                source: src.to_string(),
+                alternatives: alts,
+            });
+        }
+    }
+
+    if grouped.is_empty() {
+        return false;
+    }
+
+    let source_natural = extract_natural_text_from_spans(source_text, spans);
+    let target_natural = extract_target_natural_from_spans(translated_text, spans);
+    let source_keys: Vec<&str> = grouped.iter().map(|g| g.source.as_str()).collect();
+
+    let mut matched_term_indices: Vec<usize> = Vec::new();
+    for seg in split_natural_segments(&source_natural) {
+        let NaturalSegment::Natural(text) = seg else {
+            continue;
+        };
+        for term_idx in find_longest_non_overlapping_term_hits(text, &source_keys) {
+            if !matched_term_indices.contains(&term_idx) {
+                matched_term_indices.push(term_idx);
+            }
+        }
+    }
+
+    for term_idx in matched_term_indices {
+        if !target_natural_contains_any_alternative(
+            &target_natural,
+            &grouped[term_idx].alternatives,
+        ) {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// 检测原文明显不同的相邻两条译文之间是否存在串句或照抄（排除短句误报）。
+/// 命中串句/照抄风险返回 `true`，否则返回 `false`。
+pub fn check_adjacent_overlap(
+    prev_source: &str,
+    prev_target: &str,
+    curr_source: &str,
+    curr_target: &str,
+) -> bool {
+    let scripts = CodePointMapData::<Script>::new();
+    let prev_src = normalize_chars_for_overlap(prev_source);
+    let curr_src = normalize_chars_for_overlap(curr_source);
+    let prev_tgt = normalize_chars_for_overlap(prev_target);
+    let curr_tgt = normalize_chars_for_overlap(curr_target);
+
+    let prev_tgt_has_cjk = has_cjk_chars(&prev_tgt, &scripts);
+    let curr_tgt_has_cjk = has_cjk_chars(&curr_tgt, &scripts);
+    let min_tgt_threshold = if prev_tgt_has_cjk || curr_tgt_has_cjk {
+        6usize
+    } else {
+        12usize
+    };
+    if prev_tgt.len() < min_tgt_threshold || curr_tgt.len() < min_tgt_threshold {
+        return false;
+    }
+
+    let src_has_cjk = has_cjk_chars(&prev_src, &scripts) || has_cjk_chars(&curr_src, &scripts);
+    let min_src_threshold = if src_has_cjk { 4usize } else { 8usize };
+    if prev_src.len() < min_src_threshold || curr_src.len() < min_src_threshold {
+        return false;
+    }
+
+    // 原文相同或高度相似时不视为“原文明显不同”
+    if prev_src == curr_src {
+        return false;
+    }
+    let (src_dice, src_containment) = bigram_similarity(&prev_src, &curr_src);
+    if src_dice >= 0.45 || src_containment >= 0.65 {
+        return false;
+    }
+
+    // 原文明显不同时检测译文完全重复、高相似度或子句吞并串句
+    if prev_tgt == curr_tgt {
+        return true;
+    }
+    let (tgt_dice, tgt_containment) = bigram_similarity(&prev_tgt, &curr_tgt);
+    if tgt_dice >= 0.75 {
+        return true;
+    }
+    let containment_min_len = if prev_tgt_has_cjk || curr_tgt_has_cjk {
+        8usize
+    } else {
+        16usize
+    };
+    tgt_containment >= 0.85 && prev_tgt.len().min(curr_tgt.len()) >= containment_min_len
+}
+
+fn normalize_chars_for_overlap(text: &str) -> Vec<char> {
+    let mut out = Vec::new();
+    for seg in split_natural_segments(text) {
+        let NaturalSegment::Natural(s) = seg else {
+            continue;
+        };
+        for ch in s.chars() {
+            if ch.is_alphanumeric() {
+                for lc in ch.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn has_cjk_chars(
+    chars: &[char],
+    scripts: &icu_properties::CodePointMapDataBorrowed<'static, Script>,
+) -> bool {
+    chars.iter().any(|&ch| {
+        matches!(
+            scripts.get(ch),
+            Script::Han | Script::Hiragana | Script::Katakana | Script::Hangul
+        )
+    })
+}
+
+fn bigram_similarity(a: &[char], b: &[char]) -> (f64, f64) {
+    if a.len() < 2 || b.len() < 2 {
+        return (0.0, 0.0);
+    }
+    let total_a = a.len() - 1;
+    let total_b = b.len() - 1;
+    let mut counts_a: BTreeMap<(char, char), usize> = BTreeMap::new();
+    for pair in a.windows(2) {
+        *counts_a.entry((pair[0], pair[1])).or_insert(0) += 1;
+    }
+    let mut intersection = 0usize;
+    for pair in b.windows(2) {
+        if let Some(cnt) = counts_a.get_mut(&(pair[0], pair[1]))
+            && *cnt > 0
+        {
+            *cnt -= 1;
+            intersection += 1;
+        }
+    }
+    let dice = (2.0 * intersection as f64) / ((total_a + total_b) as f64);
+    let containment = (intersection as f64) / (total_a.min(total_b) as f64);
+    (dice, containment)
+}
+
 fn has_source_residual(
     source_tag: &ParsedLangTag,
+    target_tag: &ParsedLangTag,
+    expected_target: Option<&[Script]>,
     source_natural: &str,
     target_natural: &str,
     allowed_terms: &[String],
@@ -76,8 +286,86 @@ fn has_source_residual(
     match source_tag.primary.as_str() {
         "ja" => has_japanese_kana_residual(target_natural, allowed_terms, term_cmp),
         "en" => has_english_copied_residual(source_natural, target_natural, allowed_terms),
-        _ => false,
+        _ => {
+            if let Some(src_script) = distinctive_source_script(source_tag) {
+                if target_tag.primary != source_tag.primary
+                    && !expected_target.is_some_and(|exp| exp.contains(&src_script))
+                {
+                    return has_script_letter_residual(
+                        target_natural,
+                        src_script,
+                        allowed_terms,
+                        term_cmp,
+                    );
+                }
+                return false;
+            }
+            if matches!(
+                source_tag.primary.as_str(),
+                "fr" | "es" | "de" | "pt" | "it" | "vi"
+            ) && !expected_target.is_some_and(|exp| exp.contains(&Script::Latin))
+            {
+                return has_english_copied_residual(source_natural, target_natural, allowed_terms);
+            }
+            false
+        }
     }
+}
+
+fn distinctive_source_script(source_tag: &ParsedLangTag) -> Option<Script> {
+    if let Some(script) = source_tag.script.as_deref() {
+        return match script {
+            "Hang" | "Kore" => Some(Script::Hangul),
+            "Cyrl" => Some(Script::Cyrillic),
+            "Arab" => Some(Script::Arabic),
+            "Thai" => Some(Script::Thai),
+            "Grek" => Some(Script::Greek),
+            "Hebr" => Some(Script::Hebrew),
+            "Deva" => Some(Script::Devanagari),
+            "Hans" | "Hant" | "Hani" => Some(Script::Han),
+            _ => None,
+        };
+    }
+
+    match source_tag.primary.as_str() {
+        "ko" => Some(Script::Hangul),
+        "ru" | "uk" | "bg" | "be" | "mk" | "sr" => Some(Script::Cyrillic),
+        "ar" | "fa" | "ur" => Some(Script::Arabic),
+        "th" => Some(Script::Thai),
+        "el" => Some(Script::Greek),
+        "he" | "iw" => Some(Script::Hebrew),
+        "hi" => Some(Script::Devanagari),
+        "zh" => Some(Script::Han),
+        _ => None,
+    }
+}
+
+fn has_script_letter_residual(
+    target_natural: &str,
+    source_script: Script,
+    allowed_terms: &[String],
+    term_cmp: TermComparison,
+) -> bool {
+    let scripts = CodePointMapData::<Script>::new();
+    let categories = CodePointMapData::<GeneralCategory>::new();
+    for seg in split_natural_segments(target_natural) {
+        let NaturalSegment::Natural(text) = seg else {
+            continue;
+        };
+        let excluded = find_excluded_ranges(text, allowed_terms, term_cmp);
+        let mut range_idx = 0usize;
+        for (offset, ch) in text.char_indices() {
+            if is_in_ranges(offset, &excluded, &mut range_idx) {
+                continue;
+            }
+            if scripts.get(ch) == source_script
+                && GeneralCategoryGroup::Letter.contains(categories.get(ch))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn has_japanese_kana_residual(
@@ -179,12 +467,16 @@ fn is_target_script_missing(
 ) -> bool {
     let scripts = CodePointMapData::<Script>::new();
     let categories = CodePointMapData::<GeneralCategory>::new();
+    let mut has_any_non_ws = false;
     let mut has_other_letters = false;
 
     for seg in split_natural_segments(target_natural) {
         let NaturalSegment::Natural(text) = seg else {
             continue;
         };
+        if !text.trim().is_empty() {
+            has_any_non_ws = true;
+        }
         let excluded = find_excluded_ranges(text, allowed_terms, term_cmp);
         let mut range_idx = 0usize;
         for (offset, ch) in text.char_indices() {
@@ -202,6 +494,10 @@ fn is_target_script_missing(
                 has_other_letters = true;
             }
         }
+    }
+
+    if !has_any_non_ws {
+        return true;
     }
 
     has_other_letters

@@ -6,7 +6,7 @@ use rusqlite::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::db::Database;
+use crate::db::{Database, clear_active_run, clear_all_active_runs_for, record_active_run};
 use crate::error::{AttError, AttResult};
 use crate::ir::{
     AdapterKind, EngineFlavor, GroupKind, IrScope, ProtectedSpan, ResolvedUnit, ResourceKind,
@@ -14,9 +14,13 @@ use crate::ir::{
     StoredTranslationRun, StoredUnit, UnitRole, UnitStatus, compute_source_hash, now_rfc3339,
     sha256_hex,
 };
+use crate::kernel::placeholders::{validate_restored_patch_text, validate_translation_invariants};
+use crate::language::{check_terminology_mismatch, review_unit_translation};
+use crate::llm::prompt::{CharacterCardsFile, TermsFile, build_allowed_terms};
 
 const ORDINAL_PHASE1_OFFSET: i64 = 1_000_000_000;
 const STALE_PATCH_FLAG: &str = "stale_patch_source_changed";
+const MAX_RESET_SAMPLES: usize = 20;
 
 #[derive(Debug, Clone)]
 pub struct InitProjectParams {
@@ -37,6 +41,7 @@ pub struct ExtractStats {
     pub unchanged: usize,
     pub changed_reset: usize,
     pub changed_patched_flagged: usize,
+    pub spans_changed_rejected: usize,
     pub deleted_units: usize,
     pub pending: usize,
     pub skipped: usize,
@@ -50,6 +55,8 @@ pub struct QueryFilter {
     pub statuses: Vec<UnitStatus>,
     pub scope: Option<String>,
     pub kind: Option<GroupKind>,
+    pub role: Option<UnitRole>,
+    pub source_file: Option<String>,
     pub unit_ids: Vec<i64>,
     pub search: Option<String>,
     pub flag: Option<String>,
@@ -65,6 +72,8 @@ impl Default for QueryFilter {
             statuses: Vec::new(),
             scope: None,
             kind: None,
+            role: None,
+            source_file: None,
             unit_ids: Vec::new(),
             search: None,
             flag: None,
@@ -89,7 +98,9 @@ pub struct QueryContextItem {
 pub struct QueryResultItem {
     pub unit_id: i64,
     pub scope_key: String,
+    pub source_file: String,
     pub group_key: String,
+    pub context_note: String,
     pub unit_key: String,
     pub ordinal: [u32; 3],
     pub kind: GroupKind,
@@ -121,6 +132,52 @@ pub struct PatchEntry {
     pub clear_review_flags: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PatchActionKind {
+    #[default]
+    Patch,
+    Reset,
+}
+
+#[derive(Debug, Clone)]
+pub enum PatchOperation {
+    Patch(PatchEntry),
+    Reset {
+        unit_id: i64,
+        expected_source_hash: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ResetToPendingFilter {
+    pub unit_ids: Vec<i64>,
+    pub scope: Option<String>,
+    pub flag: Option<String>,
+    pub statuses: Vec<UnitStatus>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ResetSampleItem {
+    pub unit_id: i64,
+    pub scope_key: String,
+    pub group_key: String,
+    pub unit_key: String,
+    pub status: UnitStatus,
+    pub source_text: String,
+    pub translated_text: Option<String>,
+    pub review_flags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ResetToPendingReport {
+    pub matched: usize,
+    pub reset: usize,
+    pub dry_run: bool,
+    pub rolled_back: bool,
+    pub samples: Vec<ResetSampleItem>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PatchConflict {
     pub unit_id: i64,
@@ -136,6 +193,8 @@ pub struct PatchConflict {
 #[derive(Debug, Clone, Serialize)]
 pub struct PatchReport {
     pub applied: usize,
+    pub patched: usize,
+    pub reset: usize,
     pub validated: usize,
     pub dry_run: bool,
     pub rolled_back: bool,
@@ -366,6 +425,61 @@ impl Database {
         Ok(())
     }
 
+    /// 源游戏目录迁移路径后，安全更新已有项目的 `source_root`，返回 `(更新后的项目, 旧 source_root)`。
+    pub fn update_source_root(
+        &mut self,
+        project_id: i64,
+        new_source_root: &str,
+    ) -> AttResult<(StoredProject, String)> {
+        let trimmed = new_source_root.trim();
+        if trimmed.is_empty() {
+            return Err(AttError::validation(
+                "invalid_source_root",
+                "`--source` cannot be empty",
+            ));
+        }
+
+        let now = now_rfc3339()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let old_source_root: Option<String> = tx
+            .query_row(
+                "SELECT source_root FROM projects WHERE project_id = ?1",
+                params![project_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(previous_source_root) = old_source_root else {
+            return Err(AttError::fatal(
+                "project_not_found",
+                format!("project_id {project_id} not found"),
+            ));
+        };
+
+        tx.execute(
+            "UPDATE projects SET source_root = ?1, updated_at = ?2 WHERE project_id = ?3",
+            params![trimmed, now, project_id],
+        )?;
+
+        let stats_raw = serde_json::to_string(&json!({
+            "updated_source_root": true,
+            "previous_source_root": previous_source_root,
+            "source_root": trimmed,
+        }))?;
+        tx.execute(
+            "INSERT INTO translation_runs (
+                project_id, command, profile_id, model_id, status, stats_json, error_summary, started_at, finished_at
+            ) VALUES (?1, 'init', NULL, NULL, 'completed', ?2, NULL, ?3, ?3)",
+            params![project_id, stats_raw, now],
+        )?;
+
+        tx.commit()?;
+        let updated = self.get_project()?;
+        Ok((updated, previous_source_root))
+    }
+
     pub fn upsert_resource(
         &mut self,
         project_id: i64,
@@ -455,7 +569,9 @@ impl Database {
             ) VALUES (?1, ?2, ?3, ?4, 'running', '{}', NULL, ?5, NULL)",
             params![project_id, command.as_str(), profile_id, model_id, now],
         )?;
-        Ok(self.conn.last_insert_rowid())
+        let run_id = self.conn.last_insert_rowid();
+        record_active_run(&self.path, run_id);
+        Ok(run_id)
     }
 
     pub fn finish_run(
@@ -479,7 +595,22 @@ impl Database {
                 format!("translation run {run_id} not found"),
             ));
         }
+        clear_active_run(&self.path, run_id);
         Ok(())
+    }
+
+    pub fn cancel_run(&mut self, run_id: i64) -> AttResult<usize> {
+        let now = now_rfc3339()?;
+        let affected = self.conn.execute(
+            "UPDATE translation_runs
+             SET status = 'cancelled',
+                 finished_at = ?1,
+                 error_summary = COALESCE(error_summary, 'cancelled by SIGINT')
+             WHERE run_id = ?2 AND status = 'running'",
+            params![now, run_id],
+        )?;
+        clear_active_run(&self.path, run_id);
+        Ok(affected)
     }
 
     pub fn cancel_open_runs(&mut self, project_id: Option<i64>) -> AttResult<usize> {
@@ -502,6 +633,7 @@ impl Database {
                 params![now],
             )?,
         };
+        clear_all_active_runs_for(&self.path);
         Ok(affected)
     }
 
@@ -829,7 +961,8 @@ impl Database {
 
                     let existing_unit = tx
                         .query_row(
-                            "SELECT unit_id, source_hash, status, review_flags_json
+                            "SELECT unit_id, source_hash, status, review_flags_json,
+                                    protected_spans_json, translated_text
                              FROM units
                              WHERE group_id = ?1 AND unit_key = ?2",
                             params![group_id, ir_unit.unit_key],
@@ -839,6 +972,8 @@ impl Database {
                                     row.get::<_, String>(1)?,
                                     row.get::<_, String>(2)?,
                                     row.get::<_, String>(3)?,
+                                    row.get::<_, String>(4)?,
+                                    row.get::<_, Option<String>>(5)?,
                                 ))
                             },
                         )
@@ -867,24 +1002,141 @@ impl Database {
                                 ],
                             )?;
                         }
-                        Some((unit_id, old_hash, old_status_raw, old_flags_raw)) => {
+                        Some((
+                            unit_id,
+                            old_hash,
+                            old_status_raw,
+                            old_flags_raw,
+                            old_spans_raw,
+                            old_translated,
+                        )) => {
                             let old_status: UnitStatus = old_status_raw.parse()?;
                             if old_hash == source_hash {
-                                stats.unchanged += 1;
-                                tx.execute(
-                                    "UPDATE units
-                                     SET unit_ordinal = ?1, role = ?2, locator_json = ?3,
-                                         protected_spans_json = ?4, updated_at = ?5
-                                     WHERE unit_id = ?6",
-                                    params![
-                                        i64::from(ir_unit.unit_ordinal),
-                                        ir_unit.role.as_str(),
-                                        locator_raw,
-                                        spans_raw,
-                                        now,
-                                        unit_id
-                                    ],
-                                )?;
+                                let spans_changed = if old_spans_raw == spans_raw {
+                                    false
+                                } else {
+                                    match serde_json::from_str::<Vec<ProtectedSpan>>(&old_spans_raw)
+                                    {
+                                        Ok(old_spans) => old_spans != ir_unit.protected_spans,
+                                        Err(_) => true,
+                                    }
+                                };
+
+                                if !spans_changed {
+                                    stats.unchanged += 1;
+                                    tx.execute(
+                                        "UPDATE units
+                                         SET unit_ordinal = ?1, role = ?2, locator_json = ?3,
+                                             protected_spans_json = ?4, updated_at = ?5
+                                         WHERE unit_id = ?6",
+                                        params![
+                                            i64::from(ir_unit.unit_ordinal),
+                                            ir_unit.role.as_str(),
+                                            locator_raw,
+                                            spans_raw,
+                                            now,
+                                            unit_id
+                                        ],
+                                    )?;
+                                } else {
+                                    match old_status {
+                                        UnitStatus::Pending | UnitStatus::Skipped => {
+                                            if old_status != ir_unit.initial_status {
+                                                stats.changed_reset += 1;
+                                            } else {
+                                                stats.unchanged += 1;
+                                            }
+                                            tx.execute(
+                                                "UPDATE units
+                                                 SET unit_ordinal = ?1, role = ?2, locator_json = ?3,
+                                                     protected_spans_json = ?4, status = ?5,
+                                                     updated_at = ?6
+                                                 WHERE unit_id = ?7",
+                                                params![
+                                                    i64::from(ir_unit.unit_ordinal),
+                                                    ir_unit.role.as_str(),
+                                                    locator_raw,
+                                                    spans_raw,
+                                                    ir_unit.initial_status.as_str(),
+                                                    now,
+                                                    unit_id
+                                                ],
+                                            )?;
+                                        }
+                                        UnitStatus::Translated | UnitStatus::Patched => {
+                                            let incompat_reason = match old_translated.as_deref() {
+                                                Some(tr) => validate_restored_patch_text(
+                                                    &ir_unit.protected_spans,
+                                                    tr,
+                                                )
+                                                .err(),
+                                                None => Some(
+                                                    "existing translated/patched unit has NULL translated_text"
+                                                        .to_string(),
+                                                ),
+                                            };
+                                            if let Some(reason) = incompat_reason {
+                                                stats.spans_changed_rejected += 1;
+                                                let err_raw = serde_json::to_string(&json!({
+                                                    "code": "placeholder_rules_changed_incompatible",
+                                                    "previous_status": old_status.as_str(),
+                                                    "message": format!(
+                                                        "existing translation is incompatible with updated protected_spans: {reason}"
+                                                    ),
+                                                }))?;
+                                                tx.execute(
+                                                    "UPDATE units
+                                                     SET unit_ordinal = ?1, role = ?2, locator_json = ?3,
+                                                         protected_spans_json = ?4, status = 'rejected',
+                                                         error_json = ?5, updated_at = ?6
+                                                     WHERE unit_id = ?7",
+                                                    params![
+                                                        i64::from(ir_unit.unit_ordinal),
+                                                        ir_unit.role.as_str(),
+                                                        locator_raw,
+                                                        spans_raw,
+                                                        err_raw,
+                                                        now,
+                                                        unit_id
+                                                    ],
+                                                )?;
+                                            } else {
+                                                stats.unchanged += 1;
+                                                tx.execute(
+                                                    "UPDATE units
+                                                     SET unit_ordinal = ?1, role = ?2, locator_json = ?3,
+                                                         protected_spans_json = ?4, updated_at = ?5
+                                                     WHERE unit_id = ?6",
+                                                    params![
+                                                        i64::from(ir_unit.unit_ordinal),
+                                                        ir_unit.role.as_str(),
+                                                        locator_raw,
+                                                        spans_raw,
+                                                        now,
+                                                        unit_id
+                                                    ],
+                                                )?;
+                                            }
+                                        }
+                                        UnitStatus::Rejected => {
+                                            stats.unchanged += 1;
+                                            tx.execute(
+                                                "UPDATE units
+                                                 SET unit_ordinal = ?1, role = ?2, locator_json = ?3,
+                                                     protected_spans_json = ?4, updated_at = ?5
+                                                 WHERE unit_id = ?6",
+                                                params![
+                                                    i64::from(ir_unit.unit_ordinal),
+                                                    ir_unit.role.as_str(),
+                                                    locator_raw,
+                                                    spans_raw,
+                                                    now,
+                                                    unit_id
+                                                ],
+                                            )?;
+                                        }
+                                    }
+                                }
                             } else if old_status == UnitStatus::Patched && !reset_changed_patched {
                                 stats.changed_patched_flagged += 1;
                                 let mut flags: Vec<String> = serde_json::from_str(&old_flags_raw)?;
@@ -997,6 +1249,16 @@ impl Database {
             bind_values.push(SqlValue::Text(kind.as_str().to_string()));
         }
 
+        if let Some(role) = &filter.role {
+            conditions.push("u.role = ?".to_string());
+            bind_values.push(SqlValue::Text(role.as_str().to_string()));
+        }
+
+        if let Some(source_file) = &filter.source_file {
+            conditions.push("s.source_file = ?".to_string());
+            bind_values.push(SqlValue::Text(source_file.replace('\\', "/")));
+        }
+
         if !filter.unit_ids.is_empty() {
             let placeholders = vec!["?"; filter.unit_ids.len()].join(", ");
             conditions.push(format!("u.unit_id IN ({placeholders})"));
@@ -1037,8 +1299,8 @@ impl Database {
                 })?;
 
         let select_sql = format!(
-            "SELECT u.unit_id, s.scope_id, s.scope_key, g.group_key, u.unit_key,
-                    s.scope_ordinal, g.group_ordinal, u.unit_ordinal,
+            "SELECT u.unit_id, s.scope_id, s.scope_key, s.source_file, g.group_key, g.context_note,
+                    u.unit_key, s.scope_ordinal, g.group_ordinal, u.unit_ordinal,
                     g.kind, u.role, u.status, u.source_text, u.source_hash,
                     u.translated_text, u.review_flags_json, u.error_json
              FROM units u
@@ -1066,17 +1328,19 @@ impl Database {
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
                     row.get::<_, String>(4)?,
-                    row.get::<_, u32>(5)?,
-                    row.get::<_, u32>(6)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
                     row.get::<_, u32>(7)?,
-                    row.get::<_, String>(8)?,
-                    row.get::<_, String>(9)?,
+                    row.get::<_, u32>(8)?,
+                    row.get::<_, u32>(9)?,
                     row.get::<_, String>(10)?,
                     row.get::<_, String>(11)?,
                     row.get::<_, String>(12)?,
-                    row.get::<_, Option<String>>(13)?,
+                    row.get::<_, String>(13)?,
                     row.get::<_, String>(14)?,
                     row.get::<_, Option<String>>(15)?,
+                    row.get::<_, String>(16)?,
+                    row.get::<_, Option<String>>(17)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1109,7 +1373,9 @@ impl Database {
             unit_id,
             scope_id,
             scope_key,
+            source_file,
             group_key,
+            context_note,
             unit_key,
             scope_ord,
             group_ord,
@@ -1202,7 +1468,9 @@ impl Database {
             results.push(QueryResultItem {
                 unit_id,
                 scope_key,
+                source_file,
                 group_key,
+                context_note,
                 unit_key,
                 ordinal: [scope_ord, group_ord, unit_ord],
                 kind: kind_raw.parse()?,
@@ -1231,7 +1499,18 @@ impl Database {
         dry_run: bool,
         span_validator: &dyn Fn(&StoredUnit, &str) -> Result<(), String>,
     ) -> AttResult<PatchReport> {
-        if patches.is_empty() {
+        let ops: Vec<PatchOperation> = patches.iter().cloned().map(PatchOperation::Patch).collect();
+        self.apply_patch_operations(project_id, &ops, dry_run, span_validator)
+    }
+
+    pub fn apply_patch_operations(
+        &mut self,
+        project_id: i64,
+        operations: &[PatchOperation],
+        dry_run: bool,
+        span_validator: &dyn Fn(&StoredUnit, &str) -> Result<(), String>,
+    ) -> AttResult<PatchReport> {
+        if operations.is_empty() {
             return Err(AttError::validation(
                 "empty_patch_batch",
                 "at least one patch entry is required",
@@ -1243,43 +1522,54 @@ impl Database {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let mut conflicts: Vec<PatchConflict> = Vec::new();
-        let mut seen_unit_ids: HashSet<i64> = HashSet::with_capacity(patches.len());
+        let review_ctx = load_review_context_in_tx(&tx, project_id)?;
 
-        for entry in patches {
-            if !seen_unit_ids.insert(entry.unit_id) {
+        let mut conflicts: Vec<PatchConflict> = Vec::new();
+        let mut seen_unit_ids: HashSet<i64> = HashSet::with_capacity(operations.len());
+        let mut loaded_units: HashMap<i64, StoredUnit> = HashMap::with_capacity(operations.len());
+
+        for op in operations {
+            let (unit_id, expected_source_hash) = match op {
+                PatchOperation::Patch(entry) => {
+                    (entry.unit_id, entry.expected_source_hash.as_ref())
+                }
+                PatchOperation::Reset {
+                    unit_id,
+                    expected_source_hash,
+                } => (*unit_id, expected_source_hash.as_ref()),
+            };
+
+            if !seen_unit_ids.insert(unit_id) {
                 conflicts.push(PatchConflict {
-                    unit_id: entry.unit_id,
+                    unit_id,
                     reason: "duplicate_unit_id".to_string(),
                     expected_source_hash: None,
                     actual_source_hash: None,
                     message: Some(format!(
-                        "unit_id {} appears multiple times in the same patch batch",
-                        entry.unit_id
+                        "unit_id {unit_id} appears multiple times in the same patch batch"
                     )),
                 });
                 continue;
             }
 
-            let Some(unit) = load_stored_unit_in_tx(&tx, project_id, entry.unit_id)? else {
+            let Some(unit) = load_stored_unit_in_tx(&tx, project_id, unit_id)? else {
                 conflicts.push(PatchConflict {
-                    unit_id: entry.unit_id,
+                    unit_id,
                     reason: "unit_not_found".to_string(),
-                    expected_source_hash: entry.expected_source_hash.clone(),
+                    expected_source_hash: expected_source_hash.cloned(),
                     actual_source_hash: None,
                     message: Some(format!(
-                        "unit_id {} does not exist in project {}",
-                        entry.unit_id, project_id
+                        "unit_id {unit_id} does not exist in project {project_id}"
                     )),
                 });
                 continue;
             };
 
-            if let Some(expected) = &entry.expected_source_hash
+            if let Some(expected) = expected_source_hash
                 && expected != &unit.source_hash
             {
                 conflicts.push(PatchConflict {
-                    unit_id: entry.unit_id,
+                    unit_id,
                     reason: "source_hash_mismatch".to_string(),
                     expected_source_hash: Some(expected.clone()),
                     actual_source_hash: Some(unit.source_hash.clone()),
@@ -1288,15 +1578,33 @@ impl Database {
                 continue;
             }
 
-            if let Err(msg) = span_validator(&unit, &entry.translated_text) {
-                conflicts.push(PatchConflict {
-                    unit_id: entry.unit_id,
-                    reason: "protected_span_mismatch".to_string(),
-                    expected_source_hash: None,
-                    actual_source_hash: None,
-                    message: Some(msg),
-                });
+            if let PatchOperation::Patch(entry) = op {
+                if let Err(msg) = validate_translation_invariants(
+                    &unit.source_text,
+                    &entry.translated_text,
+                    unit.role,
+                ) {
+                    conflicts.push(PatchConflict {
+                        unit_id,
+                        reason: "translation_invariant_violation".to_string(),
+                        expected_source_hash: None,
+                        actual_source_hash: None,
+                        message: Some(msg),
+                    });
+                }
+
+                if let Err(msg) = span_validator(&unit, &entry.translated_text) {
+                    conflicts.push(PatchConflict {
+                        unit_id,
+                        reason: "protected_span_mismatch".to_string(),
+                        expected_source_hash: None,
+                        actual_source_hash: None,
+                        message: Some(msg),
+                    });
+                }
             }
+
+            loaded_units.insert(unit_id, unit);
         }
 
         if !conflicts.is_empty() {
@@ -1315,38 +1623,81 @@ impl Database {
             tx.rollback()?;
             return Ok(PatchReport {
                 applied: 0,
-                validated: patches.len(),
+                patched: 0,
+                reset: 0,
+                validated: operations.len(),
                 dry_run: true,
                 rolled_back: true,
             });
         }
 
-        for entry in patches {
-            if entry.clear_review_flags {
-                tx.execute(
-                    "UPDATE units
-                     SET status = 'patched',
-                         translated_text = ?1,
-                         error_json = NULL,
-                         review_flags_json = '[]',
-                         updated_at = ?2
-                     WHERE unit_id = ?3",
-                    params![entry.translated_text, now, entry.unit_id],
-                )?;
-            } else {
-                tx.execute(
-                    "UPDATE units
-                     SET status = 'patched',
-                         translated_text = ?1,
-                         error_json = NULL,
-                         updated_at = ?2
-                     WHERE unit_id = ?3",
-                    params![entry.translated_text, now, entry.unit_id],
-                )?;
+        let mut patched_count: usize = 0;
+        let mut reset_count: usize = 0;
+
+        for op in operations {
+            match op {
+                PatchOperation::Patch(entry) => {
+                    patched_count += 1;
+                    let flags_raw = if entry.clear_review_flags {
+                        "[]".to_string()
+                    } else if let (Some(unit), Some(ctx)) =
+                        (loaded_units.get(&entry.unit_id), review_ctx.as_ref())
+                    {
+                        let mut flags = review_unit_translation(
+                            &ctx.source_lang,
+                            &ctx.target_lang,
+                            &unit.source_text,
+                            &entry.translated_text,
+                            &unit.protected_spans,
+                            &ctx.allowed_terms,
+                        );
+                        if check_terminology_mismatch(
+                            &unit.source_text,
+                            &entry.translated_text,
+                            &unit.protected_spans,
+                            &ctx.term_pairs,
+                        ) && !flags.iter().any(|f| f == "terminology_mismatch")
+                        {
+                            flags.push("terminology_mismatch".to_string());
+                        }
+                        serde_json::to_string(&flags)?
+                    } else {
+                        "[]".to_string()
+                    };
+                    tx.execute(
+                        "UPDATE units
+                         SET status = 'patched',
+                             translated_text = ?1,
+                             error_json = NULL,
+                             review_flags_json = ?2,
+                             updated_at = ?3
+                         WHERE unit_id = ?4",
+                        params![entry.translated_text, flags_raw, now, entry.unit_id],
+                    )?;
+                }
+                PatchOperation::Reset { unit_id, .. } => {
+                    reset_count += 1;
+                    tx.execute(
+                        "UPDATE units
+                         SET status = 'pending',
+                             translated_text = NULL,
+                             review_flags_json = '[]',
+                             error_json = NULL,
+                             retry_count = 0,
+                             updated_at = ?1
+                         WHERE unit_id = ?2",
+                        params![now, unit_id],
+                    )?;
+                }
             }
         }
 
-        let stats_raw = serde_json::to_string(&json!({ "applied": patches.len() }))?;
+        let applied = patched_count + reset_count;
+        let stats_raw = serde_json::to_string(&json!({
+            "applied": applied,
+            "patched": patched_count,
+            "reset": reset_count,
+        }))?;
         tx.execute(
             "INSERT INTO translation_runs (
                 project_id, command, profile_id, model_id, status, stats_json, error_summary, started_at, finished_at
@@ -1362,10 +1713,194 @@ impl Database {
         tx.commit()?;
 
         Ok(PatchReport {
-            applied: patches.len(),
-            validated: patches.len(),
+            applied,
+            patched: patched_count,
+            reset: reset_count,
+            validated: operations.len(),
             dry_run: false,
             rolled_back: false,
+        })
+    }
+
+    /// 按筛选条件将已翻译/已修补/已拒绝单元批量重置为 `pending` 以支持局部重翻。
+    /// 至少须提供一项筛选条件以防误清全库。
+    pub fn reset_units_to_pending(
+        &mut self,
+        project_id: i64,
+        filter: &ResetToPendingFilter,
+        dry_run: bool,
+    ) -> AttResult<ResetToPendingReport> {
+        let has_filter = !filter.unit_ids.is_empty()
+            || filter.scope.is_some()
+            || filter.flag.is_some()
+            || !filter.statuses.is_empty();
+        if !has_filter {
+            return Err(AttError::validation(
+                "missing_reset_filter",
+                "at least one filter (`--unit-id`, `--scope`, `--flag`, or `--status`) is required for `--reset-to-pending`",
+            ));
+        }
+
+        for &st in &filter.statuses {
+            if !matches!(
+                st,
+                UnitStatus::Translated | UnitStatus::Patched | UnitStatus::Rejected
+            ) {
+                return Err(AttError::validation(
+                    "invalid_reset_status",
+                    format!(
+                        "`--status {st}` is not allowed for `--reset-to-pending`; expected `translated`, `patched`, or `rejected`"
+                    ),
+                ));
+            }
+        }
+
+        let effective_statuses: Vec<UnitStatus> = if filter.statuses.is_empty() {
+            vec![
+                UnitStatus::Translated,
+                UnitStatus::Patched,
+                UnitStatus::Rejected,
+            ]
+        } else {
+            filter.statuses.clone()
+        };
+
+        let mut conditions = vec!["s.project_id = ?".to_string()];
+        let mut bind_values: Vec<SqlValue> = vec![SqlValue::Integer(project_id)];
+
+        let status_placeholders = vec!["?"; effective_statuses.len()].join(", ");
+        conditions.push(format!("u.status IN ({status_placeholders})"));
+        for st in &effective_statuses {
+            bind_values.push(SqlValue::Text(st.as_str().to_string()));
+        }
+
+        if !filter.unit_ids.is_empty() {
+            let placeholders = vec!["?"; filter.unit_ids.len()].join(", ");
+            conditions.push(format!("u.unit_id IN ({placeholders})"));
+            for &uid in &filter.unit_ids {
+                bind_values.push(SqlValue::Integer(uid));
+            }
+        }
+
+        if let Some(scope) = &filter.scope {
+            conditions.push("s.scope_key = ?".to_string());
+            bind_values.push(SqlValue::Text(scope.clone()));
+        }
+
+        if let Some(flag) = &filter.flag {
+            conditions.push(
+                "EXISTS (SELECT 1 FROM json_each(u.review_flags_json) WHERE value = ?)".to_string(),
+            );
+            bind_values.push(SqlValue::Text(flag.clone()));
+        }
+
+        let where_clause = conditions.join(" AND ");
+        let now = now_rfc3339()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let select_sql = format!(
+            "SELECT u.unit_id, s.scope_key, g.group_key, u.unit_key, u.status,
+                    u.source_text, u.translated_text, u.review_flags_json
+             FROM units u
+             JOIN groups g ON u.group_id = g.group_id
+             JOIN scopes s ON g.scope_id = s.scope_id
+             WHERE {where_clause}
+             ORDER BY s.scope_ordinal ASC, g.group_ordinal ASC, u.unit_ordinal ASC"
+        );
+
+        let matched_rows = {
+            let mut stmt = tx.prepare(&select_sql)?;
+            stmt.query_map(params_from_iter(bind_values.iter()), |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, String>(7)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+
+        let matched = matched_rows.len();
+        let mut samples = Vec::with_capacity(matched.min(MAX_RESET_SAMPLES));
+        for (
+            unit_id,
+            scope_key,
+            group_key,
+            unit_key,
+            status_raw,
+            source_text,
+            translated_text,
+            flags_raw,
+        ) in matched_rows.iter().take(MAX_RESET_SAMPLES)
+        {
+            samples.push(ResetSampleItem {
+                unit_id: *unit_id,
+                scope_key: scope_key.clone(),
+                group_key: group_key.clone(),
+                unit_key: unit_key.clone(),
+                status: status_raw.parse()?,
+                source_text: source_text.clone(),
+                translated_text: translated_text.clone(),
+                review_flags: serde_json::from_str(flags_raw)?,
+            });
+        }
+
+        if dry_run {
+            tx.rollback()?;
+            return Ok(ResetToPendingReport {
+                matched,
+                reset: 0,
+                dry_run: true,
+                rolled_back: true,
+                samples,
+            });
+        }
+
+        {
+            let mut update_stmt = tx.prepare(
+                "UPDATE units
+                 SET status = 'pending',
+                     translated_text = NULL,
+                     review_flags_json = '[]',
+                     error_json = NULL,
+                     retry_count = 0,
+                     updated_at = ?1
+                 WHERE unit_id = ?2",
+            )?;
+            for (unit_id, ..) in &matched_rows {
+                update_stmt.execute(params![now, unit_id])?;
+            }
+        }
+
+        if matched > 0 {
+            let stats_raw = serde_json::to_string(&json!({ "reset_to_pending": matched }))?;
+            tx.execute(
+                "INSERT INTO translation_runs (
+                    project_id, command, profile_id, model_id, status, stats_json, error_summary, started_at, finished_at
+                ) VALUES (?1, 'patch', NULL, NULL, 'completed', ?2, NULL, ?3, ?3)",
+                params![project_id, stats_raw, now],
+            )?;
+            tx.execute(
+                "UPDATE projects SET updated_at = ?1 WHERE project_id = ?2",
+                params![now, project_id],
+            )?;
+        }
+
+        tx.commit()?;
+
+        Ok(ResetToPendingReport {
+            matched,
+            reset: matched,
+            dry_run: false,
+            rolled_back: false,
+            samples,
         })
     }
 
@@ -1814,6 +2349,15 @@ impl Database {
         project_id: i64,
         outcomes: &[UnitTranslationOutcome],
     ) -> AttResult<()> {
+        self.apply_translation_outcomes_with_options(project_id, outcomes, false)
+    }
+
+    pub fn apply_translation_outcomes_with_options(
+        &mut self,
+        project_id: i64,
+        outcomes: &[UnitTranslationOutcome],
+        allow_overwrite_patched: bool,
+    ) -> AttResult<()> {
         if outcomes.is_empty() {
             return Ok(());
         }
@@ -1824,7 +2368,7 @@ impl Database {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         {
-            let mut update_translated = tx.prepare(
+            let update_translated_sql = if allow_overwrite_patched {
                 "UPDATE units
                  SET status = 'translated',
                      translated_text = ?1,
@@ -1838,9 +2382,25 @@ impl Database {
                        JOIN scopes s ON g.scope_id = s.scope_id
                        WHERE g.group_id = units.group_id
                          AND s.project_id = ?5
-                   )",
-            )?;
-            let mut update_rejected = tx.prepare(
+                   )"
+            } else {
+                "UPDATE units
+                 SET status = 'translated',
+                     translated_text = ?1,
+                     review_flags_json = ?2,
+                     error_json = NULL,
+                     updated_at = ?3
+                 WHERE unit_id = ?4
+                   AND status != 'patched'
+                   AND EXISTS (
+                       SELECT 1
+                       FROM groups g
+                       JOIN scopes s ON g.scope_id = s.scope_id
+                       WHERE g.group_id = units.group_id
+                         AND s.project_id = ?5
+                   )"
+            };
+            let update_rejected_sql = if allow_overwrite_patched {
                 "UPDATE units
                  SET status = 'rejected',
                      translated_text = NULL,
@@ -1855,7 +2415,35 @@ impl Database {
                        JOIN scopes s ON g.scope_id = s.scope_id
                        WHERE g.group_id = units.group_id
                          AND s.project_id = ?4
-                   )",
+                   )"
+            } else {
+                "UPDATE units
+                 SET status = 'rejected',
+                     translated_text = NULL,
+                     review_flags_json = '[]',
+                     error_json = ?1,
+                     retry_count = retry_count + 1,
+                     updated_at = ?2
+                 WHERE unit_id = ?3
+                   AND status != 'patched'
+                   AND EXISTS (
+                       SELECT 1
+                       FROM groups g
+                       JOIN scopes s ON g.scope_id = s.scope_id
+                       WHERE g.group_id = units.group_id
+                         AND s.project_id = ?4
+                   )"
+            };
+
+            let mut update_translated = tx.prepare(update_translated_sql)?;
+            let mut update_rejected = tx.prepare(update_rejected_sql)?;
+            let mut check_status = tx.prepare(
+                "SELECT u.status
+                 FROM units u
+                 JOIN groups g ON u.group_id = g.group_id
+                 JOIN scopes s ON g.scope_id = s.scope_id
+                 WHERE u.unit_id = ?1
+                   AND s.project_id = ?2",
             )?;
 
             for outcome in outcomes {
@@ -1887,6 +2475,19 @@ impl Database {
                         UnitTranslationOutcome::Translated { unit_id, .. }
                         | UnitTranslationOutcome::Rejected { unit_id, .. } => *unit_id,
                     };
+                    if !allow_overwrite_patched {
+                        let existing_status: Option<String> = check_status
+                            .query_row(params![uid, project_id], |row| row.get(0))
+                            .optional()?;
+                        if existing_status.as_deref() == Some("patched") {
+                            tracing::warn!(
+                                unit_id = uid,
+                                project_id,
+                                "skipped translation outcome to protect manually patched unit"
+                            );
+                            continue;
+                        }
+                    }
                     return Err(AttError::fatal(
                         "unit_not_found",
                         format!("unit_id {uid} not found in project {project_id}"),
@@ -2140,5 +2741,90 @@ fn load_stored_unit_in_tx(
         review_flags,
         error_json,
         retry_count,
+    }))
+}
+
+struct PatchReviewContext {
+    source_lang: String,
+    target_lang: String,
+    allowed_terms: Vec<String>,
+    term_pairs: Vec<(String, String)>,
+}
+
+fn load_review_context_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    project_id: i64,
+) -> AttResult<Option<PatchReviewContext>> {
+    let langs: Option<(String, String)> = tx
+        .query_row(
+            "SELECT source_lang, target_lang FROM projects WHERE project_id = ?1",
+            params![project_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?;
+
+    let Some((source_lang, target_lang)) = langs else {
+        return Ok(None);
+    };
+
+    let terms_raw: Option<String> = tx
+        .query_row(
+            "SELECT content_json FROM resources WHERE project_id = ?1 AND resource_kind = 'terms'",
+            params![project_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let terms = match terms_raw {
+        Some(raw) => match serde_json::from_str::<Value>(&raw)
+            .ok()
+            .and_then(|v| TermsFile::from_json_value(&v).ok())
+        {
+            Some(parsed) => parsed,
+            None => {
+                tracing::warn!(
+                    project_id,
+                    "ignoring malformed `terms` resource while recomputing patch review flags"
+                );
+                TermsFile::default()
+            }
+        },
+        None => TermsFile::default(),
+    };
+
+    let cards_raw: Option<String> = tx
+        .query_row(
+            "SELECT content_json FROM resources WHERE project_id = ?1 AND resource_kind = 'character_cards'",
+            params![project_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let cards = match cards_raw {
+        Some(raw) => match serde_json::from_str::<Value>(&raw)
+            .ok()
+            .and_then(|v| CharacterCardsFile::from_json_value(&v).ok())
+        {
+            Some(parsed) => parsed,
+            None => {
+                tracing::warn!(
+                    project_id,
+                    "ignoring malformed `character_cards` resource while recomputing patch review flags"
+                );
+                CharacterCardsFile::default()
+            }
+        },
+        None => CharacterCardsFile::default(),
+    };
+
+    let allowed_terms = build_allowed_terms(&target_lang, &terms, &cards);
+    let term_pairs: Vec<(String, String)> = terms
+        .terms
+        .iter()
+        .map(|t| (t.source.clone(), t.target.clone()))
+        .collect();
+    Ok(Some(PatchReviewContext {
+        source_lang,
+        target_lang,
+        allowed_terms,
+        term_pairs,
     }))
 }

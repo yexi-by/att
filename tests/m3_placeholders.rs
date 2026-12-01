@@ -2,7 +2,9 @@ use att::error::EXIT_VALIDATION_OR_CONFLICT;
 use att::ir::{AdapterKind, EngineFlavor, GroupKind, IrUnit, ProtectedSpan, UnitRole, UnitStatus};
 use att::kernel::placeholders::{
     PlaceholderRules, compile_protected_spans, compile_protected_spans_with_context,
-    validate_and_restore_llm_text, validate_restored_patch_text,
+    remask_translated_text, validate_and_restore_llm_text, validate_and_restore_llm_text_for_unit,
+    validate_restored_patch_text, validate_restored_patch_text_for_unit,
+    validate_translation_invariants,
 };
 use serde_json::json;
 
@@ -116,15 +118,25 @@ pattern = '<msg>(?<text>.*?)</msg>'
     let restored = validate_and_restore_llm_text(
         &compiled_mz.masked_source,
         &compiled_mz.spans,
-        "你好⟪p1⟫ ⟪w1⟫生命值⟪c1⟫⟪v1⟫⟪c2⟫⟪lbr⟫x⟪rbr⟫⟪/w1⟫ ⟪c3⟫V[1]⟪nl⟫结束",
+        "你好⟪p1⟫ ⟪w1⟫生命值⟪v1⟫⟪c1⟫⟪c2⟫⟪lbr⟫x⟪rbr⟫⟪/w1⟫ ⟪c3⟫V[1]⟪nl⟫结束",
     )
-    .expect("restore reordered valid tokens");
+    .expect("restore ordered valid tokens");
     assert_eq!(
         restored,
-        "你好\\SE[1] <msg>生命值\\PX[5]\\V[12]\\!⟪x⟫</msg> \\\\V[1]\u{000C}结束"
+        "你好\\SE[1] <msg>生命值\\V[12]\\PX[5]\\!⟪x⟫</msg> \\\\V[1]\u{000C}结束"
     );
     validate_restored_patch_text(&compiled_mz.spans, &restored)
         .expect("restored LLM output must also pass patch validator");
+
+    // 颠倒内置控制符相对顺序（如将 \PX[5] 调至 \V[12] 之前）必须被拦截
+    let reordered_err = validate_and_restore_llm_text(
+        &compiled_mz.masked_source,
+        &compiled_mz.spans,
+        "你好⟪p1⟫ ⟪w1⟫生命值⟪c1⟫⟪v1⟫⟪c2⟫⟪lbr⟫x⟪rbr⟫⟪/w1⟫ ⟪c3⟫V[1]⟪nl⟫结束",
+    )
+    .expect_err("reordering RPG Maker builtin controls must fail");
+    assert_eq!(reordered_err.error_code, "placeholder_mismatch");
+    assert!(reordered_err.message.contains("relative order"));
 
     // MV 不将 \PX[5] 视为内置控制码
     let compiled_mv = compile_protected_spans_with_context(
@@ -403,4 +415,503 @@ pattern = '<tag>(?=b)'
     assert!(validate_restored_patch_text(&shared_close_spans, "</tag> <tag>你好</tag>").is_ok());
     assert!(validate_restored_patch_text(&shared_close_spans, "<tag>你好</tag> </tag>").is_ok());
     assert!(validate_restored_patch_text(&shared_close_spans, "</tag> </tag> <tag>你好").is_err());
+}
+
+#[test]
+fn validate_translation_invariants_enforces_blank_control_chars_and_single_line_roles() {
+    // 非空原文不得产出空/纯空白译文
+    assert!(validate_translation_invariants("こんにちは", "", UnitRole::Body).is_err());
+    assert!(validate_translation_invariants("こんにちは", "   \t\n　", UnitRole::Body).is_err());
+    assert!(validate_translation_invariants("こんにちは", "\u{000C}", UnitRole::Body).is_err());
+
+    // 豁免含 U+000C 换页符的特例与纯空白原文
+    assert!(validate_translation_invariants("\u{000C}", "\u{000C}", UnitRole::Body).is_ok());
+    assert!(validate_translation_invariants("A\u{000C}", "\u{000C}", UnitRole::Body).is_ok());
+    assert!(validate_translation_invariants("A\u{000C}", "", UnitRole::Body).is_err());
+    assert!(validate_translation_invariants("", "", UnitRole::Body).is_ok());
+    assert!(validate_translation_invariants("   ", "   ", UnitRole::Body).is_ok());
+
+    // 拦截 \r、\0 与 UTF-8 BOM
+    assert!(validate_translation_invariants("テスト", "测试\r\n", UnitRole::Body).is_err());
+    assert!(validate_translation_invariants("テスト", "测\0试", UnitRole::Body).is_err());
+    assert!(validate_translation_invariants("テスト", "\u{FEFF}测试", UnitRole::Body).is_err());
+
+    // 单行结构角色在原文不含 \n 时禁止输出 \n
+    for role in [
+        UnitRole::Speaker,
+        UnitRole::Choice,
+        UnitRole::Name,
+        UnitRole::Title,
+        UnitRole::Label,
+    ] {
+        assert!(
+            validate_translation_invariants("アリス", "爱丽\n丝", role).is_err(),
+            "role={role:?} must reject newline"
+        );
+        assert!(
+            validate_translation_invariants("アリス", "爱丽丝", role).is_ok(),
+            "role={role:?} single-line should pass"
+        );
+        // 原文自身含 \n 时允许译文含 \n
+        assert!(
+            validate_translation_invariants("一行\n二行", "第一行\n第二行", role).is_ok(),
+            "role={role:?} should allow newline when source already has newline"
+        );
+    }
+
+    // 多行角色允许引入 \n
+    for role in [
+        UnitRole::Body,
+        UnitRole::Description,
+        UnitRole::Profile,
+        UnitRole::Message,
+        UnitRole::Text,
+    ] {
+        assert!(validate_translation_invariants("一段话", "第一行\n第二行", role).is_ok());
+    }
+}
+
+#[test]
+fn validate_and_restore_enforces_builtin_order_wrapper_shape_and_rescan() {
+    // 1. 颜色/字号/停顿控制符不可颠倒顺序
+    let color_unit = make_unit(
+        "body",
+        UnitRole::Body,
+        "\\C[2]警告\\C[0]",
+        json!({"kind": "rpgm_event_lines"}),
+    );
+    let color_compiled = compile_protected_spans_with_context(
+        AdapterKind::RpgMaker,
+        &color_unit,
+        "rpgm:data/Map001.json",
+        GroupKind::Dialogue,
+        None,
+        None,
+        Some(EngineFlavor::Mz),
+    )
+    .unwrap();
+    assert_eq!(color_compiled.masked_source, "⟪c1⟫警告⟪c2⟫");
+    assert_eq!(
+        validate_and_restore_llm_text(
+            &color_compiled.masked_source,
+            &color_compiled.spans,
+            "⟪c1⟫危险警告⟪c2⟫",
+        )
+        .unwrap(),
+        "\\C[2]危险警告\\C[0]"
+    );
+    let reversed_color = validate_and_restore_llm_text(
+        &color_compiled.masked_source,
+        &color_compiled.spans,
+        "⟪c2⟫危险警告⟪c1⟫",
+    )
+    .expect_err("reversed \\C[2]/\\C[0] must fail");
+    assert!(reversed_color.message.contains("relative order"));
+
+    let size_unit = make_unit(
+        "body",
+        UnitRole::Body,
+        "\\{大声\\}\\.停顿\\!",
+        json!({"kind": "rpgm_event_lines"}),
+    );
+    let size_compiled = compile_protected_spans(
+        AdapterKind::RpgMaker,
+        &size_unit,
+        "rpgm:data/Map001.json",
+        GroupKind::Dialogue,
+        None,
+    )
+    .unwrap();
+    assert!(
+        validate_and_restore_llm_text(
+            &size_compiled.masked_source,
+            &size_compiled.spans,
+            "⟪v2⟫大声⟪v1⟫⟪c1⟫停顿⟪c2⟫",
+        )
+        .is_err()
+    );
+
+    // 2. 豁免 %N 格式参数，允许按中文语序重排，同时保持外围颜色控制符顺序
+    let fmt_unit = make_unit(
+        "message1",
+        UnitRole::Message,
+        "\\C[2]%1は%2を唱えた！\\C[0]",
+        json!({"kind": "rpgm_db", "file": "Skills.json", "field": "message1"}),
+    );
+    let fmt_compiled = compile_protected_spans_with_context(
+        AdapterKind::RpgMaker,
+        &fmt_unit,
+        "rpgm:data/Skills.json",
+        GroupKind::Database,
+        None,
+        None,
+        Some(EngineFlavor::Mz),
+    )
+    .unwrap();
+    assert_eq!(fmt_compiled.masked_source, "⟪c1⟫⟪v1⟫は⟪v2⟫を唱えた！⟪c2⟫");
+    let reordered_fmt = validate_and_restore_llm_text(
+        &fmt_compiled.masked_source,
+        &fmt_compiled.spans,
+        "⟪c1⟫由⟪v2⟫被⟪v1⟫咏唱了！⟪c2⟫",
+    )
+    .expect("%N format args may be reordered");
+    assert_eq!(reordered_fmt, "\\C[2]由%2被%1咏唱了！\\C[0]");
+    // 颜色控制符反转依然失败
+    assert!(
+        validate_and_restore_llm_text(
+            &fmt_compiled.masked_source,
+            &fmt_compiled.spans,
+            "⟪c2⟫由⟪v2⟫被⟪v1⟫咏唱了！⟪c1⟫",
+        )
+        .is_err()
+    );
+
+    // 3. Wrapper 内部内容形状保护
+    let wrapper_rules = PlaceholderRules::parse_toml(
+        "version = 2\n[[rule]]\npattern = '<msg>(?<text>.*?)</msg>'\n",
+    )
+    .unwrap();
+    let wrap_unit = make_unit(
+        "body",
+        UnitRole::Body,
+        "<msg>HP\\V[1]</msg>",
+        json!({"kind": "rpgm_event_lines"}),
+    );
+    let wrap_compiled = compile_protected_spans(
+        AdapterKind::RpgMaker,
+        &wrap_unit,
+        "rpgm:data/Map001.json",
+        GroupKind::Dialogue,
+        Some(&wrapper_rules),
+    )
+    .unwrap();
+    assert_eq!(wrap_compiled.masked_source, "⟪w1⟫HP⟪v1⟫⟪/w1⟫");
+    assert!(
+        validate_and_restore_llm_text(
+            &wrap_compiled.masked_source,
+            &wrap_compiled.spans,
+            "⟪w1⟫生命值⟪v1⟫⟪/w1⟫",
+        )
+        .is_ok()
+    );
+    // 把正文移出标签留下空壳或仅剩占位符必须拦截
+    assert!(
+        validate_and_restore_llm_text(
+            &wrap_compiled.masked_source,
+            &wrap_compiled.spans,
+            "⟪w1⟫⟪/w1⟫生命值⟪v1⟫",
+        )
+        .is_err()
+    );
+    assert!(
+        validate_and_restore_llm_text(
+            &wrap_compiled.masked_source,
+            &wrap_compiled.spans,
+            "⟪w1⟫   ⟪/w1⟫生命值⟪v1⟫",
+        )
+        .is_err()
+    );
+    assert!(
+        validate_and_restore_llm_text(
+            &wrap_compiled.masked_source,
+            &wrap_compiled.spans,
+            "⟪w1⟫⟪v1⟫⟪/w1⟫生命值",
+        )
+        .is_err()
+    );
+
+    // 原文为空壳时禁止填入正文
+    let empty_wrap_unit = make_unit(
+        "body",
+        UnitRole::Body,
+        "<msg></msg>本文",
+        json!({"kind": "rpgm_event_lines"}),
+    );
+    let empty_wrap_compiled = compile_protected_spans(
+        AdapterKind::RpgMaker,
+        &empty_wrap_unit,
+        "rpgm:data/Map001.json",
+        GroupKind::Dialogue,
+        Some(&wrapper_rules),
+    )
+    .unwrap();
+    assert_eq!(empty_wrap_compiled.masked_source, "⟪w1⟫⟪/w1⟫本文");
+    assert!(
+        validate_and_restore_llm_text(
+            &empty_wrap_compiled.masked_source,
+            &empty_wrap_compiled.spans,
+            "⟪w1⟫⟪/w1⟫正文",
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_and_restore_llm_text(
+            &empty_wrap_compiled.masked_source,
+            &empty_wrap_compiled.spans,
+            "⟪w1⟫塞入正文⟪/w1⟫正文",
+        )
+        .is_err()
+    );
+
+    // 4. 还原后重扫：拦截模型或补丁凭空编造的新内置控制符
+    let plain_msg = make_unit(
+        "body",
+        UnitRole::Body,
+        "こんにちは",
+        json!({"kind": "rpgm_event_lines"}),
+    );
+    let plain_msg_compiled = compile_protected_spans_with_context(
+        AdapterKind::RpgMaker,
+        &plain_msg,
+        "rpgm:data/Map001.json",
+        GroupKind::Dialogue,
+        None,
+        None,
+        Some(EngineFlavor::Mz),
+    )
+    .unwrap();
+    for bad in ["\\C[1]你好", "你好\\V[9]", "\\N[1]你好", "你好\\."] {
+        assert!(
+            validate_and_restore_llm_text(
+                &plain_msg_compiled.masked_source,
+                &plain_msg_compiled.spans,
+                bad,
+            )
+            .is_err(),
+            "fabricated control `{bad}` must fail in validate_and_restore_llm_text"
+        );
+        assert!(
+            validate_and_restore_llm_text_for_unit(
+                AdapterKind::RpgMaker,
+                Some(EngineFlavor::Mz),
+                Some(GroupKind::Dialogue),
+                UnitRole::Body,
+                Some(&plain_msg.locator_json),
+                &plain_msg_compiled.masked_source,
+                &plain_msg_compiled.spans,
+                bad,
+            )
+            .is_err(),
+            "fabricated control `{bad}` must fail in validate_and_restore_llm_text_for_unit"
+        );
+        assert!(
+            validate_restored_patch_text_for_unit(
+                AdapterKind::RpgMaker,
+                Some(EngineFlavor::Mz),
+                Some(GroupKind::Dialogue),
+                UnitRole::Body,
+                Some(&plain_msg.locator_json),
+                &plain_msg.source_text,
+                &plain_msg_compiled.spans,
+                bad,
+            )
+            .is_err(),
+            "fabricated control `{bad}` must fail in validate_restored_patch_text_for_unit"
+        );
+    }
+
+    // MV 游戏不把 \PX[5] 当内置控制符，Plain 槽位与 JSONL 亦不误杀
+    assert!(
+        validate_and_restore_llm_text_for_unit(
+            AdapterKind::RpgMaker,
+            Some(EngineFlavor::Mv),
+            Some(GroupKind::Dialogue),
+            UnitRole::Body,
+            Some(&plain_msg.locator_json),
+            "こんにちは",
+            &[],
+            "你好\\PX[5]",
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_restored_patch_text_for_unit(
+            AdapterKind::RpgMaker,
+            Some(EngineFlavor::Mz),
+            Some(GroupKind::Ui),
+            UnitRole::Title,
+            Some(&json!({"kind": "rpgm_map_display"})),
+            "森",
+            &[],
+            "森林\\C[1]",
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_and_restore_llm_text_for_unit(
+            AdapterKind::Jsonl,
+            None,
+            Some(GroupKind::Dialogue),
+            UnitRole::Body,
+            None,
+            "こんにちは",
+            &[],
+            "你好\\C[1]\\V[9]",
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn form_feed_0x0c_is_only_protected_for_message_consumer_profile() {
+    let msg_unit = make_unit(
+        "body",
+        UnitRole::Body,
+        "第一页\u{000C}第二页",
+        json!({"kind": "rpgm_event_lines"}),
+    );
+    let msg_compiled = compile_protected_spans_with_context(
+        AdapterKind::RpgMaker,
+        &msg_unit,
+        "rpgm:data/Map001.json",
+        GroupKind::Dialogue,
+        None,
+        None,
+        Some(EngineFlavor::Mz),
+    )
+    .unwrap();
+    assert_eq!(msg_compiled.masked_source, "第一页⟪nl⟫第二页");
+    assert_eq!(msg_compiled.spans.len(), 1);
+
+    // Extended（Scrolling、Choice、Description）不得把 0x0C 编成 ⟪nl⟫
+    let scroll_compiled = compile_protected_spans_with_context(
+        AdapterKind::RpgMaker,
+        &msg_unit,
+        "rpgm:data/Map001.json",
+        GroupKind::Scrolling,
+        None,
+        None,
+        Some(EngineFlavor::Mz),
+    )
+    .unwrap();
+    assert_eq!(scroll_compiled.masked_source, "第一页\u{000C}第二页");
+    assert!(scroll_compiled.spans.is_empty());
+
+    let choice_unit = make_unit(
+        "choice_0",
+        UnitRole::Choice,
+        "甲\u{000C}乙",
+        json!({"kind": "rpgm_event_choice"}),
+    );
+    let choice_compiled = compile_protected_spans(
+        AdapterKind::RpgMaker,
+        &choice_unit,
+        "rpgm:data/Map001.json",
+        GroupKind::Choice,
+        None,
+    )
+    .unwrap();
+    assert_eq!(choice_compiled.masked_source, "甲\u{000C}乙");
+    assert!(choice_compiled.spans.is_empty());
+
+    // Plain（Map displayName）不得把 0x0C 编成 ⟪nl⟫
+    let plain_unit = make_unit(
+        "display_name",
+        UnitRole::Title,
+        "森\u{000C}林",
+        json!({"kind": "rpgm_map_display"}),
+    );
+    let plain_compiled = compile_protected_spans(
+        AdapterKind::RpgMaker,
+        &plain_unit,
+        "rpgm:data/Map001.json",
+        GroupKind::Ui,
+        None,
+    )
+    .unwrap();
+    assert_eq!(plain_compiled.masked_source, "森\u{000C}林");
+    assert!(plain_compiled.spans.is_empty());
+}
+
+#[test]
+fn validate_restored_patch_text_relaxes_position_sensitive_whitespace_and_keeps_controls_strict() {
+    let rules = PlaceholderRules::parse_toml(
+        r#"
+version = 2
+
+[[rule]]
+pattern = '\A　'
+
+[[rule]]
+pattern = '\\SE\[[^]]+\]'
+"#,
+    )
+    .unwrap();
+
+    let unit = make_unit(
+        "body",
+        UnitRole::Body,
+        "　こんにちは\\SE[1]",
+        json!({"kind": "rpgm_event_lines"}),
+    );
+    let compiled = compile_protected_spans(
+        AdapterKind::RpgMaker,
+        &unit,
+        "rpgm:data/Map001.json",
+        GroupKind::Dialogue,
+        Some(&rules),
+    )
+    .unwrap();
+    assert_eq!(compiled.masked_source, "⟪p1⟫こんにちは⟪p2⟫");
+
+    // 正文或续行缩进含额外全角空格不再误杀，只要行首全角空格仍保留
+    assert!(validate_restored_patch_text(&compiled.spans, "　你好\n　世界\\SE[1]").is_ok());
+    // 丢失行首全角空格（即使正文别处有全角空格）仍必须拦截
+    assert!(validate_restored_patch_text(&compiled.spans, "你好　世界\\SE[1]").is_err());
+    assert!(validate_restored_patch_text(&compiled.spans, "你好世界\\SE[1]").is_err());
+    // 明确控制符 \SE[1] 仍执行严格计数，多写一次必须拦截
+    assert!(validate_restored_patch_text(&compiled.spans, "　你好\\SE[1] 多余\\SE[1]").is_err());
+}
+
+#[test]
+fn remask_translated_text_roundtrips_controls_wrappers_leading_space_and_bare_brackets() {
+    // 1. 空 spans 转义裸 ⟪ / ⟫
+    assert_eq!(
+        remask_translated_text("普通文本", &[]),
+        Some("普通文本".to_string())
+    );
+    assert_eq!(
+        remask_translated_text("含⟪标签⟫文本", &[]),
+        Some("含⟪lbr⟫标签⟪rbr⟫文本".to_string())
+    );
+
+    // 2. 内置控制符 + 嵌套 Wrapper + 重名 Opaque
+    let rules = PlaceholderRules::parse_toml(
+        r#"
+version = 2
+
+[[rule]]
+pattern = '<msg>(?<text>.*?)</msg>'
+
+[[rule]]
+pattern = '\*(?<text>[^*\n]+)\*'
+
+[[rule]]
+pattern = '\A　'
+"#,
+    )
+    .unwrap();
+    let unit = make_unit(
+        "body",
+        UnitRole::Body,
+        "　<msg>*\\V[1]*と\\V[1]</msg>",
+        json!({"kind": "rpgm_event_lines"}),
+    );
+    let compiled = compile_protected_spans(
+        AdapterKind::RpgMaker,
+        &unit,
+        "rpgm:data/Map001.json",
+        GroupKind::Dialogue,
+        Some(&rules),
+    )
+    .unwrap();
+    assert_eq!(compiled.masked_source, "⟪p1⟫⟪w1⟫⟪w2⟫⟪v1⟫⟪/w2⟫と⟪v2⟫⟪/w1⟫");
+
+    let remasked = remask_translated_text("　<msg>*\\V[1]*与\\V[1]\n　续行</msg>", &compiled.spans)
+        .expect("remask succeeds");
+    assert_eq!(remasked, "⟪p1⟫⟪w1⟫⟪w2⟫⟪v1⟫⟪/w2⟫与⟪v2⟫\n　续行⟪/w1⟫");
+
+    // 3. 缺失控制符或交叉嵌套时返回 None
+    assert!(remask_translated_text("　<msg>*\\V[1]*</msg>", &compiled.spans).is_none());
+    assert!(remask_translated_text("　<msg>*\\V[1]</msg>*\\V[1]", &compiled.spans).is_none());
 }

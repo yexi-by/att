@@ -44,7 +44,12 @@
 - **Unit 级原样保留与附加**：每个 `units[i]` 对象原样保留输入的 `unit_id`、`role`、`text` 与 `meta`（若存在），并附加三个输出字段：
   - `translation`（`string`）：经过 `symbol_repair` 与 `text_layout` 处理后的最终写回文本；若该 Unit 处于 `pending` / `rejected` / `skipped`，则等于原 `text`。
   - `status`（`string`）：最终 Unit 状态（`pending` / `translated` / `patched` / `rejected` / `skipped`）。
-  - `review_flags`（`array[string]`）：非阻断审校标记数组（如 `[]` 或 `["source_residual"]`）。
+  - `review_flags`（`array[string]`）：非阻断审校标记数组（如 `[]` 或 `["source_residual", "terminology_mismatch", "adjacent_overlap"]`）。
+
+### 2.1 写回守卫与增量保留
+
+- **源原文与译文双守卫**：写盘前在内存中逐条核验输入 JSONL 对应 `(rel_path, line_num, group_id, unit_id)` 的源原文与数据库一致，并对全部 `translated`/`patched` 单元执行排版前/后保护段与硬不变量（非空、无 `\r`/`\0`/BOM、单行角色无 `\n`）复验；任意不匹配均返回退出码 `2`（`write_back_source_mismatch` / `write_back_validation_failed`），目标目录零写入。
+- **增量保留非修改静态文件**：首次写回空目标目录时完整写出所有文件；再次写回至已有 `<TARGET_DIR>` 时，跳过目标已存在的非修改静态文件，且无 `translated`/`patched` 变更的既有 `.jsonl` 文件不强行覆写。
 
 ## 3. 接入流程与校验脚本
 
@@ -53,17 +58,23 @@
    uv run python scripts/jsonl_tool.py scaffold --out .\input\sample.jsonl --scope chapter-01.ks --kind dialogue --json
    uv run python scripts/jsonl_tool.py validate --input .\input\sample.jsonl --mode input --json
    ```
-2. **初始化与提取**：
+2. **初始化与提取**（源目录移动路径后可用 `att init --update-source --source <NEW_PATH> --json` 迁移）：
    ```powershell
    att init --name my-vn --adapter jsonl --source-lang ja --target-lang zh-Hans --source .\input --json
    att extract --placeholders .\placeholders.toml --json
    ```
-3. **翻译、修补与写回**：
+3. **翻译、核查、局部返修与写回**：
    ```powershell
    att translate --terms .\terms.json --cards .\character-cards.json --json
    att query --status rejected --before 2 --after 2 --json
+   att query --flag terminology_mismatch --source-file sample.jsonl --role body --all --json
+   # 局部重置并定向重翻指定 Scope（先 --dry-run 预演）
+   att patch --reset-to-pending --scope jsonl:chapter-01.ks --flag source_residual --dry-run --json
+   att patch --reset-to-pending --scope jsonl:chapter-01.ks --flag source_residual --json
+   att translate --scope jsonl:chapter-01.ks --json
    att write-back --out .\output --layout-rules .\layout-rules.toml --json
    ```
+   单条修补支持 `--clear-review-flags` 显式清标旗（默认自动按当前词表重算 `review_flags`），批量 JSON/JSONL 补丁亦支持 `{"unit_id": <ID>, "action": "reset"}` 重置回 `pending`。
 4. **校验写回输出并回填原引擎**：
    ```powershell
    uv run python scripts/jsonl_tool.py validate --input .\output\sample.jsonl --mode output --json

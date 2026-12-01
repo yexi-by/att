@@ -4,7 +4,7 @@ use crate::cli::{Cli, CommandOutput};
 use crate::db::Database;
 use crate::db::repo::QueryFilter;
 use crate::error::AttResult;
-use crate::ir::{GroupKind, UnitStatus};
+use crate::ir::{GroupKind, UnitRole, UnitStatus};
 
 #[derive(Debug, Args)]
 pub struct QueryArgs {
@@ -19,6 +19,14 @@ pub struct QueryArgs {
     /// 按 Group 类型筛选
     #[arg(long, value_enum)]
     pub kind: Option<GroupKind>,
+
+    /// 按 Unit 角色筛选
+    #[arg(long, value_enum)]
+    pub role: Option<UnitRole>,
+
+    /// 按 Scope 相对源文件路径（source_file）筛选
+    #[arg(long)]
+    pub source_file: Option<String>,
 
     /// 按指定 unit_id 筛选（可重复指定）
     #[arg(long, num_args = 1..)]
@@ -40,9 +48,13 @@ pub struct QueryArgs {
     #[arg(long, default_value_t = 2)]
     pub after: usize,
 
-    /// 返回匹配单元的最大数量
-    #[arg(long, default_value_t = 50)]
+    /// 返回匹配单元的最大数量（默认 50；不可与 --all 同时使用）
+    #[arg(long, default_value_t = 50, conflicts_with = "all")]
     pub limit: usize,
+
+    /// 导出全部匹配单元（关闭默认 50 条截断）
+    #[arg(long)]
+    pub all: bool,
 
     /// 分页偏移量
     #[arg(long, default_value_t = 0)]
@@ -61,12 +73,14 @@ pub fn run(cli: &Cli, args: &QueryArgs) -> AttResult<CommandOutput> {
         statuses: args.status.clone(),
         scope: args.scope.clone(),
         kind: args.kind,
+        role: args.role,
+        source_file: args.source_file.clone(),
         unit_ids: args.unit_id.clone(),
         search: args.search.clone(),
         flag: args.flag.clone(),
         before: args.before,
         after: args.after,
-        limit: args.limit,
+        limit: if args.all { usize::MAX } else { args.limit },
         offset: args.offset,
     };
 

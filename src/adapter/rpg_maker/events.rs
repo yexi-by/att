@@ -3,8 +3,9 @@ use std::collections::BTreeMap;
 use serde_json::{Map, Value, json};
 
 use crate::adapter::rpg_maker::rules::{
-    CollisionRegistry, CompiledExtractRule, CompiledMvDialogueRule, PhysStep,
-    evaluate_compiled_rule, format_resolved_steps_id,
+    CollisionRegistry, CompiledExtractRule, CompiledMvDialogueRule, ExtractTelemetry, PhysStep,
+    evaluate_compiled_rule_with_telemetry, format_resolved_steps_id,
+    infer_event_rule_control_contract, write_control_contract_to_locator,
 };
 use crate::error::{AttError, AttResult};
 use crate::ir::{
@@ -80,6 +81,7 @@ pub fn extract_event_list(
     mv_dialogue_rules: &[CompiledMvDialogueRule],
     code_rules: &[&CompiledExtractRule],
     collisions: &mut CollisionRegistry,
+    telemetry: &mut ExtractTelemetry,
     groups_out: &mut Vec<IrGroup>,
 ) -> AttResult<()> {
     let mut cmd_idx = 0usize;
@@ -239,6 +241,7 @@ pub fn extract_event_list(
                                 ));
                             }
                             if let Some(hit) = hits.pop() {
+                                telemetry.record_mv_dialogue_hit(hit.rule_index);
                                 let raw_speaker = &line0[hit.s_start..hit.s_end];
                                 let after = &line0[hit.m_end..];
                                 let has_inline = !after.trim().is_empty();
@@ -349,8 +352,10 @@ pub fn extract_event_list(
                         ctx,
                         context_note,
                         phys_prefix,
+                        flavor,
                         code_rules,
                         collisions,
+                        telemetry,
                         groups_out,
                     )?;
                 }
@@ -425,8 +430,10 @@ pub fn extract_event_list(
                     ctx,
                     context_note,
                     phys_prefix,
+                    flavor,
                     code_rules,
                     collisions,
+                    telemetry,
                     groups_out,
                 )?;
                 cmd_idx += 1;
@@ -500,8 +507,10 @@ pub fn extract_event_list(
                         ctx,
                         context_note,
                         phys_prefix,
+                        flavor,
                         code_rules,
                         collisions,
+                        telemetry,
                         groups_out,
                     )?;
                 }
@@ -567,8 +576,10 @@ pub fn extract_event_list(
                     ctx,
                     context_note,
                     phys_prefix,
+                    flavor,
                     code_rules,
                     collisions,
+                    telemetry,
                     groups_out,
                 )?;
                 cmd_idx += 1;
@@ -582,8 +593,10 @@ pub fn extract_event_list(
                     ctx,
                     context_note,
                     phys_prefix,
+                    flavor,
                     code_rules,
                     collisions,
+                    telemetry,
                     groups_out,
                 )?;
                 cmd_idx += 1;
@@ -603,8 +616,10 @@ fn evaluate_code_rules_on_cmd(
     ctx: &EventContext,
     context_note: &str,
     phys_prefix: &[PhysStep],
+    flavor: EngineFlavor,
     code_rules: &[&CompiledExtractRule],
     collisions: &mut CollisionRegistry,
+    telemetry: &mut ExtractTelemetry,
     groups_out: &mut Vec<IrGroup>,
 ) -> AttResult<()> {
     for rule in code_rules {
@@ -627,12 +642,14 @@ fn evaluate_code_rules_on_cmd(
         param_phys.push(PhysStep::Key("parameters".to_string()));
         param_phys.push(PhysStep::Index(parameter));
 
-        let matches = evaluate_compiled_rule(
+        let matches = evaluate_compiled_rule_with_telemetry(
             rule,
             param_val,
             &param_phys,
             &format!("{source_file} cmd {cmd_idx} code {code}"),
+            Some(telemetry),
         )?;
+        telemetry.record_extract_rule_match(rule.rule_index, matches.len());
 
         let mut by_terminal: BTreeMap<
             Vec<PhysStep>,
@@ -649,12 +666,15 @@ fn evaluate_code_rules_on_cmd(
             by_terminal.entry(m.phys_path.clone()).or_default().push(m);
         }
 
+        let pat_suffix = rule.pattern_hash_suffix();
         for (_term_path, term_matches) in by_terminal {
             let steps_id = format_resolved_steps_id(&term_matches[0].resolved_steps);
             let mut units = Vec::with_capacity(term_matches.len());
             for (m_idx, m) in term_matches.into_iter().enumerate() {
                 let unit_key = format!("m{m_idx}");
                 let source_hash = compute_source_hash(&unit_key, rule.role, &m.extracted_text);
+                let contract =
+                    infer_event_rule_control_contract(code, parameter, &m.resolved_steps, flavor);
                 let mut loc_map = Map::new();
                 loc_map.insert("kind".to_string(), json!("rpgm_rule"));
                 loc_map.insert("rule_index".to_string(), json!(rule.rule_index));
@@ -678,7 +698,7 @@ fn evaluate_code_rules_on_cmd(
                 loc_map.insert("cmd_index".to_string(), json!(cmd_idx));
                 loc_map.insert("code".to_string(), json!(code));
                 loc_map.insert("param_index".to_string(), json!(parameter));
-                loc_map.insert("consumer".to_string(), json!("plain_text"));
+                write_control_contract_to_locator(&mut loc_map, contract);
 
                 units.push(IrUnit {
                     unit_key,
@@ -693,9 +713,8 @@ fn evaluate_code_rules_on_cmd(
             }
             groups_out.push(IrGroup {
                 group_key: format!(
-                    "{}:c{cmd_idx}:r{}:{steps_id}",
-                    ctx.group_prefix(),
-                    rule.rule_index
+                    "{}:c{cmd_idx}:p{parameter}:{steps_id}{pat_suffix}",
+                    ctx.group_prefix()
                 ),
                 group_ordinal: groups_out.len() as u32,
                 kind: rule.kind,
@@ -841,22 +860,130 @@ pub fn write_back_event_list(
     }
 
     let orig_list = std::mem::take(list);
+    for (&head_idx, block) in &line_blocks {
+        if head_idx >= orig_list.len() || head_idx + block.line_count >= orig_list.len() {
+            return Err(AttError::validation(
+                "write_back_source_mismatch",
+                format!(
+                    "{context_label} cmd {head_idx} (line_count={}) out of bounds for event list len {}",
+                    block.line_count,
+                    orig_list.len()
+                ),
+            ));
+        }
+    }
+    for &cmd_idx in choice_updates.keys().chain(single_updates.keys()) {
+        if cmd_idx >= orig_list.len() {
+            return Err(AttError::validation(
+                "write_back_source_mismatch",
+                format!(
+                    "{context_label} cmd {cmd_idx} out of bounds for event list len {}",
+                    orig_list.len()
+                ),
+            ));
+        }
+    }
+
     let mut new_list = Vec::with_capacity(orig_list.len());
     let mut idx = 0usize;
+    let mut consumed_line_blocks = 0usize;
+    let mut consumed_choices = 0usize;
+    let mut consumed_singles = 0usize;
 
     while idx < orig_list.len() {
         if let Some(block) = line_blocks.get(&idx) {
+            consumed_line_blocks += 1;
             let mut head_cmd = orig_list[idx].clone();
             let head_obj = head_cmd.as_object_mut().ok_or_else(|| {
-                AttError::fatal(
-                    "write_back_target_mismatch",
+                AttError::validation(
+                    "write_back_source_mismatch",
                     format!("{context_label} cmd {idx} is not an object"),
                 )
             })?;
+            let actual_head_code =
+                head_obj
+                    .get("code")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| {
+                        AttError::validation(
+                            "write_back_source_mismatch",
+                            format!("{context_label} cmd {idx} missing integer `code`"),
+                        )
+                    })?;
+            if actual_head_code != block.head_code {
+                return Err(AttError::validation(
+                    "write_back_source_mismatch",
+                    format!(
+                        "{context_label} cmd {idx} code mismatch: expected {}, found {actual_head_code}",
+                        block.head_code
+                    ),
+                ));
+            }
+
+            let mut orig_lines: Vec<&str> = Vec::with_capacity(block.line_count);
+            for offset in 1..=block.line_count {
+                let line_cmd = orig_list.get(idx + offset).ok_or_else(|| {
+                    AttError::validation(
+                        "write_back_source_mismatch",
+                        format!(
+                            "{context_label} cmd {idx} missing continuation line at index {}",
+                            idx + offset
+                        ),
+                    )
+                })?;
+                let line_obj = line_cmd.as_object().ok_or_else(|| {
+                    AttError::validation(
+                        "write_back_source_mismatch",
+                        format!("{context_label} cmd {} is not an object", idx + offset),
+                    )
+                })?;
+                let line_code = line_obj.get("code").and_then(Value::as_i64);
+                if line_code != Some(block.line_cmd_code) {
+                    return Err(AttError::validation(
+                        "write_back_source_mismatch",
+                        format!(
+                            "{context_label} cmd {} code mismatch: expected {}, found {:?}",
+                            idx + offset,
+                            block.line_cmd_code,
+                            line_code
+                        ),
+                    ));
+                }
+                let line_str = line_obj
+                    .get("parameters")
+                    .and_then(Value::as_array)
+                    .and_then(|p| p.first())
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        AttError::validation(
+                            "write_back_source_mismatch",
+                            format!(
+                                "{context_label} cmd {} missing string parameters[0]",
+                                idx + offset
+                            ),
+                        )
+                    })?;
+                orig_lines.push(line_str);
+            }
+            if orig_list
+                .get(idx + 1 + block.line_count)
+                .and_then(Value::as_object)
+                .and_then(|o| o.get("code"))
+                .and_then(Value::as_i64)
+                == Some(block.line_cmd_code)
+            {
+                return Err(AttError::validation(
+                    "write_back_source_mismatch",
+                    format!(
+                        "{context_label} cmd {idx} has more than {} consecutive {} commands on disk",
+                        block.line_count, block.line_cmd_code
+                    ),
+                ));
+            }
 
             let ref_unit = block.speaker.or(block.body).ok_or_else(|| {
-                AttError::fatal(
-                    "write_back_target_mismatch",
+                AttError::validation(
+                    "write_back_source_mismatch",
                     format!("{context_label} cmd {idx} has empty line block"),
                 )
             })?;
@@ -874,32 +1001,295 @@ pub fn write_back_event_list(
                     .get_mut("parameters")
                     .and_then(Value::as_array_mut)
                     .ok_or_else(|| {
-                        AttError::fatal(
-                            "write_back_target_mismatch",
+                        AttError::validation(
+                            "write_back_source_mismatch",
                             format!("{context_label} cmd {idx} missing parameters"),
                         )
                     })?;
-                if params.len() <= 4 {
-                    params.resize(5, Value::String(String::new()));
+                let actual_spk = params.get(4).and_then(Value::as_str);
+                if actual_spk != Some(spk.source_text.as_str()) {
+                    return Err(AttError::validation(
+                        "write_back_source_mismatch",
+                        format!(
+                            "{context_label} cmd {idx} MZ speaker mismatch: expected {:?}, found {:?}",
+                            spk.source_text, actual_spk
+                        ),
+                    ));
                 }
                 params[4] = Value::String(spk.final_text.clone());
                 written += 1;
             }
 
+            // 核验原始文本行与提取时的 source_text 完全一致，同时捕获 mv_regex / mv_blank_prefix 的首行残余后缀
+            let mut mv_orig_after: &str = "";
+            if block.head_code == 101 && speaker_mode == "mv_regex" {
+                let Some(spk) = block.speaker else {
+                    return Err(AttError::validation(
+                        "write_back_source_mismatch",
+                        format!("{context_label} cmd {idx} mv_regex block missing speaker unit"),
+                    ));
+                };
+                if orig_lines.is_empty() {
+                    return Err(AttError::validation(
+                        "write_back_source_mismatch",
+                        format!("{context_label} cmd {idx} mv_regex block has zero 401 lines"),
+                    ));
+                }
+                let prefix = ref_unit
+                    .locator_json
+                    .get("speaker_prefix")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let suffix = ref_unit
+                    .locator_json
+                    .get("speaker_suffix")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let has_inline = ref_unit
+                    .locator_json
+                    .get("speaker_has_inline_body")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let expected_head = format!("{prefix}{}{suffix}", spk.source_text);
+                let after = orig_lines[0].strip_prefix(&expected_head).ok_or_else(|| {
+                    AttError::validation(
+                        "write_back_source_mismatch",
+                        format!(
+                            "{context_label} cmd {idx} mv_regex first 401 line does not start with expected speaker prefix `{expected_head}`"
+                        ),
+                    )
+                })?;
+                mv_orig_after = after;
+                if has_inline {
+                    if after.trim().is_empty() {
+                        return Err(AttError::validation(
+                            "write_back_source_mismatch",
+                            format!("{context_label} cmd {idx} mv_regex expected inline body"),
+                        ));
+                    }
+                    let Some(body_u) = block.body else {
+                        return Err(AttError::validation(
+                            "write_back_source_mismatch",
+                            format!("{context_label} cmd {idx} mv_regex missing inline body unit"),
+                        ));
+                    };
+                    let mut actual_parts = Vec::with_capacity(orig_lines.len());
+                    actual_parts.push(after);
+                    actual_parts.extend_from_slice(&orig_lines[1..]);
+                    if actual_parts.join("\n") != body_u.source_text {
+                        return Err(AttError::validation(
+                            "write_back_source_mismatch",
+                            format!("{context_label} cmd {idx} mv_regex body source text mismatch"),
+                        ));
+                    }
+                } else {
+                    if !after.trim().is_empty() {
+                        return Err(AttError::validation(
+                            "write_back_source_mismatch",
+                            format!(
+                                "{context_label} cmd {idx} mv_regex unexpected inline body `{after}`"
+                            ),
+                        ));
+                    }
+                    if let Some(body_u) = block.body {
+                        if orig_lines[1..].join("\n") != body_u.source_text {
+                            return Err(AttError::validation(
+                                "write_back_source_mismatch",
+                                format!(
+                                    "{context_label} cmd {idx} mv_regex body source text mismatch"
+                                ),
+                            ));
+                        }
+                    } else if !orig_lines[1..].iter().all(|l| l.trim().is_empty()) {
+                        return Err(AttError::validation(
+                            "write_back_source_mismatch",
+                            format!(
+                                "{context_label} cmd {idx} expected blank trailing 401 lines after speaker"
+                            ),
+                        ));
+                    }
+                }
+            } else if block.head_code == 101 && speaker_mode == "mv_blank_prefix" {
+                if orig_lines.is_empty() {
+                    return Err(AttError::validation(
+                        "write_back_source_mismatch",
+                        format!(
+                            "{context_label} cmd {idx} mv_blank_prefix block has zero 401 lines"
+                        ),
+                    ));
+                }
+                let raw_prefix = ref_unit
+                    .locator_json
+                    .get("speaker_raw_prefix")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let has_inline = ref_unit
+                    .locator_json
+                    .get("speaker_has_inline_body")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let after = orig_lines[0].strip_prefix(raw_prefix).ok_or_else(|| {
+                    AttError::validation(
+                        "write_back_source_mismatch",
+                        format!(
+                            "{context_label} cmd {idx} mv_blank_prefix first 401 line does not start with expected prefix `{raw_prefix}`"
+                        ),
+                    )
+                })?;
+                mv_orig_after = after;
+                if has_inline {
+                    if after.trim().is_empty() {
+                        return Err(AttError::validation(
+                            "write_back_source_mismatch",
+                            format!(
+                                "{context_label} cmd {idx} mv_blank_prefix expected inline body"
+                            ),
+                        ));
+                    }
+                    let Some(body_u) = block.body else {
+                        return Err(AttError::validation(
+                            "write_back_source_mismatch",
+                            format!(
+                                "{context_label} cmd {idx} mv_blank_prefix missing inline body unit"
+                            ),
+                        ));
+                    };
+                    let mut actual_parts = Vec::with_capacity(orig_lines.len());
+                    actual_parts.push(after);
+                    actual_parts.extend_from_slice(&orig_lines[1..]);
+                    if actual_parts.join("\n") != body_u.source_text {
+                        return Err(AttError::validation(
+                            "write_back_source_mismatch",
+                            format!(
+                                "{context_label} cmd {idx} mv_blank_prefix body source text mismatch"
+                            ),
+                        ));
+                    }
+                } else {
+                    if !after.trim().is_empty() {
+                        return Err(AttError::validation(
+                            "write_back_source_mismatch",
+                            format!(
+                                "{context_label} cmd {idx} mv_blank_prefix unexpected inline body `{after}`"
+                            ),
+                        ));
+                    }
+                    if let Some(body_u) = block.body {
+                        if orig_lines[1..].join("\n") != body_u.source_text {
+                            return Err(AttError::validation(
+                                "write_back_source_mismatch",
+                                format!(
+                                    "{context_label} cmd {idx} mv_blank_prefix body source text mismatch"
+                                ),
+                            ));
+                        }
+                    } else if !orig_lines[1..].iter().all(|l| l.trim().is_empty()) {
+                        return Err(AttError::validation(
+                            "write_back_source_mismatch",
+                            format!("{context_label} cmd {idx} expected blank trailing 401 lines"),
+                        ));
+                    }
+                }
+            } else if let Some(body_u) = block.body {
+                if block.line_count == 0 || orig_lines.join("\n") != body_u.source_text {
+                    return Err(AttError::validation(
+                        "write_back_source_mismatch",
+                        format!("{context_label} cmd {idx} body source text mismatch"),
+                    ));
+                }
+            } else if !orig_lines.iter().all(|l| l.trim().is_empty()) {
+                return Err(AttError::validation(
+                    "write_back_source_mismatch",
+                    format!("{context_label} cmd {idx} expected blank 401/405 lines"),
+                ));
+            }
+
             new_list.push(head_cmd);
 
             if block.line_count > 0 {
-                let template_idx = idx + 1;
-                if template_idx >= orig_list.len() {
-                    return Err(AttError::fatal(
-                        "write_back_target_mismatch",
-                        format!("{context_label} cmd {idx} missing template line command"),
-                    ));
-                }
-                let template_cmd = orig_list[template_idx].clone();
+                if let Some(body_u) = block.body {
+                    let mut out_lines: Vec<String> = Vec::new();
+                    if block.head_code == 101 && speaker_mode == "mv_regex" {
+                        let prefix = ref_unit
+                            .locator_json
+                            .get("speaker_prefix")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let suffix = ref_unit
+                            .locator_json
+                            .get("speaker_suffix")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let has_inline = ref_unit
+                            .locator_json
+                            .get("speaker_has_inline_body")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let spk_final = block.speaker.map_or("", |u| u.final_text.as_str());
+                        if block.speaker.is_some() {
+                            written += 1;
+                        }
+                        written += 1;
+                        let line0_head = format!("{prefix}{spk_final}{suffix}");
+                        let body_parts: Vec<&str> = body_u.final_text.split('\n').collect();
+                        if has_inline {
+                            out_lines.push(format!("{line0_head}{}", body_parts[0]));
+                            for part in &body_parts[1..] {
+                                out_lines.push((*part).to_string());
+                            }
+                        } else {
+                            out_lines.push(format!("{line0_head}{mv_orig_after}"));
+                            for part in body_parts {
+                                out_lines.push(part.to_string());
+                            }
+                        }
+                    } else if block.head_code == 101 && speaker_mode == "mv_blank_prefix" {
+                        let raw_prefix = ref_unit
+                            .locator_json
+                            .get("speaker_raw_prefix")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let has_inline = ref_unit
+                            .locator_json
+                            .get("speaker_has_inline_body")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        written += 1;
+                        let body_parts: Vec<&str> = body_u.final_text.split('\n').collect();
+                        if has_inline {
+                            out_lines.push(format!("{raw_prefix}{}", body_parts[0]));
+                            for part in &body_parts[1..] {
+                                out_lines.push((*part).to_string());
+                            }
+                        } else {
+                            out_lines.push(format!("{raw_prefix}{mv_orig_after}"));
+                            for part in body_parts {
+                                out_lines.push(part.to_string());
+                            }
+                        }
+                    } else {
+                        written += 1;
+                        for part in body_u.final_text.split('\n') {
+                            out_lines.push(part.to_string());
+                        }
+                    }
 
-                let mut out_lines: Vec<String> = Vec::new();
-                if block.head_code == 101 && speaker_mode == "mv_regex" {
+                    // 401/405 写回按行索引优先克隆对应原行模板（超出行数再回退首条模板），保留每行原 indent 与未知字段
+                    for (line_i, line_text) in out_lines.into_iter().enumerate() {
+                        let template = if line_i < block.line_count {
+                            &orig_list[idx + 1 + line_i]
+                        } else {
+                            &orig_list[idx + 1]
+                        };
+                        let cmd = build_line_cmd_from_template(
+                            template,
+                            block.line_cmd_code,
+                            line_text,
+                            context_label,
+                        )?;
+                        new_list.push(cmd);
+                    }
+                } else if block.head_code == 101 && speaker_mode == "mv_regex" {
                     let prefix = ref_unit
                         .locator_json
                         .get("speaker_prefix")
@@ -910,32 +1300,24 @@ pub fn write_back_event_list(
                         .get("speaker_suffix")
                         .and_then(Value::as_str)
                         .unwrap_or("");
-                    let has_inline = ref_unit
-                        .locator_json
-                        .get("speaker_has_inline_body")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
                     let spk_final = block.speaker.map_or("", |u| u.final_text.as_str());
                     if block.speaker.is_some() {
                         written += 1;
                     }
-                    let line0_head = format!("{prefix}{spk_final}{suffix}");
-                    if let Some(body_u) = block.body {
-                        written += 1;
-                        let body_parts: Vec<&str> = body_u.final_text.split('\n').collect();
-                        if has_inline {
-                            out_lines.push(format!("{line0_head}{}", body_parts[0]));
-                            for part in &body_parts[1..] {
-                                out_lines.push((*part).to_string());
-                            }
-                        } else {
-                            out_lines.push(line0_head);
-                            for part in body_parts {
-                                out_lines.push(part.to_string());
-                            }
-                        }
-                    } else {
-                        out_lines.push(line0_head);
+                    let line0_text = format!("{prefix}{spk_final}{suffix}{mv_orig_after}");
+                    let cmd0 = build_line_cmd_from_template(
+                        &orig_list[idx + 1],
+                        block.line_cmd_code,
+                        line0_text,
+                        context_label,
+                    )?;
+                    new_list.push(cmd0);
+                    for orig_blank in orig_list
+                        .iter()
+                        .take(idx + 1 + block.line_count)
+                        .skip(idx + 2)
+                    {
+                        new_list.push(orig_blank.clone());
                     }
                 } else if block.head_code == 101 && speaker_mode == "mv_blank_prefix" {
                     let raw_prefix = ref_unit
@@ -943,59 +1325,30 @@ pub fn write_back_event_list(
                         .get("speaker_raw_prefix")
                         .and_then(Value::as_str)
                         .unwrap_or("");
-                    let has_inline = ref_unit
-                        .locator_json
-                        .get("speaker_has_inline_body")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    if let Some(body_u) = block.body {
-                        written += 1;
-                        let body_parts: Vec<&str> = body_u.final_text.split('\n').collect();
-                        if has_inline {
-                            out_lines.push(format!("{raw_prefix}{}", body_parts[0]));
-                            for part in &body_parts[1..] {
-                                out_lines.push((*part).to_string());
-                            }
-                        } else {
-                            out_lines.push(raw_prefix.to_string());
-                            for part in body_parts {
-                                out_lines.push(part.to_string());
-                            }
-                        }
-                    } else {
-                        out_lines.push(raw_prefix.to_string());
+                    let line0_text = format!("{raw_prefix}{mv_orig_after}");
+                    let cmd0 = build_line_cmd_from_template(
+                        &orig_list[idx + 1],
+                        block.line_cmd_code,
+                        line0_text,
+                        context_label,
+                    )?;
+                    new_list.push(cmd0);
+                    for orig_blank in orig_list
+                        .iter()
+                        .take(idx + 1 + block.line_count)
+                        .skip(idx + 2)
+                    {
+                        new_list.push(orig_blank.clone());
                     }
-                } else if let Some(body_u) = block.body {
-                    written += 1;
-                    for part in body_u.final_text.split('\n') {
-                        out_lines.push(part.to_string());
+                } else {
+                    // MZ `mz_param4` 或无正文对话块：原样保留所有空 401/405 指令
+                    for orig_blank in orig_list
+                        .iter()
+                        .take(idx + 1 + block.line_count)
+                        .skip(idx + 1)
+                    {
+                        new_list.push(orig_blank.clone());
                     }
-                }
-
-                for line_text in out_lines {
-                    let mut cmd = template_cmd.clone();
-                    let cmd_obj = cmd.as_object_mut().ok_or_else(|| {
-                        AttError::fatal(
-                            "write_back_target_mismatch",
-                            format!("{context_label} template line command is not an object"),
-                        )
-                    })?;
-                    cmd_obj.insert("code".to_string(), json!(block.line_cmd_code));
-                    let params = cmd_obj
-                        .get_mut("parameters")
-                        .and_then(Value::as_array_mut)
-                        .ok_or_else(|| {
-                            AttError::fatal(
-                                "write_back_target_mismatch",
-                                format!("{context_label} template line command missing parameters"),
-                            )
-                        })?;
-                    if params.is_empty() {
-                        params.push(Value::String(line_text));
-                    } else {
-                        params[0] = Value::String(line_text);
-                    }
-                    new_list.push(cmd);
                 }
             }
 
@@ -1005,15 +1358,27 @@ pub fn write_back_event_list(
 
         let mut cmd = orig_list[idx].clone();
         if let Some(c_units) = choice_updates.get(&idx) {
-            let arr = cmd
-                .as_object_mut()
-                .and_then(|o| o.get_mut("parameters"))
+            consumed_choices += 1;
+            let cmd_obj = cmd.as_object_mut().ok_or_else(|| {
+                AttError::validation(
+                    "write_back_source_mismatch",
+                    format!("{context_label} cmd {idx} is not an object"),
+                )
+            })?;
+            if cmd_obj.get("code").and_then(Value::as_i64) != Some(102) {
+                return Err(AttError::validation(
+                    "write_back_source_mismatch",
+                    format!("{context_label} cmd {idx} expected code 102"),
+                ));
+            }
+            let arr = cmd_obj
+                .get_mut("parameters")
                 .and_then(Value::as_array_mut)
                 .and_then(|p| p.get_mut(0))
                 .and_then(Value::as_array_mut)
                 .ok_or_else(|| {
-                    AttError::fatal(
-                        "write_back_target_mismatch",
+                    AttError::validation(
+                        "write_back_source_mismatch",
                         format!("{context_label} cmd {idx} missing 102.parameters[0]"),
                     )
                 })?;
@@ -1029,28 +1394,58 @@ pub fn write_back_event_list(
                         )
                     })? as usize;
                 let slot = arr.get_mut(choice_idx).ok_or_else(|| {
-                    AttError::fatal(
-                        "write_back_target_mismatch",
+                    AttError::validation(
+                        "write_back_source_mismatch",
                         format!(
                             "{context_label} cmd {idx} choice index {choice_idx} out of bounds"
                         ),
                     )
                 })?;
+                if slot.as_str() != Some(cu.source_text.as_str()) {
+                    return Err(AttError::validation(
+                        "write_back_source_mismatch",
+                        format!(
+                            "{context_label} cmd {idx} choice[{choice_idx}] source text mismatch"
+                        ),
+                    ));
+                }
                 *slot = Value::String(cu.final_text.clone());
                 written += 1;
             }
         } else if let Some(s_units) = single_updates.get(&idx) {
-            let params = cmd
-                .as_object_mut()
-                .and_then(|o| o.get_mut("parameters"))
+            consumed_singles += 1;
+            let cmd_obj = cmd.as_object_mut().ok_or_else(|| {
+                AttError::validation(
+                    "write_back_source_mismatch",
+                    format!("{context_label} cmd {idx} is not an object"),
+                )
+            })?;
+            let actual_code = cmd_obj.get("code").and_then(Value::as_i64).ok_or_else(|| {
+                AttError::validation(
+                    "write_back_source_mismatch",
+                    format!("{context_label} cmd {idx} missing integer `code`"),
+                )
+            })?;
+            let params = cmd_obj
+                .get_mut("parameters")
                 .and_then(Value::as_array_mut)
                 .ok_or_else(|| {
-                    AttError::fatal(
-                        "write_back_target_mismatch",
+                    AttError::validation(
+                        "write_back_source_mismatch",
                         format!("{context_label} cmd {idx} missing parameters"),
                     )
                 })?;
             for &su in s_units {
+                if let Some(expected_code) = su.locator_json.get("code").and_then(Value::as_i64)
+                    && actual_code != expected_code
+                {
+                    return Err(AttError::validation(
+                        "write_back_source_mismatch",
+                        format!(
+                            "{context_label} cmd {idx} code mismatch: expected {expected_code}, found {actual_code}"
+                        ),
+                    ));
+                }
                 let param_idx = su
                     .locator_json
                     .get("param_index")
@@ -1062,11 +1457,19 @@ pub fn write_back_event_list(
                         )
                     })? as usize;
                 let slot = params.get_mut(param_idx).ok_or_else(|| {
-                    AttError::fatal(
-                        "write_back_target_mismatch",
+                    AttError::validation(
+                        "write_back_source_mismatch",
                         format!("{context_label} cmd {idx} param index {param_idx} out of bounds"),
                     )
                 })?;
+                if slot.as_str() != Some(su.source_text.as_str()) {
+                    return Err(AttError::validation(
+                        "write_back_source_mismatch",
+                        format!(
+                            "{context_label} cmd {idx} parameters[{param_idx}] source text mismatch"
+                        ),
+                    ));
+                }
                 *slot = Value::String(su.final_text.clone());
                 written += 1;
             }
@@ -1076,6 +1479,49 @@ pub fn write_back_event_list(
         idx += 1;
     }
 
+    if consumed_line_blocks != line_blocks.len()
+        || consumed_choices != choice_updates.len()
+        || consumed_singles != single_updates.len()
+    {
+        return Err(AttError::validation(
+            "write_back_source_mismatch",
+            format!(
+                "{context_label} overlapping or skipped command locators detected; re-run `att extract`"
+            ),
+        ));
+    }
+
     *list = new_list;
     Ok(written)
+}
+
+fn build_line_cmd_from_template(
+    template: &Value,
+    line_cmd_code: i64,
+    line_text: String,
+    context_label: &str,
+) -> AttResult<Value> {
+    let mut cmd = template.clone();
+    let cmd_obj = cmd.as_object_mut().ok_or_else(|| {
+        AttError::validation(
+            "write_back_source_mismatch",
+            format!("{context_label} template line command is not an object"),
+        )
+    })?;
+    cmd_obj.insert("code".to_string(), json!(line_cmd_code));
+    let params = cmd_obj
+        .get_mut("parameters")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| {
+            AttError::validation(
+                "write_back_source_mismatch",
+                format!("{context_label} template line command missing parameters"),
+            )
+        })?;
+    if params.is_empty() {
+        params.push(Value::String(line_text));
+    } else {
+        params[0] = Value::String(line_text);
+    }
+    Ok(cmd)
 }

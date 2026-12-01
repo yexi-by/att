@@ -258,3 +258,194 @@ def test_inspect_rejects_readonly_write_target_and_layout_mismatch(
     code3, payload3 = _run_cli(["--game-dir", str(empty_dir), "--json"], capsys)
     assert code3 == 2
     assert payload3["error"]["code"] == "system_json_not_found"
+
+
+def test_plugins_js_lexical_parser_handles_trailing_brackets_comments_and_decoys(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    game_dir = tmp_path / "mv_lexical_plugins"
+    data_dir = game_dir / "www" / "data"
+    js_dir = game_dir / "www" / "js"
+    data_dir.mkdir(parents=True)
+    js_dir.mkdir(parents=True)
+    (js_dir / "rpg_core.js").write_text("// MV\n", encoding="utf-8")
+    _write_json(data_dir / "System.json", {"gameTitle": "LexicalTest"})
+
+    plugins_payload = [
+        {
+            "name": "RealMenuPlugin",
+            "status": True,
+            "description": 'Contains ] and var $plugins = []; inside string',
+            "parameters": {
+                "menuTitle": "冒険の記録",
+                "subItems": json.dumps([{"label": "所持品一覧"}], ensure_ascii=False),
+            },
+        }
+    ]
+    plugins_js_src = (
+        "// var $plugins = [];\n"
+        '/* const $plugins = [{"name": "Fake", "status": true, "parameters": {"a": "偽"}}]; */\n'
+        'var decoy1 = "var $plugins = [];";\n'
+        "var decoy2 = `let $plugins = [];`;\n"
+        'var $plugins_backup = [{"name": "Backup", "status": true, "parameters": {"title": "待機"}}];\n'
+        "let /* kw */ $plugins /* id */ = /* assign */ "
+        + json.dumps(plugins_payload, ensure_ascii=False, indent=2)
+        + ";\n"
+        "var trailingList = [1, 2, 3];\n"
+        'function extraHelper() { return ["x", "y"]; }\n'
+    )
+    (js_dir / "plugins.js").write_text(plugins_js_src, encoding="utf-8")
+
+    code, payload = _run_cli(["--game-dir", str(game_dir), "--json"], capsys)
+    assert code == 0
+    plugins_info = payload["data"]["plugins_js"]
+    assert plugins_info["total_plugins"] == 1
+    assert plugins_info["active_plugins"] == 1
+    found = {(c["plugin"], c["path"], c["decode_json"]) for c in plugins_info["candidates"]}
+    assert found == {
+        ("RealMenuPlugin", "menuTitle", False),
+        ("RealMenuPlugin", "subItems[*].label", True),
+    }
+
+
+def test_placeholder_candidates_detection_and_flavor_builtin_exclusion(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # 1. MV 工程: 标准 MV 内置控制符 (\V[1], \C[2], \N[1], \I[5], %1, \\SE[escaped]) 应被排除;
+    #    \FS[24] 在 MV 属于非内置扩展, 应与各类自定义控制符一并检出;
+    #    数据库 note 字段的 <Passive State: 5> 不应误报。
+    mv_dir = tmp_path / "mv_placeholders"
+    mv_data = mv_dir / "www" / "data"
+    mv_js = mv_dir / "www" / "js"
+    mv_data.mkdir(parents=True)
+    mv_js.mkdir(parents=True)
+    (mv_js / "rpg_core.js").write_text("// MV\n", encoding="utf-8")
+    _write_json(mv_data / "System.json", {"gameTitle": "星界の記憶"})
+    (mv_js / "plugins.js").write_text("var $plugins = [];\n", encoding="utf-8")
+    _write_json(
+        mv_data / "Items.json",
+        [
+            None,
+            {
+                "id": 1,
+                "name": "回復薬",
+                "description": (
+                    "\\I[12]HPを\\V[1]回復。\\SE[Heal1] <color:gold> {{item_tag}} ${bonus} %HERO_NAME%"
+                ),
+                "note": "<Passive State: 5>\n<CustomTag: 99>",
+            },
+        ],
+    )
+    _write_json(
+        mv_data / "Map001.json",
+        {
+            "displayName": "王都",
+            "events": [
+                None,
+                {
+                    "id": 1,
+                    "name": "EV001",
+                    "pages": [
+                        {
+                            "list": [
+                                {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2]},
+                                {"code": 401, "indent": 0, "parameters": ["\\N<アリス>"]},
+                                {
+                                    "code": 401,
+                                    "indent": 0,
+                                    "parameters": [
+                                        "\\C[1]通常\\C[0] \\C[#ff0000]赤字\\FS[28] \\\\SE[Literal] "
+                                        "<ruby:漢字,かんじ> <msg>重要警告</msg> \\SE[Alert]"
+                                    ],
+                                },
+                                {
+                                    "code": 102,
+                                    "indent": 0,
+                                    "parameters": [["進む %1", "戻る {{exit_label}}"], 1],
+                                },
+                                {"code": 0, "indent": 0, "parameters": []},
+                            ]
+                        }
+                    ],
+                },
+            ],
+        },
+    )
+
+    seed_path = tmp_path / "mv_seed.toml"
+    mv_code, mv_payload = _run_cli(
+        ["--game-dir", str(mv_dir), "--emit-rules-seed", str(seed_path), "--json"],
+        capsys,
+    )
+    assert mv_code == 0
+    mv_cands = {c["token_shape"]: c for c in mv_payload["data"]["placeholder_candidates"]}
+
+    # 标准内置与转义反斜杠、note 备注均不误报
+    assert "\\V[...]" not in mv_cands
+    assert "\\I[...]" not in mv_cands
+    assert "<passive state:...>" not in mv_cands
+    assert "<customtag:...>" not in mv_cands
+
+    # 各类自定义控制符准确检出且频次正确
+    assert mv_cands["\\SE[...]"]["count"] == 2
+    assert mv_cands["\\SE[...]"]["suggested_kind"] == "opaque"
+    assert mv_cands["\\C[...]"]["sample"] == "\\C[#ff0000]"
+    assert mv_cands["\\FS[...]"]["count"] == 1
+    assert mv_cands["\\N<...>"]["suggested_kind"] == "wrapper"
+    assert "(?<text>" in mv_cands["\\N<...>"]["suggested_pattern"]
+    assert mv_cands["<color:...>"]["family"] == "angle_tag"
+    assert mv_cands["<ruby:...>"]["family"] == "angle_tag"
+    assert mv_cands["<msg>...</msg>"]["suggested_kind"] == "wrapper"
+    assert mv_cands["{{...}}"]["count"] == 2
+    assert mv_cands["${...}"]["count"] == 1
+    assert mv_cands["%VAR%"]["count"] == 1
+    assert "[[rule]]" in mv_cands["\\SE[...]"]["suggested_rule_toml"]
+
+    # 脚手架 TOML 仍为合法 v2
+    assert tomllib.loads(seed_path.read_text(encoding="utf-8")) == {"version": 2, "rule": []}
+
+    # 2. MZ 工程: \FS[28] 与 \PX[10] 属于 MZ 标准内置控制符, 应自动排除
+    mz_dir = tmp_path / "mz_placeholders"
+    mz_data = mz_dir / "data"
+    mz_js = mz_dir / "js"
+    mz_data.mkdir(parents=True)
+    mz_js.mkdir(parents=True)
+    (mz_js / "rmmz_core.js").write_text("// MZ\n", encoding="utf-8")
+    _write_json(mz_data / "System.json", {"gameTitle": "MZDemo"})
+    (mz_js / "plugins.js").write_text("var $plugins = [];\n", encoding="utf-8")
+    _write_json(
+        mz_data / "Map001.json",
+        {
+            "displayName": "遺跡",
+            "events": [
+                None,
+                {
+                    "id": 1,
+                    "name": "EV001",
+                    "pages": [
+                        {
+                            "list": [
+                                {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2, "主人公"]},
+                                {
+                                    "code": 401,
+                                    "indent": 0,
+                                    "parameters": ["\\FS[28]\\PX[10]\\PY[4]標準制御コードと\\VOICE[v01]"],
+                                },
+                                {"code": 0, "indent": 0, "parameters": []},
+                            ]
+                        }
+                    ],
+                },
+            ],
+        },
+    )
+
+    mz_code, mz_payload = _run_cli(["--game-dir", str(mz_dir), "--json"], capsys)
+    assert mz_code == 0
+    mz_shapes = {c["token_shape"] for c in mz_payload["data"]["placeholder_candidates"]}
+    assert "\\FS[...]" not in mz_shapes
+    assert "\\PX[...]" not in mz_shapes
+    assert "\\PY[...]" not in mz_shapes
+    assert "\\VOICE[...]" in mz_shapes

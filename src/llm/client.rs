@@ -1,11 +1,12 @@
 use std::num::NonZeroU32;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use governor::{DefaultDirectRateLimiter, Quota, RateLimiter};
 use reqwest::header::{
-    AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER,
+    AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue,
+    RETRY_AFTER,
 };
 use secrecy::ExposeSecret;
 use serde::Deserialize;
@@ -14,7 +15,9 @@ use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{LlmProfileConfig, LlmProtocol, StructuredOutputsMode};
+use crate::config::{
+    LlmProfileConfig, LlmProtocol, StructuredOutputsMode, is_forbidden_extra_header,
+};
 use crate::error::{AttError, AttResult};
 use crate::kernel::batch::TaskBlock;
 use crate::llm::prompt::{
@@ -23,6 +26,15 @@ use crate::llm::prompt::{
 
 const DEFAULT_BASE_RETRY_DELAY_MS: u64 = 500;
 const MAX_ERROR_BODY_EXCERPT: usize = 512;
+const PERMANENT_429_CODES: &[&str] = &[
+    "insufficient_quota",
+    "account_deactivated",
+    "billing_hard_limit_reached",
+    "invalid_api_key",
+    "billing_not_active",
+    "organization_deactivated",
+    "credit_balance_too_low",
+];
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -49,6 +61,14 @@ pub struct LlmSemanticFailure {
 pub struct LlmCallOutput {
     pub response: LlmBatchResponse,
     pub raw_text: String,
+    pub finish_reason: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StructuredJsonOutput<T> {
+    pub parsed: T,
+    pub raw_text: String,
+    pub finish_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +89,7 @@ pub struct LlmClient {
     cooldown_until_ms: AtomicU64,
     jitter_state: AtomicU64,
     fallback_stage: AtomicU8, // 0 = JsonObject，1 = PromptOnly（用于 RepairFallback 模式）
+    prompt_cache_key_disabled: AtomicBool,
     base_retry_delay_ms: u64,
 }
 
@@ -94,6 +115,14 @@ impl LlmClient {
         headers.insert(AUTHORIZATION, auth_val);
 
         for (k, v) in &profile.extra_headers {
+            if is_forbidden_extra_header(k) {
+                return Err(AttError::fatal(
+                    "invalid_config",
+                    format!(
+                        "LLM profile `{profile_name}` cannot override reserved header `{k}` in `extra_headers`"
+                    ),
+                ));
+            }
             let name = HeaderName::from_bytes(k.as_bytes()).map_err(|err| {
                 AttError::fatal(
                     "invalid_config",
@@ -102,6 +131,14 @@ impl LlmClient {
                     ),
                 )
             })?;
+            if matches!(name, AUTHORIZATION | CONTENT_TYPE | HOST | CONTENT_LENGTH) {
+                return Err(AttError::fatal(
+                    "invalid_config",
+                    format!(
+                        "LLM profile `{profile_name}` cannot override reserved header `{k}` in `extra_headers`"
+                    ),
+                ));
+            }
             let val = HeaderValue::from_str(v).map_err(|err| {
                 AttError::fatal(
                     "invalid_config",
@@ -158,6 +195,7 @@ impl LlmClient {
             cooldown_until_ms: AtomicU64::new(0),
             jitter_state: AtomicU64::new(seed | 1),
             fallback_stage: AtomicU8::new(0),
+            prompt_cache_key_disabled: AtomicBool::new(false),
             base_retry_delay_ms: DEFAULT_BASE_RETRY_DELAY_MS,
         })
     }
@@ -193,7 +231,7 @@ impl LlmClient {
         let user_message = build_user_message(block, diagnostic)?;
         let schema = att_translation_batch_schema();
         match self
-            .send_structured_json::<LlmBatchResponse>(
+            .send_structured_json_with_meta::<LlmBatchResponse>(
                 static_prefix,
                 &user_message,
                 "att_translation_batch",
@@ -202,7 +240,11 @@ impl LlmClient {
             )
             .await?
         {
-            Ok((response, raw_text)) => Ok(Ok(LlmCallOutput { response, raw_text })),
+            Ok(out) => Ok(Ok(LlmCallOutput {
+                response: out.parsed,
+                raw_text: out.raw_text,
+                finish_reason: out.finish_reason,
+            })),
             Err(failure) => Ok(Err(failure)),
         }
     }
@@ -216,8 +258,35 @@ impl LlmClient {
         schema: &Value,
         cancel: &CancellationToken,
     ) -> AttResult<Result<(T, String), LlmSemanticFailure>> {
-        let mut downgraded_this_call = false;
+        match self
+            .send_structured_json_with_meta::<T>(
+                static_prefix,
+                user_message,
+                schema_name,
+                schema,
+                cancel,
+            )
+            .await?
+        {
+            Ok(out) => Ok(Ok((out.parsed, out.raw_text))),
+            Err(failure) => Ok(Err(failure)),
+        }
+    }
+
+    /// 通用结构化 JSON 调用入口（含 `finish_reason` 元数据），支持 SSE 流式与非流式平滑回退。
+    pub async fn send_structured_json_with_meta<T: DeserializeOwned>(
+        &self,
+        static_prefix: &StaticPromptPrefix,
+        user_message: &str,
+        schema_name: &str,
+        schema: &Value,
+        cancel: &CancellationToken,
+    ) -> AttResult<Result<StructuredJsonOutput<T>, LlmSemanticFailure>> {
+        let mut downgraded_schema_this_call = false;
+        let mut downgraded_cache_key_this_call = false;
         let mut attempt: usize = 0;
+        let read_timeout = Duration::from_millis(self.profile.read_timeout_ms.max(1));
+        let max_retry_after = Duration::from_millis(self.profile.max_retry_after_ms);
 
         loop {
             if cancel.is_cancelled() {
@@ -235,6 +304,7 @@ impl LlmClient {
                 schema_name,
                 schema,
             );
+            let sent_prompt_cache_key = payload.get("prompt_cache_key").is_some();
 
             self.wait_cooldown(cancel).await?;
             self.wait_rpm(cancel).await?;
@@ -243,6 +313,15 @@ impl LlmClient {
             if cancel.is_cancelled() {
                 return Err(AttError::Cancelled);
             }
+
+            tracing::debug!(
+                profile = %self.profile_name,
+                model = %self.model,
+                schema = %schema_name,
+                attempt = attempt + 1,
+                stream = self.profile.stream,
+                "sending LLM request"
+            );
 
             let send_res = tokio::select! {
                 biased;
@@ -256,24 +335,88 @@ impl LlmClient {
                     let retry_after = parse_retry_after(resp.headers());
 
                     if status.is_success() {
-                        let body_text = tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => return Err(AttError::Cancelled),
-                            res = resp.text() => res,
-                        };
-                        let body_text = match body_text {
-                            Ok(t) => t,
-                            Err(err) => {
-                                if is_retryable_reqwest_error(&err)
-                                    && attempt < self.profile.max_transport_retries
-                                {
-                                    self.sleep_backoff(attempt, Duration::ZERO, cancel).await?;
+                        if is_event_stream_content_type(resp.headers()) {
+                            match read_sse_assistant_text(
+                                self.profile.protocol,
+                                resp,
+                                read_timeout,
+                                cancel,
+                            )
+                            .await?
+                            {
+                                SseReadOutcome::Completed(Ok(extracted)) => {
+                                    return self.parse_assistant_json_typed::<T>(
+                                        &extracted.text,
+                                        extracted.finish_reason,
+                                        cancel,
+                                    );
+                                }
+                                SseReadOutcome::Completed(Err(failure)) => {
+                                    return Ok(Err(failure));
+                                }
+                                SseReadOutcome::RetryableTransport(err_msg) => {
+                                    if attempt < self.profile.max_transport_retries {
+                                        let backoff = self.compute_backoff(attempt, Duration::ZERO);
+                                        tracing::warn!(
+                                            profile = %self.profile_name,
+                                            model = %self.model,
+                                            attempt = attempt + 1,
+                                            max_retries = self.profile.max_transport_retries,
+                                            backoff_ms = backoff.as_millis() as u64,
+                                            error = %err_msg,
+                                            "SSE stream read failed; retrying after backoff"
+                                        );
+                                        self.sleep_duration(backoff, cancel).await?;
+                                        attempt += 1;
+                                        continue;
+                                    }
+                                    return Err(AttError::fatal(
+                                        "llm_transport_exhausted",
+                                        format!(
+                                            "LLM SSE stream failed after {} attempt(s): {err_msg}",
+                                            attempt + 1
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+
+                        if self.profile.stream {
+                            tracing::debug!(
+                                profile = %self.profile_name,
+                                model = %self.model,
+                                content_type = ?resp.headers().get(CONTENT_TYPE),
+                                "stream=true received non-SSE response; falling back to JSON body parsing"
+                            );
+                        }
+
+                        let body_text = match read_plain_body_with_timeout(
+                            resp,
+                            read_timeout,
+                            cancel,
+                        )
+                        .await?
+                        {
+                            PlainBodyOutcome::Text(t) => t,
+                            PlainBodyOutcome::RetryableTransport(err_msg) => {
+                                if attempt < self.profile.max_transport_retries {
+                                    let backoff = self.compute_backoff(attempt, Duration::ZERO);
+                                    tracing::warn!(
+                                        profile = %self.profile_name,
+                                        model = %self.model,
+                                        attempt = attempt + 1,
+                                        max_retries = self.profile.max_transport_retries,
+                                        backoff_ms = backoff.as_millis() as u64,
+                                        error = %err_msg,
+                                        "reading LLM response body failed; retrying after backoff"
+                                    );
+                                    self.sleep_duration(backoff, cancel).await?;
                                     attempt += 1;
                                     continue;
                                 }
                                 return Err(AttError::fatal(
                                     "llm_transport_exhausted",
-                                    format!("failed reading LLM response body: {err}"),
+                                    format!("failed reading LLM response body: {err_msg}"),
                                 ));
                             }
                         };
@@ -285,31 +428,109 @@ impl LlmClient {
                     let err_body = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => return Err(AttError::Cancelled),
-                        res = resp.text() => res.unwrap_or_default(),
+                        res = tokio::time::timeout(read_timeout, resp.text()) => {
+                            res.ok().and_then(Result::ok).unwrap_or_default()
+                        }
                     };
 
                     if status_code == 400
+                        && sent_prompt_cache_key
+                        && !downgraded_cache_key_this_call
+                        && is_prompt_cache_key_unsupported_400(&err_body)
+                    {
+                        self.prompt_cache_key_disabled
+                            .store(true, Ordering::Release);
+                        downgraded_cache_key_this_call = true;
+                        tracing::warn!(
+                            profile = %self.profile_name,
+                            model = %self.model,
+                            "endpoint rejected `prompt_cache_key` with HTTP 400; disabling prompt_cache_key and retrying immediately"
+                        );
+                        continue;
+                    }
+
+                    if status_code == 400
                         && self.profile.structured_outputs == StructuredOutputsMode::RepairFallback
-                        && !downgraded_this_call
+                        && !downgraded_schema_this_call
                         && schema_mode == SchemaMode::JsonObject
                         && is_json_object_unsupported_400(&err_body)
                     {
                         self.fallback_stage.store(1, Ordering::Release);
-                        downgraded_this_call = true;
+                        downgraded_schema_this_call = true;
+                        tracing::warn!(
+                            profile = %self.profile_name,
+                            model = %self.model,
+                            "endpoint rejected `json_object` with HTTP 400; downgrading to prompt-only schema mode and retrying immediately"
+                        );
                         continue;
+                    }
+
+                    if status_code == 429
+                        && let Some(perm_code) = detect_permanent_429_code(&err_body)
+                    {
+                        tracing::warn!(
+                            profile = %self.profile_name,
+                            model = %self.model,
+                            permanent_code = %perm_code,
+                            "permanent HTTP 429 error detected; failing immediately without retry"
+                        );
+                        return Err(AttError::fatal_with_details(
+                            "llm_http_error",
+                            format!(
+                                "non-retryable LLM HTTP 429 ({perm_code}): {}",
+                                truncate_excerpt(&err_body, MAX_ERROR_BODY_EXCERPT)
+                            ),
+                            json!({
+                                "status": status_code,
+                                "permanent_code": perm_code,
+                                "body_excerpt": truncate_excerpt(&err_body, MAX_ERROR_BODY_EXCERPT),
+                            }),
+                        ));
                     }
 
                     if is_retryable_http_status(status_code) {
                         if let Some(ra) = retry_after {
+                            if ra > max_retry_after {
+                                tracing::warn!(
+                                    profile = %self.profile_name,
+                                    model = %self.model,
+                                    status = status_code,
+                                    retry_after_ms = ra.as_millis() as u64,
+                                    max_retry_after_ms = self.profile.max_retry_after_ms,
+                                    "Retry-After exceeds max_retry_after_ms; aborting without waiting"
+                                );
+                                return Err(AttError::fatal_with_details(
+                                    "llm_retry_after_exceeded",
+                                    format!(
+                                        "LLM HTTP {status_code} Retry-After ({}ms) exceeds max_retry_after_ms ({}ms): {}",
+                                        ra.as_millis(),
+                                        self.profile.max_retry_after_ms,
+                                        truncate_excerpt(&err_body, MAX_ERROR_BODY_EXCERPT)
+                                    ),
+                                    json!({
+                                        "status": status_code,
+                                        "retry_after_ms": ra.as_millis() as u64,
+                                        "max_retry_after_ms": self.profile.max_retry_after_ms,
+                                        "body_excerpt": truncate_excerpt(&err_body, MAX_ERROR_BODY_EXCERPT),
+                                    }),
+                                ));
+                            }
                             self.record_cooldown(ra);
                         }
                         if attempt < self.profile.max_transport_retries {
-                            self.sleep_backoff(
-                                attempt,
-                                retry_after.unwrap_or(Duration::ZERO),
-                                cancel,
-                            )
-                            .await?;
+                            let ra_dur = retry_after.unwrap_or(Duration::ZERO);
+                            let backoff = self.compute_backoff(attempt, ra_dur);
+                            tracing::warn!(
+                                profile = %self.profile_name,
+                                model = %self.model,
+                                status = status_code,
+                                attempt = attempt + 1,
+                                max_retries = self.profile.max_transport_retries,
+                                retry_after_ms = ra_dur.as_millis() as u64,
+                                backoff_ms = backoff.as_millis() as u64,
+                                "retryable LLM HTTP error; sleeping before retry"
+                            );
+                            self.sleep_duration(backoff, cancel).await?;
                             attempt += 1;
                             continue;
                         }
@@ -344,7 +565,17 @@ impl LlmClient {
                     if is_retryable_reqwest_error(&err)
                         && attempt < self.profile.max_transport_retries
                     {
-                        self.sleep_backoff(attempt, Duration::ZERO, cancel).await?;
+                        let backoff = self.compute_backoff(attempt, Duration::ZERO);
+                        tracing::warn!(
+                            profile = %self.profile_name,
+                            model = %self.model,
+                            attempt = attempt + 1,
+                            max_retries = self.profile.max_transport_retries,
+                            backoff_ms = backoff.as_millis() as u64,
+                            error = %err,
+                            "retryable LLM transport error; sleeping before retry"
+                        );
+                        self.sleep_duration(backoff, cancel).await?;
                         attempt += 1;
                         continue;
                     }
@@ -376,7 +607,7 @@ impl LlmClient {
         };
         let user_msg = "请返回 {\"think\":\"ok\",\"items\":[]}。";
         match self
-            .send_structured_json::<LlmBatchResponse>(
+            .send_structured_json_with_meta::<LlmBatchResponse>(
                 &prefix,
                 user_msg,
                 "att_translation_batch",
@@ -385,7 +616,11 @@ impl LlmClient {
             )
             .await?
         {
-            Ok((response, raw_text)) => Ok(Ok(LlmCallOutput { response, raw_text })),
+            Ok(out) => Ok(Ok(LlmCallOutput {
+                response: out.parsed,
+                raw_text: out.raw_text,
+                finish_reason: out.finish_reason,
+            })),
             Err(failure) => Ok(Err(failure)),
         }
     }
@@ -417,24 +652,38 @@ impl LlmClient {
         for (k, v) in &self.profile.parameters {
             if matches!(
                 k.as_str(),
-                "model" | "messages" | "input" | "response_format" | "text"
+                "model"
+                    | "messages"
+                    | "input"
+                    | "response_format"
+                    | "text"
+                    | "stream"
+                    | "prompt_cache_key"
             ) {
-                continue;
-            }
-            if k == "prompt_cache_key" && v.is_null() {
                 continue;
             }
             obj.insert(k.clone(), v.clone());
         }
 
-        match self.profile.parameters.get("prompt_cache_key") {
-            Some(v) if v.is_null() => {}
-            Some(_) => {}
-            None => {
-                obj.insert(
-                    "prompt_cache_key".to_string(),
-                    Value::String(cache_key.to_string()),
-                );
+        if self.profile.stream {
+            obj.insert("stream".to_string(), Value::Bool(true));
+        }
+
+        let allow_cache_key = self.profile.send_prompt_cache_key
+            && !self.prompt_cache_key_disabled.load(Ordering::Acquire);
+        if allow_cache_key {
+            match self.profile.parameters.get("prompt_cache_key") {
+                Some(Value::Null) | Some(Value::Bool(false)) => {}
+                Some(Value::String(s)) if s.trim().is_empty() => {}
+                Some(Value::Bool(true)) | None => {
+                    obj.insert(
+                        "prompt_cache_key".to_string(),
+                        Value::String(cache_key.to_string()),
+                    );
+                }
+                Some(other) => {
+                    obj.insert("prompt_cache_key".to_string(), other.clone());
+                }
             }
         }
 
@@ -540,7 +789,7 @@ impl LlmClient {
         &self,
         body_text: &str,
         cancel: &CancellationToken,
-    ) -> AttResult<Result<(T, String), LlmSemanticFailure>> {
+    ) -> AttResult<Result<StructuredJsonOutput<T>, LlmSemanticFailure>> {
         let envelope: Value = match serde_json::from_str(body_text) {
             Ok(v) => v,
             Err(err) => {
@@ -552,21 +801,41 @@ impl LlmClient {
             }
         };
 
-        let raw_text = match extract_assistant_text(self.profile.protocol, &envelope) {
-            Ok(text) => text,
+        let extracted = match extract_assistant_text(self.profile.protocol, &envelope) {
+            Ok(ext) => ext,
             Err(failure) => return Ok(Err(failure)),
         };
 
+        self.parse_assistant_json_typed::<T>(&extracted.text, extracted.finish_reason, cancel)
+    }
+
+    fn parse_assistant_json_typed<T: DeserializeOwned>(
+        &self,
+        raw_text: &str,
+        finish_reason: Option<String>,
+        cancel: &CancellationToken,
+    ) -> AttResult<Result<StructuredJsonOutput<T>, LlmSemanticFailure>> {
+        if let Some(fr) = finish_reason.as_deref()
+            && is_abnormal_finish_reason(fr)
+        {
+            tracing::warn!(
+                profile = %self.profile_name,
+                model = %self.model,
+                finish_reason = %fr,
+                "LLM returned abnormal finish_reason"
+            );
+        }
+
         let parsed = match self.profile.structured_outputs {
             StructuredOutputsMode::Strict => {
-                serde_json::from_str::<T>(&raw_text).map_err(|err| LlmSemanticFailure {
+                serde_json::from_str::<T>(raw_text).map_err(|err| LlmSemanticFailure {
                     error_code: "invalid_json",
                     message: format!("strict structured output parse failed: {err}"),
-                    raw_excerpt: truncate_excerpt(&raw_text, MAX_ERROR_BODY_EXCERPT),
+                    raw_excerpt: truncate_excerpt(raw_text, MAX_ERROR_BODY_EXCERPT),
                 })
             }
             StructuredOutputsMode::RepairFallback => {
-                let stripped = strip_markdown_fence(&raw_text);
+                let stripped = strip_markdown_fence(raw_text);
                 if let Ok(direct) = serde_json::from_str::<T>(stripped) {
                     Ok(direct)
                 } else {
@@ -583,13 +852,13 @@ impl LlmClient {
                             LlmSemanticFailure {
                                 error_code: "invalid_schema",
                                 message: format!("repaired JSON failed schema validation: {err}"),
-                                raw_excerpt: truncate_excerpt(&raw_text, MAX_ERROR_BODY_EXCERPT),
+                                raw_excerpt: truncate_excerpt(raw_text, MAX_ERROR_BODY_EXCERPT),
                             }
                         }),
                         Err(err) => Err(LlmSemanticFailure {
                             error_code: "invalid_json",
                             message: format!("JSON repair failed: {err}"),
-                            raw_excerpt: truncate_excerpt(&raw_text, MAX_ERROR_BODY_EXCERPT),
+                            raw_excerpt: truncate_excerpt(raw_text, MAX_ERROR_BODY_EXCERPT),
                         }),
                     }
                 }
@@ -597,8 +866,15 @@ impl LlmClient {
         };
 
         match parsed {
-            Ok(response) => Ok(Ok((response, raw_text))),
-            Err(failure) => Ok(Err(failure)),
+            Ok(response) => Ok(Ok(StructuredJsonOutput {
+                parsed: response,
+                raw_text: raw_text.to_string(),
+                finish_reason,
+            })),
+            Err(failure) => Ok(Err(enrich_parse_failure_with_finish_reason(
+                failure,
+                finish_reason.as_deref(),
+            ))),
         }
     }
 
@@ -636,12 +912,7 @@ impl LlmClient {
             .fetch_max(now_ms.saturating_add(add_ms), Ordering::AcqRel);
     }
 
-    async fn sleep_backoff(
-        &self,
-        attempt: usize,
-        retry_after: Duration,
-        cancel: &CancellationToken,
-    ) -> AttResult<()> {
+    fn compute_backoff(&self, attempt: usize, retry_after: Duration) -> Duration {
         let shift = attempt.min(6) as u32;
         let base = self.base_retry_delay_ms.saturating_mul(1u64 << shift);
         let half = base / 2;
@@ -650,14 +921,17 @@ impl LlmClient {
         } else {
             0
         };
-        let backoff = Duration::from_millis(half.saturating_add(jitter)).max(retry_after);
-        if backoff.is_zero() {
+        Duration::from_millis(half.saturating_add(jitter)).max(retry_after)
+    }
+
+    async fn sleep_duration(&self, dur: Duration, cancel: &CancellationToken) -> AttResult<()> {
+        if dur.is_zero() {
             return Ok(());
         }
         tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(AttError::Cancelled),
-            _ = tokio::time::sleep(backoff) => Ok(()),
+            _ = tokio::time::sleep(dur) => Ok(()),
         }
     }
 
@@ -708,11 +982,23 @@ pub fn resolve_endpoint_url(base_url: &str, protocol: LlmProtocol) -> String {
 }
 
 fn is_retryable_http_status(status: u16) -> bool {
-    matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
+    matches!(status, 408 | 429 | 500 | 502 | 503 | 504 | 520..=524)
 }
 
 fn is_retryable_reqwest_error(err: &reqwest::Error) -> bool {
     err.is_timeout() || err.is_connect() || err.is_request() || err.is_body() || err.is_decode()
+}
+
+fn is_event_stream_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            ct.split(';')
+                .next()
+                .map(str::trim)
+                .is_some_and(|mime| mime.eq_ignore_ascii_case("text/event-stream"))
+        })
 }
 
 fn is_json_object_unsupported_400(body: &str) -> bool {
@@ -722,6 +1008,90 @@ fn is_json_object_unsupported_400(body: &str) -> bool {
         || lower.contains("text.format")
         || lower.contains("text_format")
         || lower.contains("structured")
+}
+
+fn is_prompt_cache_key_unsupported_400(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    if !lower.contains("prompt_cache_key") {
+        return false;
+    }
+    [
+        "unknown",
+        "unsupported",
+        "not support",
+        "unrecognized",
+        "extra",
+        "unexpected",
+        "not permitted",
+        "not allowed",
+        "invalid",
+        "forbidden",
+        "disallowed",
+        "未知",
+        "不支持",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn detect_permanent_429_code(body: &str) -> Option<String> {
+    let val: Value = serde_json::from_str(body).ok()?;
+    let mut candidates: Vec<&str> = Vec::new();
+    if let Some(err_obj) = val.get("error").and_then(Value::as_object) {
+        if let Some(code) = err_obj.get("code").and_then(Value::as_str) {
+            candidates.push(code);
+        }
+        if let Some(ty) = err_obj.get("type").and_then(Value::as_str) {
+            candidates.push(ty);
+        }
+    } else if let Some(err_str) = val.get("error").and_then(Value::as_str) {
+        candidates.push(err_str);
+    }
+    if let Some(code) = val.get("code").and_then(Value::as_str) {
+        candidates.push(code);
+    }
+    if let Some(ty) = val.get("type").and_then(Value::as_str) {
+        candidates.push(ty);
+    }
+    for cand in candidates {
+        let lower = cand.trim().to_ascii_lowercase();
+        if PERMANENT_429_CODES.contains(&lower.as_str()) {
+            return Some(lower);
+        }
+    }
+    None
+}
+
+fn is_abnormal_finish_reason(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    lower == "length"
+        || lower == "max_tokens"
+        || lower == "content_filter"
+        || lower == "incomplete"
+        || lower.starts_with("incomplete:")
+        || lower.contains("content_filter")
+        || lower.contains("max_output_tokens")
+}
+
+fn enrich_parse_failure_with_finish_reason(
+    mut failure: LlmSemanticFailure,
+    finish_reason: Option<&str>,
+) -> LlmSemanticFailure {
+    if let Some(fr) = finish_reason
+        && is_abnormal_finish_reason(fr)
+    {
+        let lower = fr.to_ascii_lowercase();
+        let kind = if lower.contains("content_filter") {
+            "content filtered"
+        } else if lower == "length" || lower == "max_tokens" || lower.contains("max_output_tokens")
+        {
+            "output truncated"
+        } else {
+            "output incomplete"
+        };
+        failure.message = format!("{kind} (finish_reason={fr}); {}", failure.message);
+    }
+    failure
 }
 
 fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
@@ -738,24 +1108,526 @@ fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
     None
 }
 
+#[derive(Debug, Clone)]
+struct ExtractedAssistantText {
+    text: String,
+    finish_reason: Option<String>,
+}
+
+enum SseReadOutcome {
+    Completed(Result<ExtractedAssistantText, LlmSemanticFailure>),
+    RetryableTransport(String),
+}
+
+enum PlainBodyOutcome {
+    Text(String),
+    RetryableTransport(String),
+}
+
+async fn read_plain_body_with_timeout(
+    mut resp: reqwest::Response,
+    read_timeout: Duration,
+    cancel: &CancellationToken,
+) -> AttResult<PlainBodyOutcome> {
+    let mut raw = Vec::new();
+    loop {
+        let chunk_res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(AttError::Cancelled),
+            res = tokio::time::timeout(read_timeout, resp.chunk()) => res,
+        };
+        match chunk_res {
+            Ok(Ok(Some(bytes))) => raw.extend_from_slice(&bytes),
+            Ok(Ok(None)) => break,
+            Ok(Err(err)) => {
+                if is_retryable_reqwest_error(&err) {
+                    return Ok(PlainBodyOutcome::RetryableTransport(err.to_string()));
+                }
+                return Err(AttError::fatal(
+                    "llm_transport_exhausted",
+                    format!("failed reading LLM response body: {err}"),
+                ));
+            }
+            Err(_) => {
+                return Ok(PlainBodyOutcome::RetryableTransport(format!(
+                    "response body idle read timeout after {}ms",
+                    read_timeout.as_millis()
+                )));
+            }
+        }
+    }
+    Ok(PlainBodyOutcome::Text(
+        String::from_utf8_lossy(&raw).into_owned(),
+    ))
+}
+
+async fn read_sse_assistant_text(
+    protocol: LlmProtocol,
+    mut resp: reqwest::Response,
+    read_timeout: Duration,
+    cancel: &CancellationToken,
+) -> AttResult<SseReadOutcome> {
+    let mut acc = SseStreamAccumulator::new(protocol);
+    loop {
+        let chunk_res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(AttError::Cancelled),
+            res = tokio::time::timeout(read_timeout, resp.chunk()) => res,
+        };
+        match chunk_res {
+            Ok(Ok(Some(bytes))) => {
+                acc.push_bytes(&bytes);
+                if acc.saw_done {
+                    break;
+                }
+            }
+            Ok(Ok(None)) => break,
+            Ok(Err(err)) => {
+                if is_retryable_reqwest_error(&err) {
+                    return Ok(SseReadOutcome::RetryableTransport(err.to_string()));
+                }
+                return Err(AttError::fatal(
+                    "llm_transport_exhausted",
+                    format!("failed reading LLM SSE stream: {err}"),
+                ));
+            }
+            Err(_) => {
+                return Ok(SseReadOutcome::RetryableTransport(format!(
+                    "SSE stream idle read timeout after {}ms",
+                    read_timeout.as_millis()
+                )));
+            }
+        }
+    }
+    Ok(SseReadOutcome::Completed(acc.finish()))
+}
+
+struct SseStreamAccumulator {
+    protocol: LlmProtocol,
+    raw_buf: Vec<u8>,
+    current_event: Option<String>,
+    current_data: Vec<String>,
+    saw_done: bool,
+    chat_content: String,
+    chat_refusal: String,
+    resp_delta_text: String,
+    resp_done_text: String,
+    resp_completed_text: Option<String>,
+    resp_refusal_delta: String,
+    resp_refusal_done: Option<String>,
+    finish_reason: Option<String>,
+    stream_error: Option<String>,
+    invalid_json_frames: usize,
+    valid_json_frames: usize,
+    last_raw_excerpt: String,
+}
+
+impl SseStreamAccumulator {
+    fn new(protocol: LlmProtocol) -> Self {
+        Self {
+            protocol,
+            raw_buf: Vec::new(),
+            current_event: None,
+            current_data: Vec::new(),
+            saw_done: false,
+            chat_content: String::new(),
+            chat_refusal: String::new(),
+            resp_delta_text: String::new(),
+            resp_done_text: String::new(),
+            resp_completed_text: None,
+            resp_refusal_delta: String::new(),
+            resp_refusal_done: None,
+            finish_reason: None,
+            stream_error: None,
+            invalid_json_frames: 0,
+            valid_json_frames: 0,
+            last_raw_excerpt: String::new(),
+        }
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() || self.saw_done {
+            return;
+        }
+        self.raw_buf.extend_from_slice(bytes);
+        let mut cursor = 0usize;
+        while !self.saw_done {
+            let Some(rel_nl) = self.raw_buf[cursor..].iter().position(|&b| b == b'\n') else {
+                break;
+            };
+            let line_end = cursor + rel_nl;
+            let mut line_bytes = &self.raw_buf[cursor..line_end];
+            if let Some(stripped) = line_bytes.strip_suffix(b"\r") {
+                line_bytes = stripped;
+            }
+            let line = String::from_utf8_lossy(line_bytes).into_owned();
+            cursor = line_end + 1;
+            self.process_line(&line);
+        }
+        if cursor > 0 {
+            self.raw_buf.drain(..cursor);
+        }
+    }
+
+    fn process_line(&mut self, line: &str) {
+        if line.is_empty() {
+            self.dispatch_event();
+            return;
+        }
+        if line.starts_with(':') {
+            return;
+        }
+        let (field, val) = match line.split_once(':') {
+            Some((f, v)) => (f, v.strip_prefix(' ').unwrap_or(v)),
+            None => (line, ""),
+        };
+        match field {
+            "event" => {
+                self.current_event = Some(val.trim().to_string());
+            }
+            "data" => {
+                self.current_data.push(val.to_string());
+            }
+            _ => {}
+        }
+    }
+
+    fn dispatch_event(&mut self) {
+        let event_name = self.current_event.take();
+        if self.current_data.is_empty() {
+            return;
+        }
+        let data = self.current_data.join("\n");
+        self.current_data.clear();
+        let trimmed = data.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if trimmed == "[DONE]" {
+            self.saw_done = true;
+            return;
+        }
+
+        self.last_raw_excerpt = truncate_excerpt(trimmed, MAX_ERROR_BODY_EXCERPT);
+        let val: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => {
+                self.valid_json_frames += 1;
+                v
+            }
+            Err(err) => {
+                self.invalid_json_frames += 1;
+                tracing::debug!(error = %err, "ignoring malformed JSON SSE frame");
+                return;
+            }
+        };
+
+        match self.protocol {
+            LlmProtocol::ChatCompletions => self.handle_chat_event(&val),
+            LlmProtocol::Responses => self.handle_responses_event(event_name.as_deref(), &val),
+        }
+    }
+
+    fn handle_chat_event(&mut self, val: &Value) {
+        if val.get("error").is_some_and(|e| !e.is_null()) && val.get("choices").is_none() {
+            self.stream_error = Some(extract_error_message(val));
+            return;
+        }
+        let Some(choice) = val
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+        else {
+            return;
+        };
+
+        if let Some(fr) = choice
+            .get("finish_reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.finish_reason = Some(fr.to_string());
+        }
+
+        if let Some(delta) = choice.get("delta") {
+            match delta.get("content") {
+                Some(Value::String(s)) => self.chat_content.push_str(s),
+                Some(Value::Array(parts)) => {
+                    for part in parts {
+                        if let Some(txt) = part.get("text").and_then(Value::as_str) {
+                            self.chat_content.push_str(txt);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if let Some(refusal) = delta.get("refusal").and_then(Value::as_str) {
+                self.chat_refusal.push_str(refusal);
+            }
+        } else if self.chat_content.is_empty()
+            && let Some(msg) = choice.get("message")
+        {
+            if let Some(s) = msg.get("content").and_then(Value::as_str) {
+                self.chat_content.push_str(s);
+            }
+            if let Some(refusal) = msg.get("refusal").and_then(Value::as_str) {
+                self.chat_refusal.push_str(refusal);
+            }
+        }
+    }
+
+    fn handle_responses_event(&mut self, event_name: Option<&str>, val: &Value) {
+        let ev_type = val
+            .get("type")
+            .and_then(Value::as_str)
+            .or(event_name)
+            .unwrap_or("");
+
+        match ev_type {
+            "response.output_text.delta" => {
+                if let Some(delta) = val.get("delta").and_then(Value::as_str) {
+                    self.resp_delta_text.push_str(delta);
+                }
+            }
+            "response.output_text.done" => {
+                if let Some(text) = val.get("text").and_then(Value::as_str) {
+                    self.resp_done_text.push_str(text);
+                }
+            }
+            "response.refusal.delta" => {
+                if let Some(delta) = val.get("delta").and_then(Value::as_str) {
+                    self.resp_refusal_delta.push_str(delta);
+                }
+            }
+            "response.refusal.done" => {
+                if let Some(refusal) = val.get("refusal").and_then(Value::as_str) {
+                    self.resp_refusal_done = Some(refusal.to_string());
+                }
+            }
+            "response.completed" => {
+                let resp_obj = val.get("response").unwrap_or(val);
+                if let Some(fr) = extract_responses_finish_reason(resp_obj, false) {
+                    self.finish_reason = Some(fr);
+                }
+                match extract_assistant_text(LlmProtocol::Responses, resp_obj) {
+                    Ok(ext) => {
+                        self.resp_completed_text = Some(ext.text);
+                        if self.finish_reason.is_none() {
+                            self.finish_reason = ext.finish_reason;
+                        }
+                    }
+                    Err(f)
+                        if f.error_code == "model_refusal" && self.resp_refusal_done.is_none() =>
+                    {
+                        self.resp_refusal_done = Some(f.raw_excerpt);
+                    }
+                    Err(_) => {}
+                }
+            }
+            "response.incomplete" => {
+                let resp_obj = val.get("response").unwrap_or(val);
+                self.finish_reason = extract_responses_finish_reason(resp_obj, true)
+                    .or_else(|| Some("incomplete".to_string()));
+                if let Ok(ext) = extract_assistant_text(LlmProtocol::Responses, resp_obj) {
+                    self.resp_completed_text = Some(ext.text);
+                }
+            }
+            "response.failed" | "error" => {
+                self.stream_error = Some(extract_error_message(val));
+                if self.finish_reason.is_none() {
+                    self.finish_reason = Some("failed".to_string());
+                }
+            }
+            _ => {
+                if val.get("error").is_some_and(|e| !e.is_null()) {
+                    self.stream_error = Some(extract_error_message(val));
+                }
+            }
+        }
+    }
+
+    fn finish(mut self) -> Result<ExtractedAssistantText, LlmSemanticFailure> {
+        if !self.saw_done && !self.raw_buf.is_empty() {
+            let mut tail = std::mem::take(&mut self.raw_buf);
+            if tail.ends_with(b"\r") {
+                tail.pop();
+            }
+            let line = String::from_utf8_lossy(&tail).into_owned();
+            self.process_line(&line);
+        }
+        if !self.current_data.is_empty() {
+            self.dispatch_event();
+        }
+
+        let empty_msg = |base: &str, fr: Option<&str>| match fr {
+            Some(reason) => format!("{base} (finish_reason={reason})"),
+            None => base.to_string(),
+        };
+
+        match self.protocol {
+            LlmProtocol::ChatCompletions => {
+                if !self.chat_content.trim().is_empty() {
+                    return Ok(ExtractedAssistantText {
+                        text: self.chat_content,
+                        finish_reason: self.finish_reason,
+                    });
+                }
+                if !self.chat_refusal.trim().is_empty() {
+                    return Err(LlmSemanticFailure {
+                        error_code: "model_refusal",
+                        message: format!("model refused request: {}", self.chat_refusal),
+                        raw_excerpt: truncate_excerpt(&self.chat_refusal, MAX_ERROR_BODY_EXCERPT),
+                    });
+                }
+                if let Some(err_msg) = self.stream_error {
+                    return Err(LlmSemanticFailure {
+                        error_code: "stream_error",
+                        message: format!("LLM SSE stream reported error: {err_msg}"),
+                        raw_excerpt: self.last_raw_excerpt,
+                    });
+                }
+                if self.valid_json_frames == 0 && self.invalid_json_frames > 0 {
+                    return Err(LlmSemanticFailure {
+                        error_code: "invalid_api_json",
+                        message: "LLM SSE stream contained no valid JSON frames".to_string(),
+                        raw_excerpt: self.last_raw_excerpt,
+                    });
+                }
+                Err(LlmSemanticFailure {
+                    error_code: "empty_assistant_content",
+                    message: empty_msg(
+                        "chat completions SSE stream contained empty assistant content",
+                        self.finish_reason.as_deref(),
+                    ),
+                    raw_excerpt: self.last_raw_excerpt,
+                })
+            }
+            LlmProtocol::Responses => {
+                let text = if !self.resp_delta_text.trim().is_empty() {
+                    Some(self.resp_delta_text)
+                } else if !self.resp_done_text.trim().is_empty() {
+                    Some(self.resp_done_text)
+                } else {
+                    self.resp_completed_text.filter(|t| !t.trim().is_empty())
+                };
+                if let Some(text) = text {
+                    return Ok(ExtractedAssistantText {
+                        text,
+                        finish_reason: self.finish_reason,
+                    });
+                }
+                let refusal = if !self.resp_refusal_delta.trim().is_empty() {
+                    Some(self.resp_refusal_delta)
+                } else {
+                    self.resp_refusal_done.filter(|r| !r.trim().is_empty())
+                };
+                if let Some(refusal) = refusal {
+                    return Err(LlmSemanticFailure {
+                        error_code: "model_refusal",
+                        message: format!("model refused request: {refusal}"),
+                        raw_excerpt: truncate_excerpt(&refusal, MAX_ERROR_BODY_EXCERPT),
+                    });
+                }
+                if let Some(err_msg) = self.stream_error {
+                    return Err(LlmSemanticFailure {
+                        error_code: "stream_error",
+                        message: format!("responses SSE stream reported error: {err_msg}"),
+                        raw_excerpt: self.last_raw_excerpt,
+                    });
+                }
+                if self.valid_json_frames == 0 && self.invalid_json_frames > 0 {
+                    return Err(LlmSemanticFailure {
+                        error_code: "invalid_api_json",
+                        message: "responses SSE stream contained no valid JSON frames".to_string(),
+                        raw_excerpt: self.last_raw_excerpt,
+                    });
+                }
+                Err(LlmSemanticFailure {
+                    error_code: "empty_assistant_content",
+                    message: empty_msg(
+                        "responses SSE stream contained no output_text",
+                        self.finish_reason.as_deref(),
+                    ),
+                    raw_excerpt: self.last_raw_excerpt,
+                })
+            }
+        }
+    }
+}
+
+fn extract_error_message(val: &Value) -> String {
+    if let Some(msg) = val
+        .get("response")
+        .and_then(|r| r.get("error"))
+        .and_then(|e| e.get("message"))
+        .and_then(Value::as_str)
+    {
+        return msg.to_string();
+    }
+    if let Some(msg) = val
+        .get("error")
+        .and_then(|e| e.get("message"))
+        .and_then(Value::as_str)
+    {
+        return msg.to_string();
+    }
+    if let Some(msg) = val.get("error").and_then(Value::as_str) {
+        return msg.to_string();
+    }
+    if let Some(msg) = val.get("message").and_then(Value::as_str) {
+        return msg.to_string();
+    }
+    truncate_excerpt(&val.to_string(), MAX_ERROR_BODY_EXCERPT)
+}
+
+fn extract_responses_finish_reason(resp_obj: &Value, force_incomplete: bool) -> Option<String> {
+    let status = resp_obj
+        .get("status")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let incomplete_reason = resp_obj
+        .get("incomplete_details")
+        .and_then(|d| d.get("reason"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if force_incomplete || status == Some("incomplete") || incomplete_reason.is_some() {
+        if let Some(reason) = incomplete_reason {
+            return Some(format!("incomplete:{reason}"));
+        }
+        return Some("incomplete".to_string());
+    }
+    status.map(str::to_string)
+}
+
 fn extract_assistant_text(
     protocol: LlmProtocol,
     envelope: &Value,
-) -> Result<String, LlmSemanticFailure> {
+) -> Result<ExtractedAssistantText, LlmSemanticFailure> {
     let excerpt = || truncate_excerpt(&envelope.to_string(), MAX_ERROR_BODY_EXCERPT);
 
     match protocol {
         LlmProtocol::ChatCompletions => {
-            let msg = envelope
+            let first_choice = envelope
                 .get("choices")
                 .and_then(Value::as_array)
-                .and_then(|arr| arr.first())
-                .and_then(|c| c.get("message"))
-                .ok_or_else(|| LlmSemanticFailure {
-                    error_code: "missing_assistant_message",
-                    message: "chat completions response missing `choices[0].message`".to_string(),
-                    raw_excerpt: excerpt(),
-                })?;
+                .and_then(|arr| arr.first());
+            let finish_reason = first_choice
+                .and_then(|c| c.get("finish_reason"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let msg =
+                first_choice
+                    .and_then(|c| c.get("message"))
+                    .ok_or_else(|| LlmSemanticFailure {
+                        error_code: "missing_assistant_message",
+                        message: "chat completions response missing `choices[0].message`"
+                            .to_string(),
+                        raw_excerpt: excerpt(),
+                    })?;
 
             let content_text = match msg.get("content") {
                 Some(Value::String(s)) => Some(s.clone()),
@@ -774,7 +1646,10 @@ fn extract_assistant_text(
             if let Some(text) = content_text
                 && !text.trim().is_empty()
             {
-                return Ok(text);
+                return Ok(ExtractedAssistantText {
+                    text,
+                    finish_reason,
+                });
             }
 
             if let Some(refusal) = msg.get("refusal").and_then(Value::as_str)
@@ -787,13 +1662,22 @@ fn extract_assistant_text(
                 });
             }
 
+            let empty_msg = match finish_reason.as_deref() {
+                Some(fr) => {
+                    format!(
+                        "chat completions response contained empty assistant content (finish_reason={fr})"
+                    )
+                }
+                None => "chat completions response contained empty assistant content".to_string(),
+            };
             Err(LlmSemanticFailure {
                 error_code: "empty_assistant_content",
-                message: "chat completions response contained empty assistant content".to_string(),
+                message: empty_msg,
                 raw_excerpt: excerpt(),
             })
         }
         LlmProtocol::Responses => {
+            let finish_reason = extract_responses_finish_reason(envelope, false);
             if let Some(output_items) = envelope.get("output").and_then(Value::as_array) {
                 let mut text_buf = String::new();
                 let mut refusal_buf = String::new();
@@ -814,7 +1698,10 @@ fn extract_assistant_text(
                     }
                 }
                 if !text_buf.trim().is_empty() {
-                    return Ok(text_buf);
+                    return Ok(ExtractedAssistantText {
+                        text: text_buf,
+                        finish_reason,
+                    });
                 }
                 if !refusal_buf.trim().is_empty() {
                     return Err(LlmSemanticFailure {
@@ -828,7 +1715,10 @@ fn extract_assistant_text(
             if let Some(top_text) = envelope.get("output_text").and_then(Value::as_str)
                 && !top_text.trim().is_empty()
             {
-                return Ok(top_text.to_string());
+                return Ok(ExtractedAssistantText {
+                    text: top_text.to_string(),
+                    finish_reason,
+                });
             }
 
             if let Some(refusal) = envelope.get("refusal").and_then(Value::as_str)
@@ -841,9 +1731,15 @@ fn extract_assistant_text(
                 });
             }
 
+            let empty_msg = match finish_reason.as_deref() {
+                Some(fr) => {
+                    format!("responses payload contained no output_text (finish_reason={fr})")
+                }
+                None => "responses payload contained no output_text".to_string(),
+            };
             Err(LlmSemanticFailure {
                 error_code: "empty_assistant_content",
-                message: "responses payload contained no output_text".to_string(),
+                message: empty_msg,
                 raw_excerpt: excerpt(),
             })
         }
@@ -884,6 +1780,34 @@ pub fn truncate_excerpt(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+
+    fn test_profile(
+        protocol: LlmProtocol,
+        effort: Option<crate::config::ReasoningEffort>,
+        params: BTreeMap<String, Value>,
+    ) -> LlmProfileConfig {
+        LlmProfileConfig {
+            protocol,
+            url: "http://127.0.0.1:8317".to_string(),
+            api_key_env: None,
+            api_key: Some("k".into()),
+            model: Some("gemini-4-neon-xhigh".to_string()),
+            structured_outputs: StructuredOutputsMode::Strict,
+            reasoning_effort: effort,
+            stream: true,
+            send_prompt_cache_key: true,
+            max_concurrent_requests: 4,
+            rpm_limit: 500,
+            max_transport_retries: 1,
+            request_timeout_ms: 5000,
+            read_timeout_ms: 5000,
+            max_retry_after_ms: 120_000,
+            proxy: None,
+            extra_headers: BTreeMap::new(),
+            parameters: params,
+        }
+    }
 
     #[test]
     fn parses_integer_and_httpdate_retry_after_headers() {
@@ -939,32 +1863,11 @@ mod tests {
     #[test]
     fn maps_native_reasoning_effort_by_protocol_without_clobbering_parameters() {
         use crate::config::ReasoningEffort;
-        use std::collections::BTreeMap;
-
-        let base_profile =
-            |protocol: LlmProtocol,
-             effort: Option<ReasoningEffort>,
-             params: BTreeMap<String, Value>| LlmProfileConfig {
-                protocol,
-                url: "http://127.0.0.1:8317".to_string(),
-                api_key_env: None,
-                api_key: Some("k".into()),
-                model: Some("gemini-4-neon-xhigh".to_string()),
-                structured_outputs: StructuredOutputsMode::Strict,
-                reasoning_effort: effort,
-                max_concurrent_requests: 4,
-                rpm_limit: 500,
-                max_transport_retries: 1,
-                request_timeout_ms: 5000,
-                proxy: None,
-                extra_headers: BTreeMap::new(),
-                parameters: params,
-            };
 
         // 1. chat_completions -> 顶层 reasoning_effort
         let chat_client = LlmClient::new(
             "cpa",
-            &base_profile(
+            &test_profile(
                 LlmProtocol::ChatCompletions,
                 Some(ReasoningEffort::Low),
                 BTreeMap::new(),
@@ -980,6 +1883,7 @@ mod tests {
             &json!({}),
         );
         assert_eq!(chat_payload["reasoning_effort"], "low");
+        assert_eq!(chat_payload["stream"], true);
         assert!(chat_payload.get("reasoning").is_none());
 
         // 2. responses -> 嵌套 reasoning.effort（同时保留显式 parameters.reasoning 中的其他键）
@@ -987,7 +1891,7 @@ mod tests {
         resp_params.insert("reasoning".to_string(), json!({ "summary": "auto" }));
         let resp_client = LlmClient::new(
             "cpa",
-            &base_profile(
+            &test_profile(
                 LlmProtocol::Responses,
                 Some(ReasoningEffort::Medium),
                 resp_params,
@@ -1011,7 +1915,7 @@ mod tests {
         override_params.insert("reasoning_effort".to_string(), json!("high"));
         let override_client = LlmClient::new(
             "cpa",
-            &base_profile(
+            &test_profile(
                 LlmProtocol::ChatCompletions,
                 Some(ReasoningEffort::Low),
                 override_params,
@@ -1031,7 +1935,7 @@ mod tests {
         // 4. reasoning_effort 为 None 时完全省略
         let default_client = LlmClient::new(
             "cpa",
-            &base_profile(LlmProtocol::ChatCompletions, None, BTreeMap::new()),
+            &test_profile(LlmProtocol::ChatCompletions, None, BTreeMap::new()),
         )
         .unwrap();
         let default_payload = default_client.build_request_payload(
@@ -1044,5 +1948,134 @@ mod tests {
         );
         assert!(default_payload.get("reasoning_effort").is_none());
         assert!(default_payload.get("reasoning").is_none());
+    }
+
+    #[test]
+    fn stream_and_prompt_cache_key_controls_and_parameter_filtering() {
+        // 1. parameters.stream 被过滤，由 profile.stream 统一控制
+        let mut params = BTreeMap::new();
+        params.insert("stream".to_string(), json!(true));
+        let mut prof = test_profile(LlmProtocol::ChatCompletions, None, params);
+        prof.stream = false;
+        let client = LlmClient::new("p", &prof).unwrap();
+        let payload = client.build_request_payload(
+            "sys",
+            "ck123",
+            "user",
+            SchemaMode::StrictJsonSchema,
+            "s",
+            &json!({}),
+        );
+        assert!(payload.get("stream").is_none());
+        assert_eq!(payload["prompt_cache_key"], "ck123");
+
+        // 2. send_prompt_cache_key = false 关闭注入
+        let mut prof_no_ck = test_profile(LlmProtocol::ChatCompletions, None, BTreeMap::new());
+        prof_no_ck.send_prompt_cache_key = false;
+        let c_no_ck = LlmClient::new("p", &prof_no_ck).unwrap();
+        let p_no_ck = c_no_ck.build_request_payload(
+            "sys",
+            "ck123",
+            "user",
+            SchemaMode::StrictJsonSchema,
+            "s",
+            &json!({}),
+        );
+        assert!(p_no_ck.get("prompt_cache_key").is_none());
+
+        // 3. parameters.prompt_cache_key = false 或 "" 均可关闭注入
+        for disable_val in [json!(false), json!(""), json!("   "), Value::Null] {
+            let mut p = BTreeMap::new();
+            p.insert("prompt_cache_key".to_string(), disable_val);
+            let prof_p = test_profile(LlmProtocol::ChatCompletions, None, p);
+            let c_p = LlmClient::new("p", &prof_p).unwrap();
+            let payload_p = c_p.build_request_payload(
+                "sys",
+                "ck123",
+                "user",
+                SchemaMode::StrictJsonSchema,
+                "s",
+                &json!({}),
+            );
+            assert!(payload_p.get("prompt_cache_key").is_none());
+        }
+    }
+
+    #[test]
+    fn sse_accumulator_handles_split_utf8_chat_and_responses_events() {
+        // Chat Completions: 在中文字符 UTF-8 字节中间切分 chunk，并验证 finish_reason
+        let full_sse = concat!(
+            ": keep-alive\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"think\\\":\\\"好\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"的\\\",\\\"items\\\":[]}\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let raw = full_sse.as_bytes();
+        let mut acc = SseStreamAccumulator::new(LlmProtocol::ChatCompletions);
+        // 故意按 3 字节极小切片喂入，制造大量多字节 UTF-8 跨 chunk 边界
+        for chunk in raw.chunks(3) {
+            acc.push_bytes(chunk);
+        }
+        let ext = acc.finish().unwrap();
+        assert_eq!(ext.text, r#"{"think":"好的","items":[]}"#);
+        assert_eq!(ext.finish_reason.as_deref(), Some("stop"));
+
+        // Responses API: delta + done 不重复拼接，并捕获 incomplete_details.reason
+        let resp_sse = concat!(
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"{\\\"think\\\":\\\"截断\"}\n\n",
+            "event: response.incomplete\n",
+            "data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n"
+        );
+        let mut acc_r = SseStreamAccumulator::new(LlmProtocol::Responses);
+        for chunk in resp_sse.as_bytes().chunks(5) {
+            acc_r.push_bytes(chunk);
+        }
+        let ext_r = acc_r.finish().unwrap();
+        assert_eq!(ext_r.text, "{\"think\":\"截断");
+        assert_eq!(
+            ext_r.finish_reason.as_deref(),
+            Some("incomplete:max_output_tokens")
+        );
+    }
+
+    #[test]
+    fn detects_permanent_429_codes_and_cloudflare_statuses() {
+        assert_eq!(
+            detect_permanent_429_code(
+                r#"{"error":{"message":"exceeded quota","type":"insufficient_quota","code":"insufficient_quota"}}"#
+            )
+            .as_deref(),
+            Some("insufficient_quota")
+        );
+        assert_eq!(
+            detect_permanent_429_code(r#"{"error":{"type":"billing_hard_limit_reached"}}"#)
+                .as_deref(),
+            Some("billing_hard_limit_reached")
+        );
+        assert_eq!(
+            detect_permanent_429_code(r#"{"error":{"code":"rate_limit_exceeded"}}"#),
+            None
+        );
+        for code in 520..=524 {
+            assert!(is_retryable_http_status(code));
+        }
+        assert!(is_prompt_cache_key_unsupported_400(
+            r#"{"error":{"message":"Unknown parameter: 'prompt_cache_key'."}}"#
+        ));
+        assert!(!is_prompt_cache_key_unsupported_400(
+            r#"{"error":{"message":"Invalid model name"}}"#
+        ));
+    }
+
+    #[test]
+    fn client_rejects_forbidden_extra_headers() {
+        for forbidden in ["authorization", "Content-Type", "Host", "content-length"] {
+            let mut prof = test_profile(LlmProtocol::ChatCompletions, None, BTreeMap::new());
+            prof.extra_headers
+                .insert(forbidden.to_string(), "bad".to_string());
+            let err = LlmClient::new("p", &prof).err().expect("must fail");
+            assert_eq!(err.error_code(), "invalid_config");
+        }
     }
 }

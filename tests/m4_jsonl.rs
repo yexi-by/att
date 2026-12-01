@@ -308,3 +308,76 @@ fn jsonl_single_file_and_strict_schema_rejections() {
         2
     );
 }
+
+#[test]
+fn jsonl_write_back_rejects_source_text_mismatch_without_writing_output() {
+    let tmp = TempDir::new().unwrap();
+    let src_dir = tmp.path().join("jsonl_src");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(
+        src_dir.join("01.jsonl"),
+        "{\"scope\":\"s1\",\"group_id\":\"g1\",\"kind\":\"dialogue\",\"units\":[{\"unit_id\":\"u1\",\"role\":\"body\",\"text\":\"元のセリフ\"}]}\n",
+    )
+    .unwrap();
+    fs::write(
+        src_dir.join("02.jsonl"),
+        "{\"scope\":\"s1\",\"group_id\":\"g2\",\"kind\":\"dialogue\",\"units\":[{\"unit_id\":\"u2\",\"role\":\"body\",\"text\":\"次のセリフ\"}]}\n",
+    )
+    .unwrap();
+
+    let adapter = JsonlAdapter;
+    let out = adapter
+        .extract(&ExtractContext {
+            source_root: &src_dir,
+            engine_flavor: None,
+            adapter_config_json: "{}",
+            extract_rules_json: None,
+            placeholder_rules: None,
+        })
+        .unwrap();
+    assert!(out.warnings.is_empty());
+
+    let resolved: Vec<ResolvedUnit> = out
+        .scopes
+        .iter()
+        .flat_map(|s| {
+            s.groups.iter().flat_map(move |g| {
+                g.units.iter().map(move |u| ResolvedUnit {
+                    unit_id: 1,
+                    scope_key: s.scope_key.clone(),
+                    source_file: s.source_file.clone(),
+                    group_key: g.group_key.clone(),
+                    unit_key: u.unit_key.clone(),
+                    kind: g.kind,
+                    role: u.role,
+                    status: UnitStatus::Translated,
+                    source_text: u.source_text.clone(),
+                    final_text: "译文".to_string(),
+                    review_flags: vec![],
+                    locator_json: u.locator_json.clone(),
+                })
+            })
+        })
+        .collect();
+
+    // 篡改第 2 个源文件的 text，验证写回拒绝错位覆盖且不写出任何输出文件
+    fs::write(
+        src_dir.join("02.jsonl"),
+        "{\"scope\":\"s1\",\"group_id\":\"g2\",\"kind\":\"dialogue\",\"units\":[{\"unit_id\":\"u2\",\"role\":\"body\",\"text\":\"改変されたセリフ\"}]}\n",
+    )
+    .unwrap();
+
+    let out_dir = tmp.path().join("jsonl_mismatch_out");
+    let err = adapter
+        .write_back(WriteBackInput {
+            source_root: &src_dir,
+            target_root: &out_dir,
+            engine_flavor: None,
+            units: &resolved,
+            adapter_config_json: "{}",
+        })
+        .unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+    assert_eq!(err.error_code(), "write_back_source_mismatch");
+    assert!(!out_dir.exists());
+}

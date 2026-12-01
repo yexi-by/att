@@ -75,6 +75,7 @@ impl FormatAdapter for JsonlAdapter {
         Ok(ExtractOutput {
             scopes,
             adapter_config_json: "{}".to_string(),
+            warnings: Vec::new(),
         })
     }
 
@@ -83,7 +84,6 @@ impl FormatAdapter for JsonlAdapter {
             validate_isolated_target_root(input.source_root, input.target_root, false)?;
 
         let files = load_and_validate_jsonl_sources(input.source_root)?;
-        fs::create_dir_all(&resolved_target)?;
 
         let mut unit_lookup: HashMap<(&str, usize, &str, &str), &ResolvedUnit> =
             HashMap::with_capacity(input.units.len());
@@ -135,10 +135,9 @@ impl FormatAdapter for JsonlAdapter {
             unit_lookup.insert((file, line, group_id, unit_id), u);
         }
 
-        let mut files_written = 0usize;
         let mut units_written = 0usize;
         let mut units_fallback_source = 0usize;
-        let mut written_files: Vec<(PathBuf, usize)> = Vec::with_capacity(files.len());
+        let mut pending_outputs: Vec<(PathBuf, String, usize)> = Vec::with_capacity(files.len());
 
         for src_file in &files {
             let raw_bytes = fs::read(&src_file.abs_path)?;
@@ -199,6 +198,19 @@ impl FormatAdapter for JsonlAdapter {
                             )
                         })?
                         .to_string();
+                    let current_text =
+                        unit_obj
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| {
+                                AttError::validation(
+                                    "invalid_jsonl",
+                                    format!(
+                                        "{}:{line_num}: unit `{unit_id_str}` missing string `text`",
+                                        src_file.rel_path
+                                    ),
+                                )
+                            })?;
 
                     let resolved = unit_lookup
                         .get(&(
@@ -217,6 +229,16 @@ impl FormatAdapter for JsonlAdapter {
                                 ),
                             )
                         })?;
+
+                    if current_text != resolved.source_text {
+                        return Err(AttError::validation(
+                            "write_back_source_mismatch",
+                            format!(
+                                "source text mismatch at {}:{line_num} (group `{group_id}`, unit `{unit_id_str}`): source file changed since `att extract`; re-run `att extract`",
+                                src_file.rel_path
+                            ),
+                        ));
+                    }
 
                     if !matches!(
                         resolved.status,
@@ -253,9 +275,16 @@ impl FormatAdapter for JsonlAdapter {
             }
 
             let dst_path = resolved_target.join(&src_file.rel_path);
+            pending_outputs.push((dst_path, out_buf, lines.len()));
+        }
+
+        fs::create_dir_all(&resolved_target)?;
+        let mut files_written = 0usize;
+        let mut written_files: Vec<(PathBuf, usize)> = Vec::with_capacity(pending_outputs.len());
+        for (dst_path, out_buf, line_count) in pending_outputs {
             atomic_write_bytes(&dst_path, out_buf.as_bytes())?;
             files_written += 1;
-            written_files.push((dst_path, lines.len()));
+            written_files.push((dst_path, line_count));
         }
 
         verify_jsonl_roundtrip(&written_files)?;
@@ -266,6 +295,7 @@ impl FormatAdapter for JsonlAdapter {
             files_copied: 0,
             units_fallback_source,
             roundtrip_verified: true,
+            warnings: Vec::new(),
         })
     }
 }

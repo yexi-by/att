@@ -228,10 +228,209 @@ async fn dispatch_command(cli: &Cli) -> AttResult<CommandOutput> {
 }
 
 pub fn mark_cancelled_runs(db_path: &std::path::Path) {
+    let active_run_ids = crate::db::take_active_runs(db_path);
+    if active_run_ids.is_empty() {
+        return;
+    }
     if db_path.is_file()
         && let Ok(mut db) = Database::open_existing(db_path)
     {
-        let _ = db.cancel_open_runs(None);
+        for run_id in active_run_ids {
+            let _ = db.cancel_run(run_id);
+        }
+    }
+}
+
+pub fn mark_cancelled_run(db_path: &std::path::Path, run_id: i64) {
+    if db_path.is_file()
+        && let Ok(mut db) = Database::open_existing(db_path)
+    {
+        let _ = db.cancel_run(run_id);
+    }
+}
+
+pub fn default_tracing_filter(quiet: bool, verbose: u8, command: &Commands) -> &'static str {
+    if quiet {
+        return "error";
+    }
+    let is_long_running = matches!(command, Commands::Translate(_) | Commands::Mine(_));
+    match verbose {
+        0 if is_long_running => "att=info,warn",
+        0 => "warn",
+        1 => "info",
+        2 => "debug",
+        _ => "trace",
+    }
+}
+
+const MAX_HUMAN_WARNING_LINES: usize = 20;
+const MAX_HUMAN_DETAIL_ITEMS: usize = 20;
+const MAX_HUMAN_DETAIL_JSON_LINES: usize = 40;
+
+pub fn format_human_warning_line(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('[')
+        && let Some((code, msg)) = rest.split_once(']')
+    {
+        let code = code.trim();
+        let msg = msg.trim_start_matches([':', ' ']);
+        if is_warning_code(code) {
+            return format!("warning [{code}]: {msg}");
+        }
+    }
+    if let Some((code, msg)) = trimmed.split_once(':') {
+        let code = code.trim();
+        let msg = msg.trim();
+        if is_warning_code(code) {
+            return format!("warning [{code}]: {msg}");
+        }
+    }
+    format!("warning: {trimmed}")
+}
+
+fn is_warning_code(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+pub fn format_human_warnings(warnings: &[String]) -> Vec<String> {
+    if warnings.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = Vec::with_capacity(warnings.len().min(MAX_HUMAN_WARNING_LINES) + 2);
+    lines.push(format!("warnings ({} total):", warnings.len()));
+    for raw in warnings.iter().take(MAX_HUMAN_WARNING_LINES) {
+        lines.push(format_human_warning_line(raw));
+    }
+    if warnings.len() > MAX_HUMAN_WARNING_LINES {
+        lines.push(format!(
+            "... {} more warning(s) omitted ({} total); re-run with `--json` to inspect all warnings",
+            warnings.len() - MAX_HUMAN_WARNING_LINES,
+            warnings.len()
+        ));
+    }
+    lines
+}
+
+pub fn format_human_error_details(details: &Value) -> Vec<String> {
+    if details.is_null() {
+        return Vec::new();
+    }
+    if let Some(obj) = details.as_object() {
+        if obj.is_empty() {
+            return Vec::new();
+        }
+
+        if let Some(conflicts) = obj.get("conflicts").and_then(Value::as_array) {
+            let mut lines = vec![format!("details ({} conflict(s)):", conflicts.len())];
+            for item in conflicts.iter().take(MAX_HUMAN_DETAIL_ITEMS) {
+                let uid = item
+                    .get("unit_id")
+                    .and_then(Value::as_i64)
+                    .map_or_else(|| "?".to_string(), |v| v.to_string());
+                let reason = item
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                let mut parts = Vec::new();
+                if let Some(msg) = item.get("message").and_then(Value::as_str) {
+                    parts.push(msg.to_string());
+                }
+                if let (Some(exp), Some(act)) = (
+                    item.get("expected_source_hash").and_then(Value::as_str),
+                    item.get("actual_source_hash").and_then(Value::as_str),
+                ) {
+                    parts.push(format!("expected={exp}, actual={act}"));
+                }
+                if parts.is_empty() {
+                    lines.push(format!("  - unit_id={uid} [{reason}]"));
+                } else {
+                    lines.push(format!(
+                        "  - unit_id={uid} [{reason}]: {}",
+                        parts.join("; ")
+                    ));
+                }
+            }
+            if conflicts.len() > MAX_HUMAN_DETAIL_ITEMS {
+                lines.push(format!(
+                    "  ... {} more conflict(s) omitted ({} total); re-run with `--json` to inspect all",
+                    conflicts.len() - MAX_HUMAN_DETAIL_ITEMS,
+                    conflicts.len()
+                ));
+            }
+            return lines;
+        }
+
+        if let Some(violations) = obj.get("violations").and_then(Value::as_array) {
+            let mut lines = vec![format!("details ({} violation(s)):", violations.len())];
+            for item in violations.iter().take(MAX_HUMAN_DETAIL_ITEMS) {
+                let uid = item
+                    .get("unit_id")
+                    .and_then(Value::as_i64)
+                    .map_or_else(|| "?".to_string(), |v| v.to_string());
+                let stage = item
+                    .get("stage")
+                    .and_then(Value::as_str)
+                    .unwrap_or("write_back");
+                let reason = item
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("validation_error");
+                let scope_key = item.get("scope_key").and_then(Value::as_str).unwrap_or("");
+                let group_key = item.get("group_key").and_then(Value::as_str).unwrap_or("");
+                let unit_key = item.get("unit_key").and_then(Value::as_str).unwrap_or("");
+                let msg = item
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("validation failed");
+                lines.push(format!(
+                    "  - unit_id={uid} [{stage}/{reason}] ({scope_key}:{group_key}:{unit_key}): {msg}"
+                ));
+            }
+            if violations.len() > MAX_HUMAN_DETAIL_ITEMS {
+                lines.push(format!(
+                    "  ... {} more violation(s) omitted ({} total); re-run with `--json` to inspect all",
+                    violations.len() - MAX_HUMAN_DETAIL_ITEMS,
+                    violations.len()
+                ));
+            }
+            return lines;
+        }
+
+        if obj.contains_key("status") && obj.contains_key("body_excerpt") {
+            let mut lines = vec!["details:".to_string()];
+            if let Some(status) = obj.get("status") {
+                lines.push(format!("  http_status: {status}"));
+            }
+            if let Some(attempts) = obj.get("attempts") {
+                lines.push(format!("  attempts: {attempts}"));
+            }
+            if let Some(excerpt) = obj.get("body_excerpt").and_then(Value::as_str)
+                && !excerpt.is_empty()
+            {
+                lines.push(format!("  body_excerpt: {excerpt}"));
+            }
+            return lines;
+        }
+    }
+
+    match serde_json::to_string_pretty(details) {
+        Ok(pretty) => {
+            let all_lines: Vec<&str> = pretty.lines().collect();
+            let mut out = vec!["details:".to_string()];
+            for line in all_lines.iter().take(MAX_HUMAN_DETAIL_JSON_LINES) {
+                out.push(format!("  {line}"));
+            }
+            if all_lines.len() > MAX_HUMAN_DETAIL_JSON_LINES {
+                out.push(format!(
+                    "  ... ({} more lines omitted; re-run with `--json` for full details)",
+                    all_lines.len() - MAX_HUMAN_DETAIL_JSON_LINES
+                ));
+            }
+            out
+        }
+        Err(_) => vec![format!("details: {details}")],
     }
 }
 
@@ -243,5 +442,123 @@ pub fn error_data_for_command(command: &str, err: &AttError) -> Value {
         })
     } else {
         json!({})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_tracing_filter_enables_info_for_long_running_commands_only() {
+        let translate_cli =
+            parse_from_args(["att", "translate", "--scope", "rpgm:data/Map001.json"]).unwrap();
+        let Commands::Translate(ref tr_args) = translate_cli.command else {
+            panic!("expected Translate command");
+        };
+        assert_eq!(tr_args.scope.as_deref(), Some("rpgm:data/Map001.json"));
+        let mine_cli = parse_from_args(["att", "mine"]).unwrap();
+        let status_cli = parse_from_args(["att", "status"]).unwrap();
+        let query_cli = parse_from_args(["att", "query"]).unwrap();
+
+        assert_eq!(
+            default_tracing_filter(false, 0, &translate_cli.command),
+            "att=info,warn"
+        );
+        assert_eq!(
+            default_tracing_filter(false, 0, &mine_cli.command),
+            "att=info,warn"
+        );
+        assert_eq!(
+            default_tracing_filter(false, 0, &status_cli.command),
+            "warn"
+        );
+        assert_eq!(default_tracing_filter(false, 0, &query_cli.command), "warn");
+        assert_eq!(
+            default_tracing_filter(true, 0, &translate_cli.command),
+            "error"
+        );
+        assert_eq!(default_tracing_filter(true, 2, &mine_cli.command), "error");
+        assert_eq!(
+            default_tracing_filter(false, 1, &status_cli.command),
+            "info"
+        );
+        assert_eq!(
+            default_tracing_filter(false, 2, &status_cli.command),
+            "debug"
+        );
+        assert_eq!(
+            default_tracing_filter(false, 3, &status_cli.command),
+            "trace"
+        );
+    }
+
+    #[test]
+    fn format_human_warnings_caps_at_twenty_and_normalizes_codes() {
+        let mut warnings = vec![
+            "layout_overflow: unit 1 exceeded width".to_string(),
+            "[rule_zero_match] extract rule #2 matched 0 times".to_string(),
+            "plain warning text".to_string(),
+        ];
+        let short = format_human_warnings(&warnings);
+        assert_eq!(short[0], "warnings (3 total):");
+        assert_eq!(short[1], "warning [layout_overflow]: unit 1 exceeded width");
+        assert_eq!(
+            short[2],
+            "warning [rule_zero_match]: extract rule #2 matched 0 times"
+        );
+        assert_eq!(short[3], "warning: plain warning text");
+
+        for i in 0..22 {
+            warnings.push(format!("code_{i}: msg {i}"));
+        }
+        let long = format_human_warnings(&warnings);
+        assert_eq!(long.len(), 22); // header + 20 lines + summary
+        assert!(
+            long.last()
+                .unwrap()
+                .contains("5 more warning(s) omitted (25 total)")
+        );
+        assert!(long.last().unwrap().contains("--json"));
+    }
+
+    #[test]
+    fn format_human_error_details_renders_conflicts_violations_and_http_errors() {
+        let conflict_lines = format_human_error_details(&json!({
+            "conflicts": [{
+                "unit_id": 7,
+                "reason": "source_hash_mismatch",
+                "expected_source_hash": "aaaa",
+                "actual_source_hash": "bbbb"
+            }]
+        }));
+        assert!(conflict_lines[0].contains("1 conflict(s)"));
+        assert!(conflict_lines[1].contains("unit_id=7 [source_hash_mismatch]"));
+        assert!(conflict_lines[1].contains("expected=aaaa, actual=bbbb"));
+
+        let http_lines = format_human_error_details(&json!({
+            "status": 429,
+            "attempts": 6,
+            "body_excerpt": "{\"error\":\"rate_limited\"}"
+        }));
+        assert!(http_lines.iter().any(|l| l.contains("http_status: 429")));
+        assert!(http_lines.iter().any(|l| l.contains("attempts: 6")));
+        assert!(http_lines.iter().any(|l| l.contains("rate_limited")));
+
+        let violation_lines = format_human_error_details(&json!({
+            "stage": "pre_layout",
+            "violation_count": 1,
+            "violations": [{
+                "unit_id": 12,
+                "stage": "pre_layout",
+                "scope_key": "rpgm:data/Map001.json",
+                "group_key": "g0",
+                "unit_key": "body",
+                "reason": "protected_span_mismatch",
+                "message": "missing \\V[1]"
+            }]
+        }));
+        assert!(violation_lines[0].contains("1 violation(s)"));
+        assert!(violation_lines[1].contains("unit_id=12 [pre_layout/protected_span_mismatch]"));
     }
 }

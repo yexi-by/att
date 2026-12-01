@@ -166,6 +166,10 @@ pub struct LlmProfileConfig {
     pub structured_outputs: StructuredOutputsMode,
     #[serde(default)]
     pub reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default = "default_true")]
+    pub stream: bool,
+    #[serde(default = "default_true")]
+    pub send_prompt_cache_key: bool,
     #[serde(default = "default_max_concurrent")]
     pub max_concurrent_requests: usize,
     #[serde(default = "default_rpm_limit")]
@@ -174,6 +178,10 @@ pub struct LlmProfileConfig {
     pub max_transport_retries: usize,
     #[serde(default = "default_request_timeout_ms")]
     pub request_timeout_ms: u64,
+    #[serde(default = "default_read_timeout_ms")]
+    pub read_timeout_ms: u64,
+    #[serde(default = "default_max_retry_after_ms")]
+    pub max_retry_after_ms: u64,
     #[serde(default)]
     pub proxy: Option<String>,
     #[serde(default)]
@@ -291,7 +299,23 @@ fn default_max_transport_retries() -> usize {
 }
 
 fn default_request_timeout_ms() -> u64 {
+    600_000
+}
+
+fn default_read_timeout_ms() -> u64 {
     120_000
+}
+
+fn default_max_retry_after_ms() -> u64 {
+    120_000
+}
+
+/// 禁止通过 `extra_headers` 覆写的受保护 HTTP 请求头。
+pub fn is_forbidden_extra_header(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "authorization" | "content-type" | "host" | "content-length"
+    )
 }
 
 impl AppConfig {
@@ -446,6 +470,22 @@ impl AppConfig {
                     format!("LLM profile `{id}` requires `request_timeout_ms > 0`"),
                 ));
             }
+            if profile.read_timeout_ms == 0 {
+                return Err(AttError::fatal(
+                    "invalid_config",
+                    format!("LLM profile `{id}` requires `read_timeout_ms > 0`"),
+                ));
+            }
+            for header_name in profile.extra_headers.keys() {
+                if is_forbidden_extra_header(header_name) {
+                    return Err(AttError::fatal(
+                        "invalid_config",
+                        format!(
+                            "LLM profile `{id}` cannot override reserved header `{header_name}` in `extra_headers`"
+                        ),
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -566,4 +606,95 @@ fn discover_default_config_path() -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn llm_profile_optional_fields_have_expected_defaults_and_overrides() {
+        let minimal = r#"
+[llm.profiles.primary]
+protocol = "chat_completions"
+url = "https://api.example.com/v1"
+api_key = "test-key"
+model = "gpt-4o-mini"
+"#;
+        let cfg: AppConfig = toml::from_str(minimal).unwrap();
+        cfg.validate().unwrap();
+        let prof = &cfg.llm.profiles["primary"];
+        assert!(prof.stream);
+        assert!(prof.send_prompt_cache_key);
+        assert_eq!(prof.request_timeout_ms, 600_000);
+        assert_eq!(prof.read_timeout_ms, 120_000);
+        assert_eq!(prof.max_retry_after_ms, 120_000);
+
+        let custom = r#"
+[llm.profiles.primary]
+protocol = "responses"
+url = "https://api.example.com/v1"
+api_key = "test-key"
+model = "gpt-4o-mini"
+stream = false
+send_prompt_cache_key = false
+request_timeout_ms = 300000
+read_timeout_ms = 45000
+max_retry_after_ms = 30000
+"#;
+        let cfg2: AppConfig = toml::from_str(custom).unwrap();
+        cfg2.validate().unwrap();
+        let prof2 = &cfg2.llm.profiles["primary"];
+        assert!(!prof2.stream);
+        assert!(!prof2.send_prompt_cache_key);
+        assert_eq!(prof2.request_timeout_ms, 300_000);
+        assert_eq!(prof2.read_timeout_ms, 45_000);
+        assert_eq!(prof2.max_retry_after_ms, 30_000);
+    }
+
+    #[test]
+    fn example_toml_parses_and_validates() {
+        let raw = include_str!("../../att.example.toml");
+        let cfg: AppConfig = toml::from_str(raw).unwrap();
+        cfg.validate().unwrap();
+        let prof = &cfg.llm.profiles["primary"];
+        assert!(prof.stream);
+        assert!(prof.send_prompt_cache_key);
+        assert_eq!(prof.request_timeout_ms, 600_000);
+        assert_eq!(prof.read_timeout_ms, 120_000);
+        assert_eq!(prof.max_retry_after_ms, 120_000);
+    }
+
+    #[test]
+    fn rejects_zero_read_timeout_and_forbidden_extra_headers() {
+        let zero_read = r#"
+[llm.profiles.primary]
+protocol = "chat_completions"
+url = "https://api.example.com/v1"
+api_key = "test-key"
+model = "gpt-4o-mini"
+read_timeout_ms = 0
+"#;
+        let cfg: AppConfig = toml::from_str(zero_read).unwrap();
+        let err = cfg.validate().unwrap_err();
+        assert_eq!(err.error_code(), "invalid_config");
+
+        for forbidden in ["Authorization", "content-type", "HOST", "Content-Length"] {
+            let raw = format!(
+                r#"
+[llm.profiles.primary]
+protocol = "chat_completions"
+url = "https://api.example.com/v1"
+api_key = "test-key"
+model = "gpt-4o-mini"
+
+[llm.profiles.primary.extra_headers]
+"{forbidden}" = "override"
+"#
+            );
+            let cfg: AppConfig = toml::from_str(&raw).unwrap();
+            let err = cfg.validate().unwrap_err();
+            assert_eq!(err.error_code(), "invalid_config", "header={forbidden}");
+        }
+    }
 }

@@ -11,6 +11,7 @@ use crate::error::AttResult;
 use crate::ir::{ProtectedSpan, ResolvedUnit, UnitStatus};
 
 use protected::is_rpgm_unit;
+use rules::is_layout_prohibited_unit;
 pub use rules::{LayoutDefaults, LayoutRule, LayoutRules};
 pub use symbol_repair::repair_symbols;
 pub use text_layout::{LayoutOutcome, layout_text};
@@ -79,7 +80,9 @@ pub fn apply_write_back_layout_with_spans(
         let spans: &[ProtectedSpan] = spans_by_unit
             .and_then(|map| map.get(&unit.resolved.unit_id))
             .map_or(&[], Vec::as_slice);
-        let is_rpgm = is_rpgm_unit(&unit.resolved);
+        // 传入可信的 `Some(spans_by_unit)` 时完全信任 `extract` 阶段按 ConsumerProfile + EngineFlavor
+        // 落库的受保护片段，绝不盲扫未声明的反斜杠控制码；仅在调用方传入 `None` 兼容旧接口时回退内置扫描。
+        let fallback_rpgm_scan = spans_by_unit.is_none() && is_rpgm_unit(&unit.resolved);
 
         // `symbol_repair` 仅作用于 `UnitStatus::Translated`（绝不修改 `Patched`）。
         if unit.resolved.status == UnitStatus::Translated {
@@ -96,9 +99,15 @@ pub fn apply_write_back_layout_with_spans(
                     &unit.resolved.source_text,
                     &unit.output_text,
                     spans,
-                    is_rpgm,
+                    fallback_rpgm_scan,
                 );
             }
+        }
+
+        // 无论是否命中 `LayoutRule`，禁止排版的角色与局部/嵌套 `rpgm_rule` 槽位均跳过 `layout_text`，
+        // 防止默认路径意外插入 `U+3000` 续行缩进。
+        if is_layout_prohibited_unit(&unit.resolved) {
+            continue;
         }
 
         let effective_indent = if options.force_disable_continuation_indent {
@@ -114,7 +123,7 @@ pub fn apply_write_back_layout_with_spans(
         let outcome = layout_text(
             &unit.output_text,
             spans,
-            is_rpgm,
+            fallback_rpgm_scan,
             max_fullwidth_chars,
             effective_indent,
         );

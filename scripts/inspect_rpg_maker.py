@@ -11,7 +11,7 @@ import sys
 import tempfile
 from collections import Counter
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, NoReturn, cast
 
@@ -42,8 +42,33 @@ _STANDARD_DB_FILES: frozenset[str] = frozenset(
     }
 )
 _MAP_FILE_RE = re.compile(r"^Map\d{3,}\.json$")
-_PLUGINS_ASSIGN_RE = re.compile(r"\b(?:var|let|const)\s+\$plugins\s*=\s*(\[[\s\S]*\])\s*;?")
 _CONTROL_CODE_ONLY_RE = re.compile(r"^(?:\s|\\[A-Za-z!.$|^><{}\\]+(?:\[[^\]]*\])?)+$")
+_BUILTIN_BRACKET_CMDS_MV: frozenset[str] = frozenset({"V", "N", "P", "C", "I"})
+_BUILTIN_BRACKET_CMDS_MZ: frozenset[str] = _BUILTIN_BRACKET_CMDS_MV | frozenset({"PX", "PY", "FS"})
+_WRAPPER_ANGLE_CMDS: frozenset[str] = frozenset(
+    {"N", "N1", "N2", "N3", "NC", "NL", "NR", "NAME", "TITLE", "W", "RUBY"}
+)
+_URL_SCHEME_TAGS: frozenset[str] = frozenset({"http", "https", "ftp", "mailto", "file"})
+_PLACEHOLDER_TOKEN_RE = re.compile(
+    r"(?P<escaped_bs>\\\\)"
+    r"|\\(?P<bb_cmd>[A-Za-z_][A-Za-z0-9_]*)\[(?P<bb_arg>[^\]\r\n]{0,120})\]"
+    r"|\\(?P<ba_cmd>[A-Za-z_][A-Za-z0-9_]*)<(?P<ba_arg>[^>\r\n]{0,120})>"
+    r"|<(?P<pt_tag>[A-Za-z][A-Za-z0-9_-]{0,24})(?:=[^>\r\n]{0,60})?>(?P<pt_body>[^<\r\n]{1,120})</(?P=pt_tag)>"
+    r"|<(?P<at_tag>[A-Za-z_][A-Za-z0-9_-]{0,32}):(?P<at_arg>[^>\r\n]{1,120})>"
+    r"|\{\{(?P<db_inner>[^{}\r\n]{1,80})\}\}"
+    r"|\$\{(?P<dl_inner>[^{}\r\n]{1,80})\}"
+    r"|%(?P<pv_name>[A-Za-z_][A-Za-z0-9_]{0,40})%"
+)
+_STANDARD_DB_TEXT_FIELDS: dict[str, tuple[str, ...]] = {
+    "Actors.json": ("name", "nickname", "profile"),
+    "Classes.json": ("name",),
+    "Skills.json": ("name", "description", "message1", "message2"),
+    "Items.json": ("name", "description"),
+    "Weapons.json": ("name", "description"),
+    "Armors.json": ("name", "description"),
+    "Enemies.json": ("name",),
+    "States.json": ("name", "message1", "message2", "message3", "message4"),
+}
 _CJK_OR_KANA_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uac00-\ud7af]")
 _LATIN_WORDS_RE = re.compile(r"[A-Za-z]{2,}\s+[A-Za-z]{2,}")
 _ASSET_OR_IDENT_RE = re.compile(
@@ -226,6 +251,215 @@ class _PathBucket:
             self.sample = _truncate_sample(text)
 
 
+@dataclass(slots=True)
+class _PlaceholderBucket:
+    family: str
+    token_shape: str
+    suggested_kind: Literal["opaque", "wrapper"]
+    suggested_pattern: str
+    count: int = 0
+    samples: list[str] = field(default_factory=list)
+    sources: set[str] = field(default_factory=set)
+
+    def record(self, token: str, *, source: str) -> None:
+        self.count += 1
+        self.sources.add(source)
+        compact = _truncate_sample(token, limit=64)
+        if compact and compact not in self.samples and len(self.samples) < 5:
+            self.samples.append(compact)
+
+
+def _scan_text_for_placeholders(
+    text: str,
+    *,
+    source: str,
+    flavor: EngineFlavor,
+    buckets: dict[tuple[str, str], _PlaceholderBucket],
+) -> None:
+    if not text:
+        return
+    builtin_bracket_cmds = _BUILTIN_BRACKET_CMDS_MZ if flavor == "mz" else _BUILTIN_BRACKET_CMDS_MV
+
+    for match in _PLACEHOLDER_TOKEN_RE.finditer(text):
+        if match.group("escaped_bs") is not None:
+            continue
+
+        token = match.group(0)
+        family: str
+        shape: str
+        kind: Literal["opaque", "wrapper"]
+        pattern: str
+
+        bb_cmd = match.group("bb_cmd")
+        if bb_cmd is not None:
+            bb_arg = match.group("bb_arg") or ""
+            cmd_upper = bb_cmd.upper()
+            if cmd_upper in builtin_bracket_cmds and bb_arg.isdigit():
+                continue
+            family = "backslash_bracket"
+            shape = f"\\{cmd_upper}[...]"
+            kind = "opaque"
+            pattern = rf"(?i)\\{re.escape(cmd_upper)}\[[^\]]*\]"
+        elif (ba_cmd := match.group("ba_cmd")) is not None:
+            cmd_upper = ba_cmd.upper()
+            family = "backslash_angle"
+            shape = f"\\{cmd_upper}<...>"
+            if cmd_upper in _WRAPPER_ANGLE_CMDS:
+                kind = "wrapper"
+                pattern = rf"(?i)\\{re.escape(cmd_upper)}<(?<text>[^>]*)>"
+            else:
+                kind = "opaque"
+                pattern = rf"(?i)\\{re.escape(cmd_upper)}<[^>]*>"
+        elif (pt_tag := match.group("pt_tag")) is not None:
+            tag_lower = pt_tag.lower()
+            family = "paired_angle_tag"
+            shape = f"<{tag_lower}>...</{tag_lower}>"
+            kind = "wrapper"
+            pattern = rf"(?i)<{re.escape(tag_lower)}(?:=[^>]*)?>(?<text>[^<]*)</{re.escape(tag_lower)}>"
+        elif (at_tag := match.group("at_tag")) is not None:
+            tag_lower = at_tag.lower()
+            if tag_lower in _URL_SCHEME_TAGS:
+                continue
+            family = "angle_tag"
+            shape = f"<{tag_lower}:...>"
+            kind = "opaque"
+            pattern = rf"(?i)<{re.escape(tag_lower)}:[^>]+>"
+        elif match.group("db_inner") is not None:
+            family = "double_brace"
+            shape = "{{...}}"
+            kind = "opaque"
+            pattern = r"\{\{[^{}]+\}\}"
+        elif match.group("dl_inner") is not None:
+            family = "dollar_brace"
+            shape = "${...}"
+            kind = "opaque"
+            pattern = r"\$\{[^{}]+\}"
+        elif match.group("pv_name") is not None:
+            family = "percent_var"
+            shape = "%VAR%"
+            kind = "opaque"
+            pattern = r"%[A-Za-z_][A-Za-z0-9_]*%"
+        else:
+            continue
+
+        key = (family, shape)
+        bucket = buckets.get(key)
+        if bucket is None:
+            bucket = _PlaceholderBucket(
+                family=family,
+                token_shape=shape,
+                suggested_kind=kind,
+                suggested_pattern=pattern,
+            )
+            buckets[key] = bucket
+        bucket.record(token, source=source)
+
+
+def _format_toml_pattern_literal(pattern: str) -> str:
+    if "'" not in pattern and "\n" not in pattern and "\r" not in pattern:
+        return f"'{pattern}'"
+    return _toml_quote(pattern)
+
+
+def _serialize_placeholder_candidates(
+    buckets: dict[tuple[str, str], _PlaceholderBucket],
+) -> list[JsonDict]:
+    items = sorted(buckets.values(), key=lambda b: (-b.count, b.family, b.token_shape))
+    return [
+        {
+            "family": b.family,
+            "token_shape": b.token_shape,
+            "count": b.count,
+            "sample": b.samples[0] if b.samples else "",
+            "samples": list(b.samples),
+            "sources": sorted(b.sources)[:8],
+            "suggested_kind": b.suggested_kind,
+            "suggested_pattern": b.suggested_pattern,
+            "suggested_rule_toml": f"[[rule]]\npattern = {_format_toml_pattern_literal(b.suggested_pattern)}",
+        }
+        for b in items
+    ]
+
+
+def _scan_standard_db_for_placeholders(
+    data_dir: Path,
+    *,
+    flavor: EngineFlavor,
+    placeholder_buckets: dict[tuple[str, str], _PlaceholderBucket],
+) -> None:
+    def _walk_system_strings(node: Any, source: str) -> None:
+        if isinstance(node, str):
+            _scan_text_for_placeholders(node, source=source, flavor=flavor, buckets=placeholder_buckets)
+        elif isinstance(node, list):
+            for item in cast(list[Any], node):
+                _walk_system_strings(item, source)
+        elif isinstance(node, dict):
+            for val in cast(JsonDict, node).values():
+                _walk_system_strings(val, source)
+
+    for file_name, fields in _STANDARD_DB_TEXT_FIELDS.items():
+        path = data_dir / file_name
+        if not path.is_file():
+            continue
+        try:
+            payload = _load_json_file(path)
+        except CliError:
+            continue
+        if not isinstance(payload, list):
+            continue
+        for entry in cast(list[Any], payload):
+            if not isinstance(entry, dict):
+                continue
+            entry_dict = cast(JsonDict, entry)
+            for field_name in fields:
+                val = entry_dict.get(field_name)
+                if isinstance(val, str) and val:
+                    _scan_text_for_placeholders(
+                        val,
+                        source=file_name,
+                        flavor=flavor,
+                        buckets=placeholder_buckets,
+                    )
+
+    sys_path = data_dir / "System.json"
+    if sys_path.is_file():
+        try:
+            sys_payload = _load_json_file(sys_path)
+        except CliError:
+            sys_payload = None
+        if isinstance(sys_payload, dict):
+            sys_dict = cast(JsonDict, sys_payload)
+            for key in (
+                "gameTitle",
+                "currencyUnit",
+                "elements",
+                "equipTypes",
+                "skillTypes",
+                "weaponTypes",
+                "armorTypes",
+                "terms",
+            ):
+                if key in sys_dict:
+                    _walk_system_strings(sys_dict[key], "System.json")
+
+    for map_path in sorted(data_dir.glob("Map*.json")):
+        if not _MAP_FILE_RE.match(map_path.name):
+            continue
+        try:
+            map_payload = _load_json_file(map_path)
+        except CliError:
+            continue
+        if isinstance(map_payload, dict):
+            display_name = cast(JsonDict, map_payload).get("displayName")
+            if isinstance(display_name, str) and display_name:
+                _scan_text_for_placeholders(
+                    display_name,
+                    source=map_path.name,
+                    flavor=flavor,
+                    buckets=placeholder_buckets,
+                )
+
+
 def _truncate_sample(text: str, limit: int = 80) -> str:
     compact = " ".join(text.splitlines()).strip()
     if len(compact) <= limit:
@@ -351,6 +585,9 @@ def _walk_json_for_text(
     via_decoded: bool,
     skip_technical_keys: bool,
     depth: int = 0,
+    placeholder_buckets: dict[tuple[str, str], _PlaceholderBucket] | None = None,
+    placeholder_source: str = "",
+    flavor: EngineFlavor = "mv",
 ) -> None:
     if depth > 12:
         return
@@ -367,6 +604,9 @@ def _walk_json_for_text(
                 via_decoded=via_decoded,
                 skip_technical_keys=skip_technical_keys,
                 depth=depth + 1,
+                placeholder_buckets=placeholder_buckets,
+                placeholder_source=placeholder_source,
+                flavor=flavor,
             )
     elif isinstance(node, list):
         child_path = _format_wildcard(path)
@@ -379,6 +619,9 @@ def _walk_json_for_text(
                 via_decoded=via_decoded,
                 skip_technical_keys=skip_technical_keys,
                 depth=depth + 1,
+                placeholder_buckets=placeholder_buckets,
+                placeholder_source=placeholder_source,
+                flavor=flavor,
             )
     elif isinstance(node, str):
         if allow_embedded_json:
@@ -392,14 +635,29 @@ def _walk_json_for_text(
                     via_decoded=True,
                     skip_technical_keys=skip_technical_keys,
                     depth=depth + 1,
+                    placeholder_buckets=placeholder_buckets,
+                    placeholder_source=placeholder_source,
+                    flavor=flavor,
                 )
                 return
         if path and _is_likely_natural_text(node):
             bucket = buckets.setdefault(path, _PathBucket())
             bucket.record(node, decode_json=via_decoded)
+            if placeholder_buckets is not None:
+                _scan_text_for_placeholders(
+                    node,
+                    source=placeholder_source,
+                    flavor=flavor,
+                    buckets=placeholder_buckets,
+                )
 
 
-def _scan_custom_data_files(data_dir: Path) -> list[JsonDict]:
+def _scan_custom_data_files(
+    data_dir: Path,
+    *,
+    flavor: EngineFlavor,
+    placeholder_buckets: dict[tuple[str, str], _PlaceholderBucket],
+) -> list[JsonDict]:
     results: list[JsonDict] = []
     for json_path in sorted(data_dir.glob("*.json")):
         name = json_path.name
@@ -418,6 +676,9 @@ def _scan_custom_data_files(data_dir: Path) -> list[JsonDict]:
             allow_embedded_json=True,
             via_decoded=False,
             skip_technical_keys=True,
+            placeholder_buckets=placeholder_buckets,
+            placeholder_source=name,
+            flavor=flavor,
         )
         candidates = [
             {
@@ -430,6 +691,93 @@ def _scan_custom_data_files(data_dir: Path) -> list[JsonDict]:
         ]
         results.append({"file": name, "parse_error": False, "candidates": candidates})
     return results
+
+
+def _is_js_ident_continue(ch: str) -> bool:
+    return ch.isalnum() or ch in {"_", "$"}
+
+
+def _skip_js_trivia(text: str, i: int) -> int:
+    n = len(text)
+    while i < n:
+        if text.startswith("//", i):
+            nl = text.find("\n", i)
+            if nl == -1:
+                return n
+            i = nl + 1
+        elif text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            if end == -1:
+                return n
+            i = end + 2
+        elif text[i].isspace():
+            i += 1
+        else:
+            break
+    return i
+
+
+def _skip_js_string(text: str, start: int) -> int:
+    quote = text[start]
+    i = start + 1
+    n = len(text)
+    esc = False
+    while i < n:
+        ch = text[i]
+        if esc:
+            esc = False
+        elif ch == "\\":
+            esc = True
+        elif ch == quote:
+            return i + 1
+        i += 1
+    return n
+
+
+def _find_plugins_decl_end(text: str) -> int | None:
+    """跳过 JS 注释与字符串, 定位 `var|let|const $plugins` 声明后的偏移。"""
+
+    n = len(text)
+    i = 0
+    while i < n:
+        if text.startswith("//", i):
+            nl = text.find("\n", i)
+            if nl == -1:
+                return None
+            i = nl + 1
+            continue
+        if text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            if end == -1:
+                return None
+            i = end + 2
+            continue
+        ch = text[i]
+        if ch in {'"', "'", "`"}:
+            i = _skip_js_string(text, i)
+            continue
+
+        matched_kw: str | None = None
+        for kw in ("var", "let", "const"):
+            if text.startswith(kw, i):
+                left_ok = i == 0 or not _is_js_ident_continue(text[i - 1])
+                after_kw = i + len(kw)
+                right_ok = after_kw < n and not _is_js_ident_continue(text[after_kw])
+                if left_ok and right_ok:
+                    matched_kw = kw
+                    break
+        if matched_kw is not None:
+            after_kw = i + len(matched_kw)
+            ident_pos = _skip_js_trivia(text, after_kw)
+            if text.startswith("$plugins", ident_pos):
+                after_ident = ident_pos + len("$plugins")
+                right_ident_ok = after_ident == n or not _is_js_ident_continue(text[after_ident])
+                if right_ident_ok:
+                    return after_ident
+            i = after_kw
+            continue
+        i += 1
+    return None
 
 
 def _strip_js_comments_outside_strings(source: str) -> str:
@@ -449,7 +797,7 @@ def _strip_js_comments_outside_strings(source: str) -> str:
                 in_str = None
             i += 1
             continue
-        if ch in {'"', "'"}:
+        if ch in {'"', "'", "`"}:
             in_str = ch
             out.append(ch)
             i += 1
@@ -470,7 +818,76 @@ def _strip_js_comments_outside_strings(source: str) -> str:
     return "".join(out)
 
 
-def _scan_plugins_js(js_dir: Path) -> JsonDict:
+def _extract_plugins_array_json(raw: str, *, plugins_path: Path) -> str:
+    """使用 JS 词法字符串/注释感知的括号深度匹配提取 `$plugins = [...]` 数组切片。"""
+
+    after_ident = _find_plugins_decl_end(raw)
+    if after_ident is None:
+        raise CliError(
+            EXIT_VALIDATION,
+            "invalid_plugins_js",
+            f"无法从 `{plugins_path}` 解析 `var $plugins = [...]` 数组",
+        )
+    eq_pos = _skip_js_trivia(raw, after_ident)
+    if eq_pos >= len(raw) or raw[eq_pos] != "=":
+        raise CliError(
+            EXIT_VALIDATION,
+            "invalid_plugins_js",
+            f"无法从 `{plugins_path}` 解析 `var $plugins = [...]` 数组",
+        )
+    arr_start = _skip_js_trivia(raw, eq_pos + 1)
+    if arr_start >= len(raw) or raw[arr_start] != "[":
+        raise CliError(
+            EXIT_VALIDATION,
+            "invalid_plugins_js",
+            f"无法从 `{plugins_path}` 解析 `var $plugins = [...]` 数组",
+        )
+
+    depth = 0
+    arr_end: int | None = None
+    i = arr_start
+    n = len(raw)
+    while i < n:
+        if raw.startswith("//", i):
+            nl = raw.find("\n", i)
+            if nl == -1:
+                break
+            i = nl + 1
+            continue
+        if raw.startswith("/*", i):
+            end = raw.find("*/", i + 2)
+            if end == -1:
+                break
+            i = end + 2
+            continue
+        ch = raw[i]
+        if ch in {'"', "'", "`"}:
+            i = _skip_js_string(raw, i)
+            continue
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth == 0:
+                arr_end = i
+                break
+        i += 1
+
+    if arr_end is None:
+        raise CliError(
+            EXIT_VALIDATION,
+            "invalid_plugins_js",
+            f"无法从 `{plugins_path}` 解析闭合的 `$plugins` 数组",
+        )
+    return _strip_js_comments_outside_strings(raw[arr_start : arr_end + 1])
+
+
+def _scan_plugins_js(
+    js_dir: Path,
+    *,
+    flavor: EngineFlavor,
+    placeholder_buckets: dict[tuple[str, str], _PlaceholderBucket],
+) -> JsonDict:
     plugins_path = js_dir / "plugins.js"
     if not plugins_path.is_file():
         return {
@@ -480,17 +897,18 @@ def _scan_plugins_js(js_dir: Path) -> JsonDict:
             "candidates": [],
         }
 
-    raw = plugins_path.read_text(encoding="utf-8-sig")
-    cleaned = _strip_js_comments_outside_strings(raw)
-    match = _PLUGINS_ASSIGN_RE.search(cleaned)
-    if not match:
+    try:
+        raw = plugins_path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as err:
         raise CliError(
             EXIT_VALIDATION,
-            "invalid_plugins_js",
-            f"无法从 `{plugins_path}` 解析 `var $plugins = [...]` 数组",
-        )
+            "invalid_utf8",
+            f"`{plugins_path}` 不是有效的 UTF-8 编码: {err}",
+        ) from err
+
+    array_json = _extract_plugins_array_json(raw, plugins_path=plugins_path)
     try:
-        entries = json.loads(match.group(1))
+        entries = json.loads(array_json)
     except json.JSONDecodeError as err:
         raise CliError(
             EXIT_VALIDATION,
@@ -521,6 +939,9 @@ def _scan_plugins_js(js_dir: Path) -> JsonDict:
             allow_embedded_json=True,
             via_decoded=False,
             skip_technical_keys=True,
+            placeholder_buckets=placeholder_buckets,
+            placeholder_source=f"plugins.js:{plugin_name}",
+            flavor=flavor,
         )
         for path, bucket in sorted(buckets.items(), key=lambda kv: (-kv[1].count, kv[0])):
             candidates.append(
@@ -603,7 +1024,12 @@ def _iter_event_command_lists(data_dir: Path) -> list[tuple[str, list[JsonDict]]
     return lists
 
 
-def _scan_events(data_dir: Path) -> JsonDict:
+def _scan_events(
+    data_dir: Path,
+    *,
+    flavor: EngineFlavor,
+    placeholder_buckets: dict[tuple[str, str], _PlaceholderBucket],
+) -> JsonDict:
     cmd356_counts: Counter[str] = Counter()
     cmd356_samples: dict[str, str] = {}
     cmd357_buckets: dict[tuple[str, str, str], _PathBucket] = {}
@@ -615,7 +1041,7 @@ def _scan_events(data_dir: Path) -> JsonDict:
     mv_speaker_samples: dict[str, str] = {}
     mv_speaker_regex: dict[str, str] = {name: pcre for name, _, pcre in _MV_SPEAKER_PATTERNS}
 
-    for _file_name, cmds in _iter_event_command_lists(data_dir):
+    for file_name, cmds in _iter_event_command_lists(data_dir):
         idx = 0
         total = len(cmds)
         while idx < total:
@@ -633,6 +1059,12 @@ def _scan_events(data_dir: Path) -> JsonDict:
                     head = text.split(None, 1)[0]
                     cmd356_counts[head] += 1
                     cmd356_samples.setdefault(head, _truncate_sample(text))
+                    _scan_text_for_placeholders(
+                        text,
+                        source=file_name,
+                        flavor=flavor,
+                        buckets=placeholder_buckets,
+                    )
             elif code == 357 and len(params_list) >= 4:
                 plugin_name = str(params_list[0]).strip()
                 command_name = str(params_list[1]).strip()
@@ -646,6 +1078,9 @@ def _scan_events(data_dir: Path) -> JsonDict:
                         allow_embedded_json=True,
                         via_decoded=False,
                         skip_technical_keys=True,
+                        placeholder_buckets=placeholder_buckets,
+                        placeholder_source=file_name,
+                        flavor=flavor,
                     )
                     for arg_path, bucket in local_buckets.items():
                         key = (plugin_name, command_name, arg_path)
@@ -670,21 +1105,52 @@ def _scan_events(data_dir: Path) -> JsonDict:
                         if len(script_samples) < 8:
                             script_samples.append(_truncate_sample(line))
                         break
-            elif code == 101 and idx + 1 < total:
-                next_cmd = cmds[idx + 1]
-                next_params = next_cmd.get("parameters")
-                if (
-                    next_cmd.get("code") == 401
-                    and isinstance(next_params, list)
-                    and next_params
-                    and isinstance(next_params[0], str)
-                ):
-                    first_line = next_params[0].strip()
-                    for pattern_name, regex, _pcre in _MV_SPEAKER_PATTERNS:
-                        if regex.match(first_line):
-                            mv_speaker_counts[pattern_name] += 1
-                            mv_speaker_samples.setdefault(pattern_name, _truncate_sample(first_line))
-                            break
+            elif code == 101:
+                if len(params_list) >= 5 and isinstance(params_list[4], str) and params_list[4]:
+                    _scan_text_for_placeholders(
+                        params_list[4],
+                        source=file_name,
+                        flavor=flavor,
+                        buckets=placeholder_buckets,
+                    )
+                if idx + 1 < total:
+                    next_cmd = cmds[idx + 1]
+                    next_params = next_cmd.get("parameters")
+                    if (
+                        next_cmd.get("code") == 401
+                        and isinstance(next_params, list)
+                        and next_params
+                        and isinstance(next_params[0], str)
+                    ):
+                        first_line = next_params[0].strip()
+                        for pattern_name, regex, _pcre in _MV_SPEAKER_PATTERNS:
+                            if regex.match(first_line):
+                                mv_speaker_counts[pattern_name] += 1
+                                mv_speaker_samples.setdefault(pattern_name, _truncate_sample(first_line))
+                                break
+            elif code in {401, 405} and params_list and isinstance(params_list[0], str):
+                _scan_text_for_placeholders(
+                    params_list[0],
+                    source=file_name,
+                    flavor=flavor,
+                    buckets=placeholder_buckets,
+                )
+            elif code == 102 and params_list and isinstance(params_list[0], list):
+                for choice in cast(list[Any], params_list[0]):
+                    if isinstance(choice, str) and choice:
+                        _scan_text_for_placeholders(
+                            choice,
+                            source=file_name,
+                            flavor=flavor,
+                            buckets=placeholder_buckets,
+                        )
+            elif code in {320, 324, 325} and len(params_list) >= 2 and isinstance(params_list[1], str):
+                _scan_text_for_placeholders(
+                    params_list[1],
+                    source=file_name,
+                    flavor=flavor,
+                    buckets=placeholder_buckets,
+                )
             idx += 1
 
     cmd356_list = [
@@ -816,6 +1282,20 @@ def _render_rules_seed_toml(report: JsonDict) -> str:
             )
         lines.append("")
 
+    placeholder_cands = cast(list[JsonDict], report.get("placeholder_candidates", []))
+    if placeholder_cands:
+        lines.append(
+            "# === 6. 自定义控制符/占位符候选 (请单独写入 placeholders.toml, 勿混入 extract-rules.toml) ==="
+        )
+        for cand in placeholder_cands[:30]:
+            lines.append(
+                f"# 形态 {cand['token_shape']} ({cand['family']}, 建议 {cand['suggested_kind']}, "
+                f"出现 {cand['count']} 次, 样例: {cand['sample']})"
+            )
+            lines.append("# [[rule]]")
+            lines.append(f"# pattern = {_format_toml_pattern_literal(str(cand['suggested_pattern']))}")
+            lines.append("")
+
     return "\n".join(lines)
 
 
@@ -850,9 +1330,29 @@ def inspect_rpg_maker(
     emit_rules_seed: Path | None = None,
 ) -> JsonDict:
     layout = _detect_layout(game_dir, flavor)
-    custom_data_files = _scan_custom_data_files(layout.data_dir)
-    plugins_js = _scan_plugins_js(layout.js_dir)
-    events = _scan_events(layout.data_dir)
+    placeholder_buckets: dict[tuple[str, str], _PlaceholderBucket] = {}
+
+    _scan_standard_db_for_placeholders(
+        layout.data_dir,
+        flavor=layout.flavor,
+        placeholder_buckets=placeholder_buckets,
+    )
+    custom_data_files = _scan_custom_data_files(
+        layout.data_dir,
+        flavor=layout.flavor,
+        placeholder_buckets=placeholder_buckets,
+    )
+    plugins_js = _scan_plugins_js(
+        layout.js_dir,
+        flavor=layout.flavor,
+        placeholder_buckets=placeholder_buckets,
+    )
+    events = _scan_events(
+        layout.data_dir,
+        flavor=layout.flavor,
+        placeholder_buckets=placeholder_buckets,
+    )
+    placeholder_candidates = _serialize_placeholder_candidates(placeholder_buckets)
 
     report: JsonDict = {
         "game_dir": str(layout.game_dir),
@@ -862,6 +1362,7 @@ def inspect_rpg_maker(
         "custom_data_files": custom_data_files,
         "plugins_js": plugins_js,
         "events": events,
+        "placeholder_candidates": placeholder_candidates,
         "rules_seed_path": None,
     }
 
@@ -903,6 +1404,7 @@ def _print_human_summary(report: JsonDict) -> None:
     custom_paths = sum(len(cast(list[Any], f["candidates"])) for f in custom_files)
     plugins_js = cast(JsonDict, report["plugins_js"])
     events = cast(JsonDict, report["events"])
+    placeholder_cands = cast(list[JsonDict], report.get("placeholder_candidates", []))
     print(f"RPG Maker 侦察完成 ({report['flavor']}): {report['game_dir']}")
     print(f"  自定义 data/*.json: {len(custom_files)} 个文件, {custom_paths} 条候选路径")
     print(
@@ -919,6 +1421,9 @@ def _print_human_summary(report: JsonDict) -> None:
     if mv_speakers:
         summary = ", ".join(f"{s['pattern_name']}({s['count']})" for s in mv_speakers)
         print(f"  MV 首行 401 说话人候选: {summary}")
+    if placeholder_cands:
+        preview = ", ".join(f"{c['token_shape']}({c['count']})" for c in placeholder_cands[:8])
+        print(f"  自定义控制符候选 ({len(placeholder_cands)} 类): {preview}")
     if report["rules_seed_path"]:
         print(f"  已写出规则脚手架: {report['rules_seed_path']}")
 

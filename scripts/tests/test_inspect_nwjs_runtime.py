@@ -7,6 +7,7 @@ import binascii
 import hashlib
 import http.server
 import json
+import shutil
 import signal
 import socket
 import struct
@@ -122,11 +123,18 @@ def _ws_send_frame(conn: socket.socket, opcode: int, payload: bytes, *, fin: boo
 def _mock_cdp_server(
     *,
     entry_path: Path,
-    eval_payload: dict[str, Any],
+    eval_payload: dict[str, Any] | None = None,
+    eval_sequence: list[dict[str, Any]] | None = None,
+    method_log: list[str] | None = None,
     inject_console_error: bool = False,
     png_bytes: bytes | None = None,
 ) -> Generator[int]:
     file_url = "file:///" + quote(entry_path.resolve().as_posix(), safe="/:")
+    eval_index = 0
+    eval_lock = threading.Lock()
+    default_payload = (
+        eval_payload if eval_payload is not None else (eval_sequence[-1] if eval_sequence else {})
+    )
 
     class _CdpRequestHandler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -139,7 +147,7 @@ def _mock_cdp_server(
                         {
                             "id": "page-1",
                             "type": "page",
-                            "title": str(eval_payload.get("title", "MockGame")),
+                            "title": str(default_payload.get("title", "MockGame")),
                             "url": file_url,
                             "webSocketDebuggerUrl": f"ws://127.0.0.1:{server_port}/devtools/page/page-1",
                         }
@@ -179,6 +187,7 @@ def _mock_cdp_server(
             self.end_headers()
 
         def _serve_ws(self, client: socket.socket) -> None:
+            nonlocal eval_index
             client.settimeout(5.0)
             while True:
                 try:
@@ -193,6 +202,8 @@ def _mock_cdp_server(
                 req = json.loads(payload.decode("utf-8"))
                 req_id = req["id"]
                 method = req["method"]
+                if method_log is not None:
+                    method_log.append(str(method))
 
                 if method == "Runtime.enable":
                     _ws_send_frame(client, 0x9, b"ping")
@@ -209,7 +220,14 @@ def _mock_cdp_server(
 
                 result: dict[str, Any] = {}
                 if method == "Runtime.evaluate":
-                    result = {"result": {"type": "object", "value": eval_payload}}
+                    if eval_sequence:
+                        with eval_lock:
+                            idx = min(eval_index, len(eval_sequence) - 1)
+                            eval_index += 1
+                            cur_payload = eval_sequence[idx]
+                    else:
+                        cur_payload = default_payload
+                    result = {"result": {"type": "object", "value": cur_payload}}
                 elif method == "Page.captureScreenshot":
                     raw_png = png_bytes if png_bytes is not None else _make_png_bytes()
                     result = {"data": base64.b64encode(raw_png).decode("ascii")}
@@ -645,5 +663,310 @@ def test_atomic_write_bytes_cleans_tmp_on_replace_error(tmp_path: Path) -> None:
             expected_entry=entry,
             timeout=5.0,
             screenshot_path=target,
+            settle_ms=0,
         )
     assert list(shot_dir.iterdir()) == []
+
+
+def test_settle_ms_waits_after_boot_and_reports_canvas_metrics(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    mv_dir = _create_bracketed_mv_game(tmp_path / "mv_settle")
+    entry = mv_dir / "www" / "index.html"
+    screenshot_out = tmp_path / "settled.png"
+    methods: list[str] = []
+
+    seq: list[dict[str, Any]] = [
+        {
+            "readyState": "interactive",
+            "title": "SettleGame",
+            "scene": "Scene_Boot",
+            "booted": False,
+            "fonts": [],
+            "loadedFonts": [],
+            "drawnTextSamples": [],
+            "pixelOverflows": [],
+            "graphicsErrors": [],
+            "runtimeErrors": [],
+        },
+        {
+            "readyState": "complete",
+            "title": "SettleGame",
+            "scene": "Scene_Title",
+            "booted": True,
+            "fonts": [{"family": "GameFont", "status": "loaded", "weight": "normal", "style": "normal"}],
+            "loadedFonts": [
+                {
+                    "loader": "Graphics.loadFont",
+                    "family": "GameFont",
+                    "url": "fonts/sc.otf",
+                    "status": "loaded",
+                }
+            ],
+            "drawnTextSamples": [],
+            "pixelOverflows": [],
+            "graphicsErrors": [],
+            "runtimeErrors": [],
+        },
+        {
+            "readyState": "complete",
+            "title": "SettleGame",
+            "scene": "Scene_Title",
+            "booted": True,
+            "fonts": [{"family": "GameFont", "status": "loaded", "weight": "normal", "style": "normal"}],
+            "loadedFonts": [
+                {
+                    "loader": "Graphics.loadFont",
+                    "family": "GameFont",
+                    "url": "fonts/sc.otf",
+                    "status": "loaded",
+                }
+            ],
+            "hooksInstalled": {
+                "bitmapDrawText": True,
+                "windowDrawText": True,
+                "windowDrawTextEx": True,
+                "graphicsLoadFont": True,
+                "fontManagerLoad": False,
+                "graphicsPrintError": True,
+                "graphicsPrintLoadingError": True,
+            },
+            "drawnTextSamples": [
+                {
+                    "kind": "Window_Base.drawText",
+                    "text": "开始新游戏",
+                    "scene": "Scene_Title",
+                    "context": "Window_TitleCommand",
+                    "measuredWidth": 120,
+                    "maxWidth": 200,
+                }
+            ],
+            "pixelOverflows": [
+                {
+                    "kind": "Window_Base.drawText",
+                    "text": "非常非常长的按钮文本溢出测试",
+                    "scene": "Scene_Title",
+                    "context": "Window_TitleCommand",
+                    "measuredWidth": 280,
+                    "maxWidth": 200,
+                    "overflowPx": 80,
+                }
+            ],
+            "graphicsErrors": [],
+            "viewport": {"innerWidth": 816, "innerHeight": 624, "canvasWidth": 816, "canvasHeight": 624},
+            "runtimeErrors": [],
+        },
+    ]
+
+    started = time.monotonic()
+    with _mock_cdp_server(entry_path=entry, eval_sequence=seq, method_log=methods) as port:
+        data, exit_code = inw.run_cdp_inspection(
+            port=port,
+            expected_game_root=mv_dir,
+            expected_entry=entry,
+            timeout=5.0,
+            screenshot_path=screenshot_out,
+            settle_ms=180,
+        )
+    elapsed = time.monotonic() - started
+
+    assert exit_code == 0
+    assert elapsed >= 0.16
+    assert data["settle_ms"] == 180
+    assert data["loaded_fonts"][0]["loader"] == "Graphics.loadFont"
+    assert len(data["drawn_text_samples"]) == 1
+    assert len(data["pixel_overflows"]) == 1
+    assert data["pixel_overflows"][0]["overflowPx"] == 80
+    assert data["graphics_errors"] == []
+    assert screenshot_out.is_file()
+    # 离开 Scene_Boot 后必须再执行一次 Runtime.evaluate 采样, 然后才调用 Page.captureScreenshot
+    eval_positions = [idx for idx, m in enumerate(methods) if m == "Runtime.evaluate"]
+    shot_pos = methods.index("Page.captureScreenshot")
+    assert len(eval_positions) == 3
+    assert eval_positions[-1] < shot_pos
+
+    # 校验负 --settle-ms 参数被拒绝 -> 退出码 2
+    bad_code = inw.main(["inspect", "--game-dir", str(mv_dir), "--settle-ms", "-5", "--json"])
+    bad_payload = json.loads(capsys.readouterr().out)
+    assert bad_code == 2
+    assert bad_payload["error"]["code"] == "invalid_settle_ms"
+
+
+def test_graphics_errors_cause_failure_exit_code(tmp_path: Path) -> None:
+    mv_dir = _create_bracketed_mv_game(tmp_path / "mv_gfx_err")
+    entry = mv_dir / "www" / "index.html"
+    snap: dict[str, Any] = {
+        "readyState": "complete",
+        "title": "GfxErr",
+        "scene": "Scene_Title",
+        "booted": True,
+        "fonts": [],
+        "loadedFonts": [],
+        "drawnTextSamples": [],
+        "pixelOverflows": [],
+        "graphicsErrors": [
+            {
+                "source": "Graphics.printLoadingError",
+                "url": "img/system/IconSet.png",
+                "message": "Failed to load img/system/IconSet.png",
+            }
+        ],
+        "runtimeErrors": [],
+    }
+    with _mock_cdp_server(entry_path=entry, eval_payload=snap) as port:
+        data, exit_code = inw.run_cdp_inspection(
+            port=port,
+            expected_game_root=mv_dir,
+            expected_entry=entry,
+            timeout=5.0,
+            screenshot_path=None,
+            settle_ms=0,
+        )
+    assert exit_code == 1
+    assert len(data["graphics_errors"]) == 1
+    assert "IconSet.png" in data["graphics_errors"][0]["message"]
+
+
+def test_observer_js_canvas_hooks_and_pixel_overflow_behavior() -> None:
+    # 静态确认核心 Hook 点存在且不再输出 HTML scrollWidth 溢出假指标
+    js_src = inw.OBSERVER_JS
+    for expected_hook in (
+        "Bitmap.prototype",
+        "Window_Base.prototype",
+        "drawTextEx",
+        "Graphics",
+        "loadFont",
+        "FontManager",
+        "printError",
+        "printLoadingError",
+        "measureTextWidth",
+        "pixelOverflows",
+        "drawnTextSamples",
+        "loadedFonts",
+        "graphicsErrors",
+    ):
+        assert expected_hook in js_src
+    assert "scrollWidth" not in js_src
+    assert "overflowX" not in js_src
+
+    node_exe = shutil.which("node")
+    if node_exe is None:
+        pytest.skip("本机未安装 node, 跳过 _OBSERVER_JS 实时沙箱执行验证")
+
+    harness = r"""
+const intervals = [];
+const listeners = {};
+const docFonts = [
+  { family: '"GameFont"', status: "loaded", weight: "normal", style: "normal" },
+  { family: "rmmz-mainfont", status: "loaded", weight: "normal", style: "normal" },
+];
+docFonts.check = () => true;
+
+global.document = {
+  readyState: "loading",
+  title: "HookTestGame",
+  fonts: docFonts,
+  getElementById: () => null,
+  querySelector: (sel) => (sel === "canvas" ? { width: 816, height: 624 } : null),
+};
+global.window = {
+  innerWidth: 816,
+  innerHeight: 624,
+  devicePixelRatio: 1,
+  addEventListener: (ev, fn) => { listeners[ev] = fn; },
+  setInterval: (fn, _ms) => { intervals.push(fn); return intervals.length; },
+  clearInterval: () => {},
+  Graphics: {
+    loadFont(name, url) { return [name, url]; },
+    printError(name, message) { return [name, message]; },
+    printLoadingError(url) { return url; },
+  },
+  FontManager: {
+    load(family, filename) { return [family, filename]; },
+  },
+  Bitmap: function Bitmap(w, h) {
+    this.width = w;
+    this.height = h;
+    this.fontFace = "GameFont";
+    this.fontSize = 24;
+  },
+  SceneManager: {
+    _scene: { constructor: { name: "Scene_Title" } },
+  },
+};
+window.Bitmap.prototype.measureTextWidth = function(text) { return String(text).length * 20; };
+window.Bitmap.prototype.drawText = function() { return "bitmap-ok"; };
+
+const observerFn = new Function("return " + process.env.ATT_OBSERVER_JS);
+const snap1 = observerFn();
+
+// 模拟延迟加载 Window_Base, 验证轮询挂载生效
+window.Window_Base = function Window_Base(cw) {
+  this._cw = cw;
+  this.contents = new window.Bitmap(cw, 200);
+};
+window.Window_Base.prototype.contentsWidth = function() { return this._cw; };
+window.Window_Base.prototype.textWidth = function(text) { return String(text).length * 20; };
+window.Window_Base.prototype.drawText = function() { return "win-ok"; };
+window.Window_Base.prototype.drawTextEx = function() { return 42; };
+document.readyState = "complete";
+for (const tick of intervals) tick();
+
+// 触发各类只读 Hook
+window.Graphics.loadFont("GameFont", "fonts/sc.otf");
+window.FontManager.load("rmmz-mainfont", "sc.otf");
+const bmp = new window.Bitmap(300, 64);
+bmp.drawText("短字", 0, 0, 200);
+bmp.drawText("短字", 0, 0, 200); // 重复绘制应去重
+bmp.drawText("超长标题超出上限宽度", 0, 0, 80); // 10*20=200 > 80 -> overflow 120
+
+const win = new window.Window_Base(120);
+win.drawText("状态栏文字超长", 0, 0, 80); // 7*20=140 > 80 -> overflow 60
+win.drawTextEx("正常行\n第二行非常长超过窗口内容宽度", 0, 0); // 13*20=260 > 120 -> overflow 140
+window.Graphics.printError("TypeError", "mock failure");
+window.Graphics.printLoadingError("audio/bgm/Title.ogg");
+
+const snap2 = window.__ATT_NW_OBSERVER__.snapshot();
+process.stdout.write(JSON.stringify({ snap1, snap2 }));
+"""
+    env = {"ATT_OBSERVER_JS": js_src}
+    proc = subprocess.run(
+        [node_exe, "-e", harness],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env={**__import__("os").environ, **env},
+        check=True,
+        timeout=10,
+    )
+    res = json.loads(proc.stdout)
+    snap2 = res["snap2"]
+    assert all(snap2["hooksInstalled"].values())
+    assert {(f["loader"], f["family"], f["status"]) for f in snap2["loadedFonts"]} == {
+        ("Graphics.loadFont", "GameFont", "loaded"),
+        ("FontManager.load", "rmmz-mainfont", "loaded"),
+    }
+    # 去重抽样: "短字" 仅记录 1 次
+    short_samples = [s for s in snap2["drawnTextSamples"] if s["text"] == "短字"]
+    assert len(short_samples) == 1
+    assert len(snap2["drawnTextSamples"]) == 4
+
+    # 像素越界检出全部 3 处且不误报 "短字"
+    overflow_map = {item["kind"]: item for item in snap2["pixelOverflows"]}
+    assert set(overflow_map.keys()) == {
+        "Bitmap.drawText",
+        "Window_Base.drawText",
+        "Window_Base.drawTextEx",
+    }
+    assert overflow_map["Bitmap.drawText"]["overflowPx"] == 120
+    assert overflow_map["Window_Base.drawText"]["overflowPx"] == 60
+    assert overflow_map["Window_Base.drawTextEx"]["overflowPx"] == 160
+    assert not any(item["text"] == "短字" for item in snap2["pixelOverflows"])
+
+    assert {e["source"] for e in snap2["graphicsErrors"]} == {
+        "Graphics.printError",
+        "Graphics.printLoadingError",
+    }
+    assert "scrollWidth" not in snap2["viewport"]
+    assert snap2["viewport"]["canvasWidth"] == 816

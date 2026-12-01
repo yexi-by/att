@@ -66,11 +66,19 @@ structured_outputs = "strict"
 # 可选：该配置档的默认思考强度（省略则沿用服务端默认；可被 [translation] / [mine] 或 CLI 覆写）
 # reasoning_effort = "low"
 
-# 并发请求数上限、每分钟请求数（RPM）限速、传输层重试次数与单次请求总超时（毫秒）
+# 是否启用 SSE 流式传输（默认 true；若服务端返回 application/json 则平滑回退普通 JSON 解析）
+stream = true
+
+# 是否自动注入稳定的 prompt_cache_key 以提高前缀缓存命中率（默认 true；不支持该字段的端点可设为 false）
+send_prompt_cache_key = true
+
+# 并发请求数上限、每分钟请求数（RPM）限速、传输层重试次数、总请求超时、流式空闲读超时与 Retry-After 上限（毫秒）
 max_concurrent_requests = 16
 rpm_limit = 500
 max_transport_retries = 5
-request_timeout_ms = 120000
+request_timeout_ms = 600000
+read_timeout_ms = 120000
+max_retry_after_ms = 120000
 
 # 可选 HTTP/SOCKS 代理地址（字符串；省略表示直连）
 # proxy = "http://127.0.0.1:7890"

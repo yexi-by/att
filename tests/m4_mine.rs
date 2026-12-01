@@ -89,10 +89,14 @@ fn make_config(
             model: Some("mock-fast-model".to_string()),
             structured_outputs: mode,
             reasoning_effort: None,
+            stream: true,
+            send_prompt_cache_key: true,
             max_concurrent_requests: 4,
             rpm_limit: 10_000,
             max_transport_retries: 2,
             request_timeout_ms: 10_000,
+            read_timeout_ms: 10_000,
+            max_retry_after_ms: 120_000,
             proxy: None,
             extra_headers: BTreeMap::new(),
             parameters: BTreeMap::new(),
@@ -596,4 +600,142 @@ async fn mine_works_identically_on_rpg_maker_mz_project() {
         serde_json::from_str(&fs::read_to_string(out_dir.join("terms.candidates.json")).unwrap())
             .unwrap();
     assert!(terms.candidates.iter().any(|t| t.source == "蒼穹の鍵"));
+}
+
+#[tokio::test]
+async fn mine_tier2_partial_split_failure_keeps_partial_results_warns_and_retries_on_resume() {
+    let tmp = TempDir::new().unwrap();
+    let input_dir = tmp.path().join("input");
+    fs::create_dir_all(&input_dir).unwrap();
+    let story = concat!(
+        "{\"scope\":\"story.jsonl\",\"group_id\":\"g1\",\"kind\":\"dialogue\",\"units\":[{\"unit_id\":\"body\",\"role\":\"body\",\"text\":\"聖剣エクスカリバーを手に入れた。\"}]}\n",
+        "{\"scope\":\"story.jsonl\",\"group_id\":\"g2\",\"kind\":\"dialogue\",\"units\":[{\"unit_id\":\"body\",\"role\":\"body\",\"text\":\"魔王ガルムが復活した！\"}]}\n"
+    );
+    fs::write(input_dir.join("story.jsonl"), story).unwrap();
+
+    let db_path = tmp.path().join(".att/att.db");
+    cli_init_and_extract(&db_path, "partial-split", "jsonl", None, &input_dir);
+    let mut db = Database::open_existing(&db_path).unwrap();
+    let project = db.get_project().unwrap();
+
+    let phase = Arc::new(AtomicUsize::new(0));
+    let phase_cl = Arc::clone(&phase);
+
+    let server = MockLlmServer::start_with_handler(Arc::new(move |req| {
+        let user = req.body_json["messages"][1]["content"]
+            .as_str()
+            .unwrap_or_default();
+        if phase_cl.load(Ordering::SeqCst) == 0 {
+            // 第一轮：整块失败 -> 二分后左半块成功（エクスカリバー），右半块始终失败（ガルム）
+            if user.contains("エクスカリバー") && user.contains("ガルム") {
+                MockAction::chat_ok("broken full chunk {{{")
+            } else if user.contains("エクスカリバー") {
+                MockAction::chat_ok(
+                    &json!({
+                        "terms": [{
+                            "source": "エクスカリバー",
+                            "category": "item",
+                            "suggested_target": "圣剑 Excalibur",
+                            "note": "左半块成功"
+                        }],
+                        "characters": []
+                    })
+                    .to_string(),
+                )
+            } else {
+                MockAction::chat_ok("broken right half {{{")
+            }
+        } else {
+            // 第二轮续跑（不传 --reset）：整块成功返回全部术语
+            MockAction::chat_ok(
+                &json!({
+                    "terms": [
+                        {
+                            "source": "エクスカリバー",
+                            "category": "item",
+                            "suggested_target": "圣剑 Excalibur",
+                            "note": "左半块"
+                        },
+                        {
+                            "source": "ガルム",
+                            "category": "person",
+                            "suggested_target": "加尔姆",
+                            "note": "右半块恢复"
+                        }
+                    ],
+                    "characters": []
+                })
+                .to_string(),
+            )
+        }
+    }))
+    .await;
+
+    let cfg = make_config(
+        &server.base_url,
+        LlmProtocol::ChatCompletions,
+        StructuredOutputsMode::Strict,
+        24_000,
+    );
+    let out_dir = tmp.path().join("out");
+    let opts = MineOptions {
+        out_dir: Some(out_dir.clone()),
+        ..MineOptions::default()
+    };
+
+    // 第一轮运行：二分单边失败
+    let client1 = LlmClient::new("fast", cfg.mine_profile(None).unwrap().1)
+        .unwrap()
+        .with_base_retry_delay_ms(5);
+    let rep1 = run_mine_with_client(&mut db, &cfg, &opts, client1, CancellationToken::new())
+        .await
+        .unwrap();
+
+    assert_eq!(rep1.status, RunStatus::Partial);
+    assert_eq!(rep1.chunks_total, 1);
+    assert_eq!(rep1.chunks_mined, 0);
+    assert_eq!(rep1.chunks_failed, 1);
+    assert_eq!(rep1.chunks_remaining, 1);
+    assert!(
+        rep1.warnings
+            .iter()
+            .any(|w| w.contains("mine_chunk_partial_failed")),
+        "expected mine_chunk_partial_failed warning, got {:?}",
+        rep1.warnings
+    );
+    // 左半块结果必须被保留到候选输出中
+    assert_eq!(rep1.term_candidates, 1);
+    let terms1: TermsCandidatesFile =
+        serde_json::from_str(&fs::read_to_string(out_dir.join("terms.candidates.json")).unwrap())
+            .unwrap();
+    assert_eq!(terms1.candidates.len(), 1);
+    assert_eq!(terms1.candidates[0].source, "エクスカリバー");
+
+    // 校验父块绝对没有被写入 completed_chunks
+    let persisted = db
+        .get_resource(project.project_id, ResourceKind::MineState)
+        .unwrap();
+    if let Some(res) = persisted {
+        assert!(
+            res.content_json["completed_chunks"]
+                .as_object()
+                .is_none_or(|m| m.is_empty()),
+            "partial-failed parent chunk must not be marked completed: {}",
+            res.content_json
+        );
+    }
+
+    // 第二轮续跑（reset = false）：因为父块未记入 completed_chunks，应重新挖掘并补齐 ガルム
+    phase.store(1, Ordering::SeqCst);
+    let client2 = LlmClient::new("fast", cfg.mine_profile(None).unwrap().1)
+        .unwrap()
+        .with_base_retry_delay_ms(5);
+    let rep2 = run_mine_with_client(&mut db, &cfg, &opts, client2, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(rep2.status, RunStatus::Completed);
+    assert_eq!(rep2.chunks_reused, 0);
+    assert_eq!(rep2.chunks_mined, 1);
+    assert_eq!(rep2.chunks_failed, 0);
+    assert_eq!(rep2.term_candidates, 2);
 }

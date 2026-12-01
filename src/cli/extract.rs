@@ -7,7 +7,7 @@ use crate::adapter::rpg_maker::rules::{ExtractRules, MvDialogueRules, RpgMakerAd
 use crate::adapter::{ExtractContext, adapter_for};
 use crate::cli::{Cli, CommandOutput};
 use crate::config::AppConfig;
-use crate::db::Database;
+use crate::db::{Database, ProjectLock};
 use crate::error::{AttError, AttResult};
 use crate::ir::{AdapterKind, EngineFlavor, ResourceKind, RunCommand, RunStatus, UnitStatus};
 use crate::kernel::placeholders::{PlaceholderRules, compile_protected_spans_with_context};
@@ -33,6 +33,16 @@ pub struct ExtractArgs {
 }
 
 pub fn run(cli: &Cli, args: &ExtractArgs) -> AttResult<CommandOutput> {
+    if cli.config.is_some() {
+        let _ = AppConfig::load(cli.config.as_deref(), false)?;
+    }
+    if !cli.db.is_file() {
+        return Err(AttError::fatal(
+            "db_not_found",
+            format!("database not found: {}", cli.db.display()),
+        ));
+    }
+    let _lock = ProjectLock::try_acquire(&cli.db)?;
     let mut db = Database::open_existing(&cli.db)?;
     let project = db.get_project()?;
     let _cfg = AppConfig::load(cli.config.as_deref(), false)?;
@@ -215,28 +225,41 @@ pub fn run(cli: &Cli, args: &ExtractArgs) -> AttResult<CommandOutput> {
         "unchanged": stats.unchanged,
         "changed_reset": stats.changed_reset,
         "changed_patched_flagged": stats.changed_patched_flagged,
+        "spans_changed_rejected": stats.spans_changed_rejected,
         "deleted_units": stats.deleted_units,
         "pending": stats.pending,
         "skipped": stats.skipped,
         "translated": stats.translated,
         "patched": stats.patched,
         "rejected": stats.rejected,
+        "adapter_warnings": extract_out.warnings,
     });
 
     let human = format!(
-        "Extracted {} scope(s), {} group(s), {} unit(s) (inserted={}, unchanged={}, reset={}, deleted={}; pending={}, skipped={})",
+        "Extracted {} scope(s), {} group(s), {} unit(s) (inserted={}, unchanged={}, reset={}, spans_rejected={}, deleted={}; pending={}, skipped={})",
         stats.scopes_total,
         stats.groups_total,
         stats.units_total,
         stats.inserted,
         stats.unchanged,
         stats.changed_reset,
+        stats.spans_changed_rejected,
         stats.deleted_units,
         stats.pending,
         stats.skipped
     );
 
-    Ok(CommandOutput::new(data, human))
+    let mut out = CommandOutput::new(data, human);
+    for w in &extract_out.warnings {
+        out.warnings.push(w.to_warning_line());
+    }
+    if stats.spans_changed_rejected > 0 {
+        out.warnings.push(format!(
+            "placeholder_rules_changed_incompatible: {} translated/patched unit(s) failed validation against updated protected_spans and were moved to `rejected` (run `att query --status rejected` to inspect)",
+            stats.spans_changed_rejected
+        ));
+    }
+    Ok(out)
 }
 
 fn read_rule_file(path: &Path, label: &str) -> AttResult<Vec<u8>> {

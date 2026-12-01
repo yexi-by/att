@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use crate::db::Database;
 use crate::error::{AttError, AttResult};
 use crate::ir::{GroupKind, ResourceKind, UnitRole};
-use crate::kernel::batch::TaskBlock;
+use crate::kernel::batch::{TaskBlock, ensure_remasked_context_translation};
 use crate::language::normalize_bcp47;
 
 const PROMPT_SYSTEM_MD: &str = include_str!("../../prompts/translation/system.md");
@@ -592,7 +592,9 @@ pub fn build_user_message(block: &TaskBlock, diagnostic: Option<&str>) -> AttRes
                     translated_text: if tu.is_target {
                         None
                     } else {
-                        tu.translated_text.clone()
+                        tu.translated_text.as_deref().and_then(|tr| {
+                            ensure_remasked_context_translation(tr, &tu.protected_spans)
+                        })
                     },
                 })
                 .collect(),

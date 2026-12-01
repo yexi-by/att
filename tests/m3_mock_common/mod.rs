@@ -32,10 +32,25 @@ pub enum MockAction {
         body: String,
         delay: Duration,
     },
+    Sse {
+        status: u16,
+        headers: Vec<(String, String)>,
+        chunks: Vec<(Vec<u8>, Duration)>,
+        end_delay: Duration,
+    },
     DropConnection,
 }
 
 impl MockAction {
+    pub fn sse_chunks(chunks: Vec<(Vec<u8>, Duration)>) -> Self {
+        Self::Sse {
+            status: 200,
+            headers: Vec::new(),
+            chunks,
+            end_delay: Duration::ZERO,
+        }
+    }
+
     pub fn chat_ok(content: &str) -> Self {
         Self::Json {
             status: 200,
@@ -273,7 +288,62 @@ async fn handle_connection(
             )
             .await;
         }
+        MockAction::Sse {
+            status,
+            headers,
+            chunks,
+            end_delay,
+        } => {
+            write_sse_response(&mut stream, status, &headers, &chunks, end_delay).await;
+        }
     }
+}
+
+async fn write_sse_response(
+    stream: &mut TcpStream,
+    status: u16,
+    extra_headers: &[(String, String)],
+    chunks: &[(Vec<u8>, Duration)],
+    end_delay: Duration,
+) {
+    let reason = if status == 200 { "OK" } else { "Status" };
+    let mut head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n"
+    );
+    for (k, v) in extra_headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    if stream.write_all(head.as_bytes()).await.is_err() {
+        return;
+    }
+    let _ = stream.flush().await;
+
+    for (bytes, delay) in chunks {
+        if !delay.is_zero() {
+            tokio::time::sleep(*delay).await;
+        }
+        if bytes.is_empty() {
+            continue;
+        }
+        let header = format!("{:x}\r\n", bytes.len());
+        if stream.write_all(header.as_bytes()).await.is_err() {
+            return;
+        }
+        if stream.write_all(bytes).await.is_err() {
+            return;
+        }
+        if stream.write_all(b"\r\n").await.is_err() {
+            return;
+        }
+        let _ = stream.flush().await;
+    }
+
+    if !end_delay.is_zero() {
+        tokio::time::sleep(end_delay).await;
+    }
+    let _ = stream.write_all(b"0\r\n\r\n").await;
+    let _ = stream.flush().await;
 }
 
 async fn write_http_response(

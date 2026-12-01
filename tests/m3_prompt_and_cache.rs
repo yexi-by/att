@@ -305,3 +305,81 @@ fn static_prefix_canonical_byte_order_cache_key_and_allowed_terms() {
     let flags = review_unit_translation("ja", "zh-Hans", "アリス Go", "爱丽丝 Go", &[], &allowed);
     assert!(flags.is_empty(), "unexpected flags: {flags:?}");
 }
+
+#[test]
+fn build_user_message_remasks_raw_sibling_context_and_drops_unremaskable_translation() {
+    use att::ir::ProtectedSpan;
+    use att::kernel::batch::{TaskBlock, TaskGroup, TaskUnit};
+    use att::llm::prompt::build_user_message;
+
+    let span_n1 = ProtectedSpan::Opaque {
+        token: "⟪n1⟫".to_string(),
+        original: "\\N[1]".to_string(),
+        start_byte: 0,
+        end_byte: 5,
+    };
+    let block = TaskBlock {
+        block_index: 0,
+        scope_id: 1,
+        scope_key: "rpgm:data/Map001.json".to_string(),
+        scope_title: "Map001".to_string(),
+        scope_ordinal: 0,
+        previous_context: Vec::new(),
+        target_groups: vec![TaskGroup {
+            group_id: 1,
+            group_key: "g0".to_string(),
+            group_ordinal: 0,
+            kind: GroupKind::Dialogue,
+            context_note: String::new(),
+            units: vec![
+                // 模拟单组隔离时由 local_translations 填入的未重掩码原始控制符译文
+                TaskUnit {
+                    unit_id: 1,
+                    unit_key: "u1".to_string(),
+                    unit_ordinal: 0,
+                    role: UnitRole::Body,
+                    status: UnitStatus::Translated,
+                    source_text: "\\N[1]こんにちは".to_string(),
+                    masked_source: "⟪n1⟫こんにちは".to_string(),
+                    protected_spans: vec![span_n1.clone()],
+                    translated_text: Some("\\N[1]你好".to_string()),
+                    is_target: false,
+                },
+                // 缺失必需控制符的异常上下文译文应安全省略，不输出错误格式
+                TaskUnit {
+                    unit_id: 2,
+                    unit_key: "u2".to_string(),
+                    unit_ordinal: 1,
+                    role: UnitRole::Body,
+                    status: UnitStatus::Translated,
+                    source_text: "\\N[1]さようなら".to_string(),
+                    masked_source: "⟪n1⟫さようなら".to_string(),
+                    protected_spans: vec![span_n1],
+                    translated_text: Some("缺失占位符".to_string()),
+                    is_target: false,
+                },
+                TaskUnit {
+                    unit_id: 3,
+                    unit_key: "u3".to_string(),
+                    unit_ordinal: 2,
+                    role: UnitRole::Body,
+                    status: UnitStatus::Pending,
+                    source_text: "またね".to_string(),
+                    masked_source: "またね".to_string(),
+                    protected_spans: Vec::new(),
+                    translated_text: None,
+                    is_target: true,
+                },
+            ],
+        }],
+    };
+
+    let msg = build_user_message(&block, None).unwrap();
+    let payload: Value = serde_json::from_str(&msg).unwrap();
+    let units = payload["target_groups"][0]["units"].as_array().unwrap();
+    assert_eq!(units[0]["source_text"], "⟪n1⟫こんにちは");
+    assert_eq!(units[0]["translated_text"], "⟪n1⟫你好");
+    assert_eq!(units[1]["source_text"], "⟪n1⟫さようなら");
+    assert!(units[1].get("translated_text").is_none());
+    assert_eq!(units[2]["unit_id"], 3);
+}

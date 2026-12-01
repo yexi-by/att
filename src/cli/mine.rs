@@ -5,8 +5,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::cli::{Cli, CommandOutput};
 use crate::config::{AppConfig, ReasoningEffort};
-use crate::db::Database;
-use crate::error::AttResult;
+use crate::db::{Database, ProjectLock};
+use crate::error::{AttError, AttResult};
 use crate::kernel::MineOptions;
 
 #[derive(Debug, Args)]
@@ -52,6 +52,13 @@ pub async fn run(
     if cli.config.is_some() {
         let _ = AppConfig::load(cli.config.as_deref(), true)?;
     }
+    if !cli.db.is_file() {
+        return Err(AttError::fatal(
+            "db_not_found",
+            format!("database not found: {}", cli.db.display()),
+        ));
+    }
+    let _lock = ProjectLock::try_acquire(&cli.db)?;
     let mut db = Database::open_existing(&cli.db)?;
     let (cfg, _) = AppConfig::load(cli.config.as_deref(), true)?;
 

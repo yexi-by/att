@@ -75,15 +75,103 @@ _OBSERVER_JS = r"""(() => {
   if (window.__ATT_NW_OBSERVER__) {
     return window.__ATT_NW_OBSERVER__.snapshot();
   }
+  const MAX_DRAWN_SAMPLES = 200;
+  const MAX_PIXEL_OVERFLOWS = 100;
+  const OVERFLOW_EPSILON_PX = 1.0;
+
   const state = {
     runtimeErrors: [],
-    consoleErrors: [],
-    fontsLoaded: [],
+    runtimeErrorKeys: Object.create(null),
+    graphicsErrors: [],
+    graphicsErrorKeys: Object.create(null),
+    loadedFonts: [],
+    loadedFontKeys: Object.create(null),
+    drawnTextSamples: [],
+    drawnSampleKeys: Object.create(null),
+    pixelOverflows: [],
+    overflowKeys: Object.create(null),
+    hooksInstalled: {
+      bitmapDrawText: false,
+      windowDrawText: false,
+      windowDrawTextEx: false,
+      graphicsLoadFont: false,
+      fontManagerLoad: false,
+      graphicsPrintError: false,
+      graphicsPrintLoadingError: false,
+    },
+    pollTicks: 0,
+    pollTimer: null,
   };
-  const clean = (v) => (v == null ? "" : String(v));
+
+  const clean = (v) => (v == null ? "" : String(v)).replace(/[\u0000-\u001f\u007f]/g, " ");
+  const roundPx = (v) => Math.round(v * 100) / 100;
+  const sceneName = () => {
+    const sm = window.SceneManager;
+    const sceneObj = sm && sm._scene ? sm._scene : null;
+    return sceneObj && sceneObj.constructor ? clean(sceneObj.constructor.name) : null;
+  };
+
   const recordRuntime = (source, message) => {
-    state.runtimeErrors.push({ source, message: clean(message) });
+    const msg = clean(message).trim();
+    if (!msg) return;
+    const key = source + "|" + msg;
+    if (state.runtimeErrorKeys[key]) return;
+    state.runtimeErrorKeys[key] = true;
+    state.runtimeErrors.push({ source, message: msg });
   };
+
+  const recordGraphicsError = (source, payload) => {
+    const msg = clean(payload && payload.message).trim();
+    const key = source + "|" + msg;
+    if (!msg || state.graphicsErrorKeys[key]) return;
+    state.graphicsErrorKeys[key] = true;
+    state.graphicsErrors.push(Object.assign({ source, scene: sceneName() }, payload, { message: msg }));
+  };
+
+  const recordLoadedFont = (loader, family, url, status) => {
+    const fam = clean(family).trim();
+    const targetUrl = clean(url).trim();
+    const key = loader + "|" + fam + "|" + targetUrl;
+    if (!fam && !targetUrl) return;
+    if (state.loadedFontKeys[key]) return;
+    state.loadedFontKeys[key] = true;
+    state.loadedFonts.push({
+      loader,
+      family: fam,
+      url: targetUrl,
+      status: clean(status || "requested"),
+      scene: sceneName(),
+    });
+  };
+
+  const recordDrawnSample = (entry) => {
+    if (state.drawnTextSamples.length >= MAX_DRAWN_SAMPLES) return;
+    const key = [
+      entry.kind,
+      entry.scene || "",
+      entry.context || "",
+      entry.fontFace || "",
+      entry.text,
+    ].join("|");
+    if (state.drawnSampleKeys[key]) return;
+    state.drawnSampleKeys[key] = true;
+    state.drawnTextSamples.push(entry);
+  };
+
+  const recordPixelOverflow = (entry) => {
+    if (state.pixelOverflows.length >= MAX_PIXEL_OVERFLOWS) return;
+    const key = [
+      entry.kind,
+      entry.scene || "",
+      entry.context || "",
+      entry.text,
+      entry.maxWidth == null ? "" : String(entry.maxWidth),
+    ].join("|");
+    if (state.overflowKeys[key]) return;
+    state.overflowKeys[key] = true;
+    state.pixelOverflows.push(entry);
+  };
+
   window.addEventListener("error", (ev) => {
     const msg = ev && ev.message ? ev.message : "window error";
     recordRuntime("window.error", msg);
@@ -92,51 +180,387 @@ _OBSERVER_JS = r"""(() => {
     const reason = ev && ev.reason ? (ev.reason.message || ev.reason) : "unhandled rejection";
     recordRuntime("unhandledrejection", reason);
   });
-  const patchErrorHooks = () => {
-    const g = window.Graphics;
-    if (g && typeof g.printError === "function" && !g.__attPatched) {
-      const origPrint = g.printError;
-      g.printError = function(name, message) {
-        recordRuntime("Graphics.printError", clean(name) + ": " + clean(message));
-        return origPrint.apply(this, arguments);
-      };
-      if (typeof g.printLoadingError === "function") {
-        const origLoad = g.printLoadingError;
-        g.printLoadingError = function(url) {
-          recordRuntime("Graphics.printLoadingError", "Failed to load " + clean(url));
-          return origLoad.apply(this, arguments);
-        };
-      }
-      g.__attPatched = true;
+
+  const patchMethod = (target, name, wrapperFactory) => {
+    if (!target || typeof target[name] !== "function") return false;
+    const original = target[name];
+    if (original.__attObserverWrapped) return true;
+    const wrapped = wrapperFactory(original);
+    try {
+      Object.defineProperty(wrapped, "__attObserverWrapped", { value: true });
+    } catch (_e) {
+      wrapped.__attObserverWrapped = true;
+    }
+    target[name] = wrapped;
+    return true;
+  };
+
+  const resolveAllowedWidth = (x, maxWidth, containerWidth) => {
+    const rawMax = maxWidth == null ? NaN : Number(maxWidth);
+    const hasExplicitMax = Number.isFinite(rawMax) && rawMax > 0 && rawMax < 1e6;
+    const hasContainer = Number.isFinite(containerWidth) && containerWidth > 0;
+    const remaining = hasContainer ? Math.max(0, containerWidth - x) : null;
+    if (hasExplicitMax && remaining != null) return Math.min(rawMax, remaining);
+    if (hasExplicitMax) return rawMax;
+    if (remaining != null) return remaining;
+    return null;
+  };
+
+  const installHooks = () => {
+    if (window.Bitmap && window.Bitmap.prototype) {
+      state.hooksInstalled.bitmapDrawText = patchMethod(
+        window.Bitmap.prototype,
+        "drawText",
+        (original) =>
+          function(text, x, y, maxWidth, lineHeight, align) {
+            try {
+              const rawText = text == null ? "" : String(text);
+              const trimmed = clean(rawText).trim();
+              if (trimmed) {
+                let measured = null;
+                if (typeof this.measureTextWidth === "function") {
+                  const m = Number(this.measureTextWidth(rawText));
+                  if (Number.isFinite(m)) measured = roundPx(m);
+                }
+                const px = Number(x || 0);
+                const py = Number(y || 0);
+                const bw = Number(this.width || 0);
+                const allowed = resolveAllowedWidth(px, maxWidth, bw);
+                const fontFace = clean(this.fontFace || "");
+                const fontSize = Number(this.fontSize || 0);
+                const curScene = sceneName();
+                recordDrawnSample({
+                  kind: "Bitmap.drawText",
+                  text: trimmed,
+                  scene: curScene,
+                  context: fontFace,
+                  fontFace,
+                  fontSize,
+                  measuredWidth: measured,
+                  maxWidth: allowed != null ? roundPx(allowed) : null,
+                  bitmapWidth: bw,
+                });
+                const overflowLeft = Number.isFinite(px) && px < 0;
+                const overflowPx =
+                  measured != null && allowed != null ? roundPx(measured - allowed) : null;
+                const overflowRight = overflowPx != null && overflowPx > OVERFLOW_EPSILON_PX;
+                if (overflowLeft || overflowRight) {
+                  recordPixelOverflow({
+                    kind: "Bitmap.drawText",
+                    text: trimmed,
+                    scene: curScene,
+                    context: fontFace,
+                    fontFace,
+                    fontSize,
+                    x: px,
+                    y: py,
+                    measuredWidth: measured,
+                    maxWidth: allowed != null ? roundPx(allowed) : null,
+                    bitmapWidth: bw,
+                    overflowPx,
+                    overflowLeft,
+                    overflowRight,
+                  });
+                }
+              }
+            } catch (_e) {}
+            return original.apply(this, arguments);
+          }
+      );
+    }
+
+    if (window.Window_Base && window.Window_Base.prototype) {
+      state.hooksInstalled.windowDrawText = patchMethod(
+        window.Window_Base.prototype,
+        "drawText",
+        (original) =>
+          function(text, x, y, maxWidth, align) {
+            try {
+              const rawText = text == null ? "" : String(text);
+              const trimmed = clean(rawText).trim();
+              if (trimmed) {
+                const winName =
+                  this && this.constructor && this.constructor.name
+                    ? clean(this.constructor.name)
+                    : "Window_Base";
+                const contents = this && this.contents ? this.contents : null;
+                const contentsWidth =
+                  typeof this.contentsWidth === "function"
+                    ? Number(this.contentsWidth())
+                    : Number(contents && contents.width || 0);
+                const px = Number(x || 0);
+                const py = Number(y || 0);
+                const allowed = resolveAllowedWidth(px, maxWidth, contentsWidth);
+                let measured = null;
+                if (contents && typeof contents.measureTextWidth === "function") {
+                  const m = Number(contents.measureTextWidth(rawText));
+                  if (Number.isFinite(m)) measured = roundPx(m);
+                } else if (typeof this.textWidth === "function") {
+                  const m = Number(this.textWidth(rawText));
+                  if (Number.isFinite(m)) measured = roundPx(m);
+                }
+                const fontFace = clean(contents && contents.fontFace || "");
+                const fontSize = Number(contents && contents.fontSize || 0);
+                const curScene = sceneName();
+                recordDrawnSample({
+                  kind: "Window_Base.drawText",
+                  text: trimmed,
+                  scene: curScene,
+                  context: winName,
+                  fontFace,
+                  fontSize,
+                  measuredWidth: measured,
+                  maxWidth: allowed != null ? roundPx(allowed) : null,
+                  contentsWidth,
+                });
+                const overflowLeft = Number.isFinite(px) && px < 0;
+                const overflowPx =
+                  measured != null && allowed != null ? roundPx(measured - allowed) : null;
+                const overflowRight = overflowPx != null && overflowPx > OVERFLOW_EPSILON_PX;
+                if (overflowLeft || overflowRight) {
+                  recordPixelOverflow({
+                    kind: "Window_Base.drawText",
+                    text: trimmed,
+                    scene: curScene,
+                    context: winName,
+                    fontFace,
+                    fontSize,
+                    x: px,
+                    y: py,
+                    measuredWidth: measured,
+                    maxWidth: allowed != null ? roundPx(allowed) : null,
+                    contentsWidth,
+                    overflowPx,
+                    overflowLeft,
+                    overflowRight,
+                  });
+                }
+              }
+            } catch (_e) {}
+            return original.apply(this, arguments);
+          }
+      );
+
+      state.hooksInstalled.windowDrawTextEx = patchMethod(
+        window.Window_Base.prototype,
+        "drawTextEx",
+        (original) =>
+          function(text, x, y, width) {
+            try {
+              const rawText = text == null ? "" : String(text);
+              const trimmed = clean(rawText).trim();
+              if (trimmed) {
+                const winName =
+                  this && this.constructor && this.constructor.name
+                    ? clean(this.constructor.name)
+                    : "Window_Base";
+                const contents = this && this.contents ? this.contents : null;
+                const contentsWidth =
+                  typeof this.contentsWidth === "function"
+                    ? Number(this.contentsWidth())
+                    : Number(contents && contents.width || 0);
+                const px = Number(x || 0);
+                const py = Number(y || 0);
+                const allowed = resolveAllowedWidth(px, width, contentsWidth);
+                const fontFace = clean(contents && contents.fontFace || "");
+                const fontSize = Number(contents && contents.fontSize || 0);
+                const curScene = sceneName();
+
+                const measurePlain = (line) => {
+                  if (typeof this.textWidth === "function") {
+                    const m = Number(this.textWidth(line));
+                    if (Number.isFinite(m)) return roundPx(m);
+                  }
+                  if (contents && typeof contents.measureTextWidth === "function") {
+                    const m = Number(contents.measureTextWidth(line));
+                    if (Number.isFinite(m)) return roundPx(m);
+                  }
+                  return null;
+                };
+
+                const lines = rawText.split(/\r?\n/);
+                let maxMeasured = null;
+                for (let idx = 0; idx < lines.length; idx++) {
+                  const line = lines[idx];
+                  if (!line || /[\\\x1b]/.test(line)) continue;
+                  const lw = measurePlain(line);
+                  if (lw == null) continue;
+                  if (maxMeasured == null || lw > maxMeasured) maxMeasured = lw;
+                  const overflowLeft = Number.isFinite(px) && px < 0;
+                  const overflowPx = allowed != null ? roundPx(lw - allowed) : null;
+                  const overflowRight = overflowPx != null && overflowPx > OVERFLOW_EPSILON_PX;
+                  if (overflowLeft || overflowRight) {
+                    recordPixelOverflow({
+                      kind: "Window_Base.drawTextEx",
+                      text: clean(line).trim(),
+                      scene: curScene,
+                      context: winName,
+                      fontFace,
+                      fontSize,
+                      x: px,
+                      y: py,
+                      measuredWidth: lw,
+                      maxWidth: allowed != null ? roundPx(allowed) : null,
+                      contentsWidth,
+                      overflowPx,
+                      overflowLeft,
+                      overflowRight,
+                    });
+                  }
+                }
+
+                recordDrawnSample({
+                  kind: "Window_Base.drawTextEx",
+                  text: trimmed,
+                  scene: curScene,
+                  context: winName,
+                  fontFace,
+                  fontSize,
+                  measuredWidth: maxMeasured,
+                  maxWidth: allowed != null ? roundPx(allowed) : null,
+                  contentsWidth,
+                });
+              }
+            } catch (_e) {}
+            return original.apply(this, arguments);
+          }
+      );
+    }
+
+    if (window.Graphics) {
+      state.hooksInstalled.graphicsLoadFont = patchMethod(
+        window.Graphics,
+        "loadFont",
+        (original) =>
+          function(name, url) {
+            try {
+              recordLoadedFont("Graphics.loadFont", name, url, "requested");
+            } catch (_e) {}
+            return original.apply(this, arguments);
+          }
+      );
+      state.hooksInstalled.graphicsPrintError = patchMethod(
+        window.Graphics,
+        "printError",
+        (original) =>
+          function(name, message) {
+            try {
+              const combined = clean(name) + ": " + clean(message);
+              recordGraphicsError("Graphics.printError", {
+                name: clean(name),
+                message: combined,
+              });
+              recordRuntime("Graphics.printError", combined);
+            } catch (_e) {}
+            return original.apply(this, arguments);
+          }
+      );
+      state.hooksInstalled.graphicsPrintLoadingError = patchMethod(
+        window.Graphics,
+        "printLoadingError",
+        (original) =>
+          function(url) {
+            try {
+              const msg = "Failed to load " + clean(url);
+              recordGraphicsError("Graphics.printLoadingError", {
+                url: clean(url),
+                message: msg,
+              });
+              recordRuntime("Graphics.printLoadingError", msg);
+            } catch (_e) {}
+            return original.apply(this, arguments);
+          }
+      );
+    }
+
+    if (window.FontManager) {
+      state.hooksInstalled.fontManagerLoad = patchMethod(
+        window.FontManager,
+        "load",
+        (original) =>
+          function(family, filename) {
+            try {
+              recordLoadedFont("FontManager.load", family, filename, "requested");
+            } catch (_e) {}
+            return original.apply(this, arguments);
+          }
+      );
     }
   };
+
+  const allPresentHooksInstalled = () => {
+    const h = state.hooksInstalled;
+    if (!h.bitmapDrawText || !h.windowDrawText || !h.windowDrawTextEx) return false;
+    const g = window.Graphics;
+    const fm = window.FontManager;
+    if (g && typeof g.loadFont === "function" && !h.graphicsLoadFont) return false;
+    if (fm && typeof fm.load === "function" && !h.fontManagerLoad) return false;
+    if (g && typeof g.printError === "function" && !h.graphicsPrintError) return false;
+    if (g && typeof g.printLoadingError === "function" && !h.graphicsPrintLoadingError) return false;
+    return true;
+  };
+
   const readErrorPrinter = () => {
     const el = document.getElementById("ErrorPrinter") || document.getElementById("errorPrinter");
     if (!el) return null;
-    const text = (el.innerText || el.textContent || "").trim();
+    const text = clean(el.innerText || el.textContent || "").trim();
     return text || null;
   };
+
   const snapshot = () => {
-    patchErrorHooks();
+    installHooks();
     const ep = readErrorPrinter();
-    if (ep && !state.runtimeErrors.some((e) => e.source === "ErrorPrinter" && e.message === ep)) {
-      state.runtimeErrors.push({ source: "ErrorPrinter", message: ep });
+    if (ep) {
+      recordGraphicsError("ErrorPrinter", { message: ep });
+      recordRuntime("ErrorPrinter", ep);
     }
-    const sm = window.SceneManager;
-    const sceneObj = sm && sm._scene ? sm._scene : null;
-    const sceneName = sceneObj && sceneObj.constructor ? sceneObj.constructor.name : null;
-    const booted = Boolean(sceneName && sceneName !== "Scene_Boot");
+    const curScene = sceneName();
+    const booted = Boolean(curScene && curScene !== "Scene_Boot");
+
     const fonts = [];
+    const loadedFamilySet = Object.create(null);
     if (document.fonts) {
       for (const f of document.fonts) {
+        const fam = clean(f.family).replace(/^['"]|['"]$/g, "");
+        const st = clean(f.status);
         fonts.push({
           family: clean(f.family),
-          status: clean(f.status),
+          status: st,
           weight: clean(f.weight),
           style: clean(f.style),
         });
+        if (st === "loaded" && fam) {
+          loadedFamilySet[fam.toLowerCase()] = true;
+        }
       }
     }
+
+    const loadedFontsOut = [];
+    const seenMerged = Object.create(null);
+    for (let i = 0; i < state.loadedFonts.length; i++) {
+      const item = state.loadedFonts[i];
+      const famNorm = (item.family || "").replace(/^['"]|['"]$/g, "").toLowerCase();
+      const mergedStatus = famNorm && loadedFamilySet[famNorm] ? "loaded" : item.status;
+      loadedFontsOut.push(Object.assign({}, item, { status: mergedStatus }));
+      if (famNorm) seenMerged[famNorm] = true;
+    }
+    for (let i = 0; i < fonts.length; i++) {
+      const f = fonts[i];
+      if (f.status !== "loaded") continue;
+      const famClean = f.family.replace(/^['"]|['"]$/g, "");
+      const famNorm = famClean.toLowerCase();
+      if (famNorm && !seenMerged[famNorm]) {
+        seenMerged[famNorm] = true;
+        loadedFontsOut.push({
+          loader: "document.fonts",
+          family: famClean,
+          url: "",
+          status: "loaded",
+          scene: curScene,
+        });
+      }
+    }
+
     const checkFont = (family) => {
       if (!document.fonts || typeof document.fonts.check !== "function") return null;
       try {
@@ -145,40 +569,50 @@ _OBSERVER_JS = r"""(() => {
         return null;
       }
     };
+
     const canvas = document.querySelector("canvas");
-    const docEl = document.documentElement;
-    const scrollW = docEl ? docEl.scrollWidth : window.innerWidth;
-    const scrollH = docEl ? docEl.scrollHeight : window.innerHeight;
     return {
       readyState: document.readyState,
       title: clean(document.title),
-      scene: sceneName,
+      scene: curScene,
       booted,
       fonts,
+      loadedFonts: loadedFontsOut,
       fontChecks: {
         GameFont: checkFont("GameFont"),
         rmmzMainFont: checkFont("rmmz-mainfont"),
         rmmzNumberFont: checkFont("rmmz-numberfont"),
       },
       glyphFallback: "unverified",
+      hooksInstalled: Object.assign({}, state.hooksInstalled),
+      drawnTextSamples: state.drawnTextSamples.slice(),
+      pixelOverflows: state.pixelOverflows.slice(),
+      graphicsErrors: state.graphicsErrors.slice(),
       viewport: {
         innerWidth: window.innerWidth,
         innerHeight: window.innerHeight,
         devicePixelRatio: window.devicePixelRatio || 1,
         canvasWidth: canvas ? canvas.width : null,
         canvasHeight: canvas ? canvas.height : null,
-        scrollWidth: scrollW,
-        scrollHeight: scrollH,
-        overflowX: scrollW > window.innerWidth,
-        overflowY: scrollH > window.innerHeight,
       },
       runtimeErrors: state.runtimeErrors.slice(),
     };
   };
-  patchErrorHooks();
-  window.__ATT_NW_OBSERVER__ = { snapshot };
+
+  installHooks();
+  state.pollTimer = window.setInterval(() => {
+    state.pollTicks += 1;
+    installHooks();
+    if ((document.readyState === "complete" && allPresentHooksInstalled()) || state.pollTicks >= 600) {
+      window.clearInterval(state.pollTimer);
+      state.pollTimer = null;
+    }
+  }, 50);
+
+  window.__ATT_NW_OBSERVER__ = { snapshot, installHooks };
   return snapshot();
 })()"""
+OBSERVER_JS = _OBSERVER_JS
 
 
 class CliError(Exception):
@@ -1139,6 +1573,18 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
         raise
 
 
+def _extract_dict_list(value: Any) -> list[JsonDict]:
+    items = _as_json_list(value)
+    if items is None:
+        return []
+    out: list[JsonDict] = []
+    for raw in items:
+        item = _as_json_dict(raw)
+        if item is not None:
+            out.append(item)
+    return out
+
+
 def run_cdp_inspection(
     *,
     port: int,
@@ -1146,11 +1592,15 @@ def run_cdp_inspection(
     expected_entry: Path,
     timeout: float,
     screenshot_path: Path | None,
+    settle_ms: int = 900,
     root_pid: int | None = None,
     verify_pid_ownership: bool = False,
     poll_process: Callable[[], int | None] | None = None,
 ) -> tuple[JsonDict, int]:
-    """连接本机回环 CDP 端点, 等待游戏启动完成并采集运行态快照。"""
+    """连接本机回环 CDP 端点, 等待游戏启动完成并稳定渲染后采集运行态快照。"""
+
+    if settle_ms < 0:
+        raise CliError(EXIT_VALIDATION, "invalid_settle_ms", "`--settle-ms` 必须为非负整数")
 
     deadline = time.monotonic() + timeout
     target: CdpTarget | None = None
@@ -1220,8 +1670,9 @@ def run_cdp_inspection(
             )
             if raw_snap is not None:
                 snapshot = raw_snap
-                runtime_errs = _as_json_list(snapshot.get("runtimeErrors"))
-                if snapshot.get("booted") is True or (runtime_errs is not None and len(runtime_errs) > 0):
+                runtime_errs = _extract_dict_list(snapshot.get("runtimeErrors"))
+                graphics_errs = _extract_dict_list(snapshot.get("graphicsErrors"))
+                if snapshot.get("booted") is True or runtime_errs or graphics_errs:
                     break
             if poll_process is not None and (rc := poll_process()) is not None:
                 raise CliError(
@@ -1235,15 +1686,52 @@ def run_cdp_inspection(
         if snapshot is None:
             snapshot = {}
 
+        # 离开 Scene_Boot 后等待首帧渲染稳定, 再重新采样与截屏, 避免黑屏首帧。
+        pre_settle_errors = _extract_dict_list(snapshot.get("runtimeErrors")) or _extract_dict_list(
+            snapshot.get("graphicsErrors")
+        )
+        if snapshot.get("booted") is True and not pre_settle_errors and settle_ms > 0:
+            settle_until = min(deadline, time.monotonic() + (settle_ms / 1000.0))
+            while True:
+                remaining = settle_until - time.monotonic()
+                if remaining <= 0:
+                    break
+                if poll_process is not None and (rc := poll_process()) is not None:
+                    raise CliError(
+                        EXIT_FATAL,
+                        "process_exited_early",
+                        f"NW.js 进程在渲染稳定等待期间提前退出 (退出码 {rc})",
+                        details={"returncode": rc, "port": port},
+                    )
+                time.sleep(min(0.1, remaining))
+            settled_snap = _as_json_dict(
+                conn.evaluate(_OBSERVER_JS, timeout=min(10.0, max(1.0, deadline - time.monotonic())))
+            )
+            if settled_snap is not None:
+                snapshot = settled_snap
+
         cdp_runtime_errs, cdp_console_errs = _collect_cdp_errors(conn.events)
-        page_runtime_errs = _as_json_list(snapshot.get("runtimeErrors"))
-        combined_runtime_errs: list[JsonDict] = []
-        if page_runtime_errs is not None:
-            for raw_err_item in page_runtime_errs:
-                err_item = _as_json_dict(raw_err_item)
-                if err_item is not None:
-                    combined_runtime_errs.append(err_item)
+        combined_runtime_errs = _extract_dict_list(snapshot.get("runtimeErrors"))
         combined_runtime_errs.extend(cdp_runtime_errs)
+        graphics_errors = _extract_dict_list(snapshot.get("graphicsErrors"))
+        drawn_text_samples = _extract_dict_list(snapshot.get("drawnTextSamples"))
+        pixel_overflows = _extract_dict_list(snapshot.get("pixelOverflows"))
+        raw_fonts = _extract_dict_list(snapshot.get("fonts"))
+        if "loadedFonts" in snapshot:
+            loaded_fonts = _extract_dict_list(snapshot.get("loadedFonts"))
+        else:
+            loaded_fonts = [
+                {
+                    "loader": "document.fonts",
+                    "family": str(f.get("family", "")),
+                    "url": "",
+                    "status": str(f.get("status", "")),
+                    "scene": snapshot.get("scene"),
+                }
+                for f in raw_fonts
+                if f.get("status") == "loaded"
+            ]
+        hooks_installed = _as_json_dict(snapshot.get("hooksInstalled")) or {}
 
         screenshot_info: JsonDict | None = None
         if screenshot_path is not None:
@@ -1269,16 +1757,22 @@ def run_cdp_inspection(
             conn.call("Browser.close", timeout=2.0)
 
         booted = bool(snapshot.get("booted"))
-        has_errors = bool(combined_runtime_errs or cdp_console_errs)
+        has_errors = bool(combined_runtime_errs or cdp_console_errs or graphics_errors)
         data: JsonDict = {
             "target_url": target.url,
             "target_title": target.title,
             "title": snapshot.get("title", target.title),
             "scene": snapshot.get("scene"),
             "booted": booted,
-            "fonts": snapshot.get("fonts", []),
+            "settle_ms": settle_ms,
+            "fonts": raw_fonts,
+            "loaded_fonts": loaded_fonts,
             "font_checks": snapshot.get("fontChecks", {}),
             "glyph_fallback": snapshot.get("glyphFallback", "unverified"),
+            "hooks_installed": hooks_installed,
+            "drawn_text_samples": drawn_text_samples,
+            "pixel_overflows": pixel_overflows,
+            "graphics_errors": graphics_errors,
             "viewport": snapshot.get("viewport", {}),
             "runtime_errors": combined_runtime_errs,
             "console_errors": cdp_console_errs,
@@ -1298,9 +1792,12 @@ def inspect_nwjs_runtime(
     screenshot_path: Path | None,
     in_place: bool,
     keep_temp: bool,
+    settle_ms: int = 900,
 ) -> tuple[JsonDict, int]:
     if not math.isfinite(timeout) or timeout <= 0.0:
         raise CliError(EXIT_VALIDATION, "invalid_timeout", "`--timeout` 必须为正的有限数值")
+    if settle_ms < 0:
+        raise CliError(EXIT_VALIDATION, "invalid_settle_ms", "`--settle-ms` 必须为非负整数")
     if screenshot_path is not None and screenshot_path.exists() and screenshot_path.is_dir():
         raise CliError(
             EXIT_VALIDATION,
@@ -1339,6 +1836,7 @@ def inspect_nwjs_runtime(
             expected_entry=effective_entry,
             timeout=timeout,
             screenshot_path=screenshot_path,
+            settle_ms=settle_ms,
             root_pid=proc.pid,
             verify_pid_ownership=(sys.platform == "win32"),
             poll_process=proc.poll,
@@ -1414,6 +1912,12 @@ def _build_parser() -> _JsonAwareArgumentParser:
         default=75.0,
         help="启动与巡检超时时间 (秒; 默认 75.0)",
     )
+    inspect_p.add_argument(
+        "--settle-ms",
+        type=int,
+        default=900,
+        help="离开 Scene_Boot 后等待渲染稳定的毫秒数 (默认 900)",
+    )
     inspect_p.add_argument("--screenshot", default=None, help="可选: 保存视口截图的 PNG 输出路径")
     inspect_p.add_argument(
         "--in-place",
@@ -1451,26 +1955,44 @@ def main(argv: Sequence[str] | None = None) -> int:
             screenshot_path=Path(args.screenshot) if args.screenshot else None,
             in_place=bool(args.in_place),
             keep_temp=bool(args.keep_temp),
+            settle_ms=int(args.settle_ms),
         )
         ok = exit_code == EXIT_SUCCESS
+        warnings: list[str] = []
+        overflows = _as_json_list(data.get("pixel_overflows"))
+        if overflows:
+            warnings.append(f"检测到 {len(overflows)} 处 Canvas 文本像素越界候选")
         error_obj: JsonDict | None = None
         if not ok:
             error_obj = {
                 "code": "runtime_inspection_failed",
                 "message": (
-                    "检测到运行时错误或控制台错误"
-                    if (data.get("runtime_errors") or data.get("console_errors"))
+                    "检测到运行时错误、图形加载错误或控制台错误"
+                    if (
+                        data.get("runtime_errors")
+                        or data.get("console_errors")
+                        or data.get("graphics_errors")
+                    )
                     else "游戏在超时前未完成 Scene_Boot 启动阶段"
                 ),
             }
         if args.json:
-            _emit_json(ok=ok, command="inspect", exit_code=exit_code, data=data, error=error_obj)
+            _emit_json(
+                ok=ok,
+                command="inspect",
+                exit_code=exit_code,
+                data=data,
+                warnings=warnings,
+                error=error_obj,
+            )
         else:
             status_label = "通过" if ok else "失败"
             print(
                 f"{status_label}: 标题={data.get('title')!r}, 场景={data.get('scene')}, "
                 f"运行时错误={len(data.get('runtime_errors', []))}, "
-                f"控制台错误={len(data.get('console_errors', []))}"
+                f"图形错误={len(data.get('graphics_errors', []))}, "
+                f"控制台错误={len(data.get('console_errors', []))}, "
+                f"像素越界候选={len(data.get('pixel_overflows', []))}"
             )
         return exit_code
 

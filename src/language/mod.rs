@@ -5,7 +5,7 @@ mod terms;
 
 pub use admission::{AdmissionConfig, admit_source_text};
 pub use bcp47::normalize_bcp47;
-pub use review::review_translation;
+pub use review::{check_adjacent_overlap, check_terminology_mismatch, review_translation};
 pub use terms::{
     OPAQUE_BOUNDARY_CHAR, extract_natural_text_from_masked, extract_natural_text_from_spans,
 };

@@ -21,10 +21,30 @@ pub struct ExtractContext<'a> {
     pub placeholder_rules: Option<&'a PlaceholderRules>,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct AdapterWarning {
+    pub code: String,
+    pub message: String,
+}
+
+impl AdapterWarning {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+
+    pub fn to_warning_line(&self) -> String {
+        format!("[{}] {}", self.code, self.message)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ExtractOutput {
     pub scopes: Vec<IrScope>,
     pub adapter_config_json: String,
+    pub warnings: Vec<AdapterWarning>,
 }
 
 pub struct WriteBackInput<'a> {
@@ -42,6 +62,7 @@ pub struct WriteBackReport {
     pub files_copied: usize,
     pub units_fallback_source: usize,
     pub roundtrip_verified: bool,
+    pub warnings: Vec<AdapterWarning>,
 }
 
 pub trait FormatAdapter: Send + Sync {

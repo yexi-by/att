@@ -347,6 +347,135 @@ pub(crate) fn is_in_ranges(offset: usize, ranges: &[(usize, usize)], idx: &mut u
         .is_some_and(|(start, end)| *start <= offset && offset < *end)
 }
 
+/// 在单段自然文本中按 ASCII 字母词界条件查找术语的所有出现字节区间。
+/// 纯 ASCII 术语忽略大小写，含非 ASCII 字符的术语采用精确匹配；
+/// 若术语首/尾字符为 ASCII 字母，则在对应边界要求相邻字符非 ASCII 字母。
+pub(crate) fn find_term_match_ranges(text: &str, term: &str) -> Vec<(usize, usize)> {
+    if text.is_empty() || term.is_empty() {
+        return Vec::new();
+    }
+    let starts_ascii_alpha = term.chars().next().is_some_and(|c| c.is_ascii_alphabetic());
+    let ends_ascii_alpha = term
+        .chars()
+        .next_back()
+        .is_some_and(|c| c.is_ascii_alphabetic());
+
+    let mut ranges = Vec::new();
+    if term.is_ascii() {
+        let normalized = text.to_ascii_lowercase();
+        let needle = term.to_ascii_lowercase();
+        let mut cursor = 0usize;
+        while cursor + needle.len() <= normalized.len() {
+            let Some(rel) = normalized[cursor..].find(needle.as_str()) else {
+                break;
+            };
+            let start = cursor + rel;
+            let end = start + needle.len();
+            let start_ok = !starts_ascii_alpha
+                || normalized[..start]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !c.is_ascii_alphabetic());
+            let end_ok = !ends_ascii_alpha
+                || normalized[end..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !c.is_ascii_alphabetic());
+            if start_ok && end_ok {
+                ranges.push((start, end));
+                cursor = end;
+            } else {
+                let step = normalized[start..].chars().next().map_or(1, char::len_utf8);
+                cursor = start + step;
+            }
+        }
+    } else {
+        let mut cursor = 0usize;
+        while cursor + term.len() <= text.len() {
+            let Some(rel) = text[cursor..].find(term) else {
+                break;
+            };
+            let start = cursor + rel;
+            let end = start + term.len();
+            let start_ok = !starts_ascii_alpha
+                || text[..start]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !c.is_ascii_alphabetic());
+            let end_ok = !ends_ascii_alpha
+                || text[end..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !c.is_ascii_alphabetic());
+            if start_ok && end_ok {
+                ranges.push((start, end));
+                cursor = end;
+            } else {
+                let step = text[start..].chars().next().map_or(1, char::len_utf8);
+                cursor = start + step;
+            }
+        }
+    }
+    ranges
+}
+
+/// 在单段自然文本中对一组术语原文执行最长不重叠匹配，返回命中的术语索引列表（按首次出现去重）。
+pub(crate) fn find_longest_non_overlapping_term_hits(text: &str, sources: &[&str]) -> Vec<usize> {
+    if text.is_empty() || sources.is_empty() {
+        return Vec::new();
+    }
+
+    let mut candidates: Vec<(usize, usize, usize)> = Vec::new(); // (start, end, term_idx)
+    for (term_idx, &src) in sources.iter().enumerate() {
+        for (start, end) in find_term_match_ranges(text, src) {
+            candidates.push((start, end, term_idx));
+        }
+    }
+
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+
+    // 最长优先、同长度按起始位置升序
+    candidates.sort_by(|a, b| {
+        (b.1 - b.0)
+            .cmp(&(a.1 - a.0))
+            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+
+    let mut occupied: Vec<(usize, usize)> = Vec::new();
+    let mut hits: Vec<usize> = Vec::new();
+    for (start, end, term_idx) in candidates {
+        if occupied.iter().any(|&(os, oe)| start < oe && end > os) {
+            continue;
+        }
+        occupied.push((start, end));
+        if !hits.contains(&term_idx) {
+            hits.push(term_idx);
+        }
+    }
+    hits
+}
+
+/// 检查剥离受保护段后的目标自然文本中是否命中任意一个术语候选译法。
+pub(crate) fn target_natural_contains_any_alternative(
+    target_natural: &str,
+    alternatives: &[String],
+) -> bool {
+    for seg in split_natural_segments(target_natural) {
+        let NaturalSegment::Natural(text) = seg else {
+            continue;
+        };
+        for alt in alternatives {
+            if !find_term_match_ranges(text, alt).is_empty() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

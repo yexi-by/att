@@ -40,10 +40,14 @@ fn make_profile(url: &str, protocol: LlmProtocol, mode: StructuredOutputsMode) -
         model: Some("mock-gpt".to_string()),
         structured_outputs: mode,
         reasoning_effort: None,
+        stream: true,
+        send_prompt_cache_key: true,
         max_concurrent_requests: 4,
         rpm_limit: 5000,
         max_transport_retries: 3,
         request_timeout_ms: 5000,
+        read_timeout_ms: 5000,
+        max_retry_after_ms: 120_000,
         proxy: None,
         extra_headers,
         parameters,
@@ -1068,4 +1072,472 @@ api_key = "test-key"
     assert_eq!(recorded[4].path, "/v1/chat/completions");
     assert_eq!(recorded[4].body_json["model"], "custom-miner");
     assert_eq!(recorded[4].body_json["reasoning_effort"], "xhigh");
+}
+
+fn dummy_prefix() -> StaticPromptPrefix {
+    StaticPromptPrefix::build(
+        1,
+        "ja",
+        "zh-Hans",
+        &CharacterCardsFile::default(),
+        &TermsFile::default(),
+    )
+    .unwrap()
+}
+
+fn dummy_block() -> att::kernel::batch::TaskBlock {
+    att::kernel::batch::TaskBlock {
+        block_index: 0,
+        scope_id: 1,
+        scope_key: "s".to_string(),
+        scope_title: "s".to_string(),
+        scope_ordinal: 0,
+        previous_context: Vec::new(),
+        target_groups: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn sse_streaming_chat_and_responses_with_split_utf8_and_finish_reason() {
+    // 1. Chat Completions SSE：在 3 字节中文字符中间强行切 chunk + keep-alive 注释 + finish_reason="stop" + [DONE]
+    let chat_sse = concat!(
+        ": keep-alive\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"think\\\":\\\"中文\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"流式\\\",\\\"items\\\":[{\\\"unit_id\\\":1,\\\"translation\\\":\\\"早上好\\\"}]}\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let split_chunks: Vec<(Vec<u8>, Duration)> = chat_sse
+        .as_bytes()
+        .chunks(7)
+        .map(|c| (c.to_vec(), Duration::ZERO))
+        .collect();
+    let chat_server =
+        MockLlmServer::start_scripted(vec![MockAction::sse_chunks(split_chunks)]).await;
+    let chat_prof = make_profile(
+        &chat_server.base_url,
+        LlmProtocol::ChatCompletions,
+        StructuredOutputsMode::Strict,
+    );
+    let chat_client = LlmClient::new("primary", &chat_prof)
+        .unwrap()
+        .with_base_retry_delay_ms(5);
+    let chat_out = chat_client
+        .translate_block(
+            &dummy_prefix(),
+            &dummy_block(),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .expect("chat SSE must succeed");
+    assert_eq!(chat_out.response.think, "中文流式");
+    assert_eq!(chat_out.response.items.len(), 1);
+    assert_eq!(chat_out.response.items[0].translation, "早上好");
+    assert_eq!(chat_out.finish_reason.as_deref(), Some("stop"));
+    let chat_reqs = chat_server.recorded_requests();
+    assert_eq!(chat_reqs[0].body_json["stream"], true);
+
+    // 2. Responses API SSE：output_text.delta + output_text.done（不重复拼接）+ response.completed
+    let resp_sse = concat!(
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"{\\\"think\\\":\\\"响应流\"}\n\n",
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"\\\",\\\"items\\\":[{\\\"unit_id\\\":2,\\\"translation\\\":\\\"再见\\\"}]}\"}\n\n",
+        "event: response.output_text.done\n",
+        "data: {\"type\":\"response.output_text.done\",\"text\":\"{\\\"think\\\":\\\"响应流\\\",\\\"items\\\":[{\\\"unit_id\\\":2,\\\"translation\\\":\\\"再见\\\"}]}\"}\n\n",
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+    );
+    let resp_chunks: Vec<(Vec<u8>, Duration)> = resp_sse
+        .as_bytes()
+        .chunks(11)
+        .map(|c| (c.to_vec(), Duration::ZERO))
+        .collect();
+    let resp_server =
+        MockLlmServer::start_scripted(vec![MockAction::sse_chunks(resp_chunks)]).await;
+    let resp_prof = make_profile(
+        &resp_server.base_url,
+        LlmProtocol::Responses,
+        StructuredOutputsMode::Strict,
+    );
+    let resp_client = LlmClient::new("primary", &resp_prof)
+        .unwrap()
+        .with_base_retry_delay_ms(5);
+    let resp_out = resp_client
+        .translate_block(
+            &dummy_prefix(),
+            &dummy_block(),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .expect("responses SSE must succeed");
+    assert_eq!(resp_out.response.think, "响应流");
+    assert_eq!(resp_out.response.items[0].translation, "再见");
+    assert_eq!(resp_out.finish_reason.as_deref(), Some("completed"));
+    assert_eq!(resp_server.recorded_requests()[0].body_json["stream"], true);
+}
+
+#[tokio::test]
+async fn sse_idle_read_timeout_triggers_retry_and_recovers() {
+    let first_chunk =
+        b"data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"think\\\":\\\"half\"}}]}\n\n".to_vec();
+    let full_sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"think\\\":\\\"recovered\\\",\\\"items\\\":[]}\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n"
+    )
+    .as_bytes()
+    .to_vec();
+
+    let server = MockLlmServer::start_scripted(vec![
+        // 首次连接发送第一帧后卡死 600ms，远超 read_timeout_ms=150ms
+        MockAction::Sse {
+            status: 200,
+            headers: Vec::new(),
+            chunks: vec![(first_chunk, Duration::ZERO)],
+            end_delay: Duration::from_millis(600),
+        },
+        // 重试连接正常返回
+        MockAction::sse_chunks(vec![(full_sse, Duration::ZERO)]),
+    ])
+    .await;
+
+    let mut prof = make_profile(
+        &server.base_url,
+        LlmProtocol::ChatCompletions,
+        StructuredOutputsMode::Strict,
+    );
+    prof.request_timeout_ms = 5_000;
+    prof.read_timeout_ms = 150;
+    prof.max_transport_retries = 2;
+
+    let client = LlmClient::new("primary", &prof)
+        .unwrap()
+        .with_base_retry_delay_ms(5);
+    let out = client
+        .translate_block(
+            &dummy_prefix(),
+            &dummy_block(),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .expect("must recover after SSE idle read timeout");
+    assert_eq!(out.response.think, "recovered");
+    assert_eq!(server.recorded_requests().len(), 2);
+}
+
+#[tokio::test]
+async fn prompt_cache_key_disable_and_http_400_auto_downgrade() {
+    // 1. HTTP 400 报 prompt_cache_key 未知时自动禁用并当场重试，后续请求也不再携带
+    let counter = Arc::new(AtomicUsize::new(0));
+    let counter_cl = Arc::clone(&counter);
+    let server = MockLlmServer::start_with_handler(Arc::new(move |req| {
+        let idx = counter_cl.fetch_add(1, Ordering::SeqCst);
+        if idx == 0 {
+            assert!(req.body_json.get("prompt_cache_key").is_some());
+            MockAction::Json {
+                status: 400,
+                headers: Vec::new(),
+                body: json!({
+                    "error": {
+                        "message": "Unknown parameter: 'prompt_cache_key'."
+                    }
+                }),
+                delay: Duration::ZERO,
+            }
+        } else {
+            assert!(
+                req.body_json.get("prompt_cache_key").is_none(),
+                "request #{idx} must omit prompt_cache_key after auto-downgrade"
+            );
+            MockAction::chat_ok(r#"{"think":"ok","items":[]}"#)
+        }
+    }))
+    .await;
+
+    let prof = make_profile(
+        &server.base_url,
+        LlmProtocol::ChatCompletions,
+        StructuredOutputsMode::Strict,
+    );
+    let client = LlmClient::new("primary", &prof)
+        .unwrap()
+        .with_base_retry_delay_ms(5);
+
+    // 首次调用：400 -> 自动降级并立即重试成功
+    let r1 = client
+        .translate_block(
+            &dummy_prefix(),
+            &dummy_block(),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(r1.is_ok());
+
+    // 第二次调用：直接不再发送 prompt_cache_key（1 次请求即成功）
+    let r2 = client
+        .translate_block(
+            &dummy_prefix(),
+            &dummy_block(),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(r2.is_ok());
+    assert_eq!(server.recorded_requests().len(), 3);
+
+    // 2. 通过 TOML send_prompt_cache_key = false 关闭注入且 stream = false 省略 stream
+    let server2 =
+        MockLlmServer::start_scripted(vec![MockAction::chat_ok(r#"{"think":"ok","items":[]}"#)])
+            .await;
+    let mut prof2 = make_profile(
+        &server2.base_url,
+        LlmProtocol::ChatCompletions,
+        StructuredOutputsMode::Strict,
+    );
+    prof2.send_prompt_cache_key = false;
+    prof2.stream = false;
+    prof2.parameters.insert("stream".to_string(), json!(true)); // 必须被拦截
+    let client2 = LlmClient::new("primary", &prof2).unwrap();
+    assert!(
+        client2
+            .translate_block(
+                &dummy_prefix(),
+                &dummy_block(),
+                None,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    let req2 = &server2.recorded_requests()[0];
+    assert!(req2.body_json.get("prompt_cache_key").is_none());
+    assert!(req2.body_json.get("stream").is_none());
+}
+
+#[tokio::test]
+async fn finish_reason_diagnostics_permanent_429_cloudflare_52x_and_retry_after_cap() {
+    // 1. finish_reason = "length"（Chat SSE）且 JSON 截断 -> LlmSemanticFailure 带入截断诊断
+    let truncated_sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"think\\\":\\\"truncated\"},\"finish_reason\":\"length\"}]}\n\n",
+        "data: [DONE]\n\n"
+    )
+    .as_bytes()
+    .to_vec();
+    let trunc_server = MockLlmServer::start_scripted(vec![
+        MockAction::sse_chunks(vec![(truncated_sse, Duration::ZERO)]),
+        MockAction::Json {
+            status: 200,
+            headers: Vec::new(),
+            body: json!({
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": "{\"think\":\"cut" },
+                    "finish_reason": "content_filter"
+                }]
+            }),
+            delay: Duration::ZERO,
+        },
+    ])
+    .await;
+    let prof = make_profile(
+        &trunc_server.base_url,
+        LlmProtocol::ChatCompletions,
+        StructuredOutputsMode::Strict,
+    );
+    let client = LlmClient::new("primary", &prof)
+        .unwrap()
+        .with_base_retry_delay_ms(5);
+    let fail1 = client
+        .translate_block(
+            &dummy_prefix(),
+            &dummy_block(),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .expect_err("truncated JSON must fail");
+    assert!(
+        fail1.message.contains("finish_reason=length"),
+        "expected length finish_reason in diagnostic: {}",
+        fail1.message
+    );
+    let fail2 = client
+        .translate_block(
+            &dummy_prefix(),
+            &dummy_block(),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .expect_err("filtered JSON must fail");
+    assert!(
+        fail2.message.contains("finish_reason=content_filter"),
+        "expected content_filter finish_reason in diagnostic: {}",
+        fail2.message
+    );
+
+    // 2. Responses SSE response.incomplete (max_output_tokens) + 截断 JSON -> 带入 incomplete 诊断
+    let resp_inc_sse = concat!(
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"{\\\"think\\\":\\\"cut\"}\n\n",
+        "event: response.incomplete\n",
+        "data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n"
+    )
+    .as_bytes()
+    .to_vec();
+    let resp_server = MockLlmServer::start_scripted(vec![MockAction::sse_chunks(vec![(
+        resp_inc_sse,
+        Duration::ZERO,
+    )])])
+    .await;
+    let resp_prof = make_profile(
+        &resp_server.base_url,
+        LlmProtocol::Responses,
+        StructuredOutputsMode::Strict,
+    );
+    let resp_client = LlmClient::new("primary", &resp_prof).unwrap();
+    let fail3 = resp_client
+        .translate_block(
+            &dummy_prefix(),
+            &dummy_block(),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .expect_err("incomplete responses JSON must fail");
+    assert!(
+        fail3.message.contains("incomplete:max_output_tokens"),
+        "expected incomplete reason in diagnostic: {}",
+        fail3.message
+    );
+
+    // 3. 永久 429（insufficient_quota）立即失败不重试
+    let perm429_server = MockLlmServer::start_scripted(vec![
+        MockAction::Json {
+            status: 429,
+            headers: vec![("Retry-After".to_string(), "0".to_string())],
+            body: json!({
+                "error": {
+                    "message": "You exceeded your current quota",
+                    "type": "insufficient_quota",
+                    "code": "insufficient_quota"
+                }
+            }),
+            delay: Duration::ZERO,
+        },
+        MockAction::chat_ok(r#"{"think":"should not reach","items":[]}"#),
+    ])
+    .await;
+    let perm_prof = make_profile(
+        &perm429_server.base_url,
+        LlmProtocol::ChatCompletions,
+        StructuredOutputsMode::Strict,
+    );
+    let perm_client = LlmClient::new("primary", &perm_prof)
+        .unwrap()
+        .with_base_retry_delay_ms(5);
+    let perm_err = perm_client
+        .translate_block(
+            &dummy_prefix(),
+            &dummy_block(),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("permanent 429 must fail immediately");
+    assert_eq!(perm_err.error_code(), "llm_http_error");
+    assert_eq!(
+        perm429_server.recorded_requests().len(),
+        1,
+        "permanent 429 must NOT retry"
+    );
+
+    // 4. Retry-After 超过 max_retry_after_ms 立即报致命错误不死等
+    let cap_server = MockLlmServer::start_scripted(vec![MockAction::Json {
+        status: 429,
+        headers: vec![("Retry-After".to_string(), "300".to_string())],
+        body: json!({"error": {"code": "rate_limit_exceeded"}}),
+        delay: Duration::ZERO,
+    }])
+    .await;
+    let mut cap_prof = make_profile(
+        &cap_server.base_url,
+        LlmProtocol::ChatCompletions,
+        StructuredOutputsMode::Strict,
+    );
+    cap_prof.max_retry_after_ms = 5_000;
+    let cap_client = LlmClient::new("primary", &cap_prof)
+        .unwrap()
+        .with_base_retry_delay_ms(5);
+    let started = std::time::Instant::now();
+    let cap_err = cap_client
+        .translate_block(
+            &dummy_prefix(),
+            &dummy_block(),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("huge Retry-After must abort immediately");
+    assert_eq!(cap_err.error_code(), "llm_retry_after_exceeded");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "must not sleep on oversized Retry-After"
+    );
+
+    // 5. Cloudflare 520 / 522 / 524 自动重试并成功恢复
+    let cf_server = MockLlmServer::start_scripted(vec![
+        MockAction::Text {
+            status: 520,
+            headers: Vec::new(),
+            body: "Web server returned an unknown error".to_string(),
+            delay: Duration::ZERO,
+        },
+        MockAction::Text {
+            status: 522,
+            headers: Vec::new(),
+            body: "Connection timed out".to_string(),
+            delay: Duration::ZERO,
+        },
+        MockAction::Text {
+            status: 524,
+            headers: Vec::new(),
+            body: "A timeout occurred".to_string(),
+            delay: Duration::ZERO,
+        },
+        MockAction::chat_ok(r#"{"think":"cf-ok","items":[]}"#),
+    ])
+    .await;
+    let cf_prof = make_profile(
+        &cf_server.base_url,
+        LlmProtocol::ChatCompletions,
+        StructuredOutputsMode::Strict,
+    );
+    let cf_client = LlmClient::new("primary", &cf_prof)
+        .unwrap()
+        .with_base_retry_delay_ms(5);
+    let cf_out = cf_client
+        .translate_block(
+            &dummy_prefix(),
+            &dummy_block(),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .expect("must recover after Cloudflare 520/522/524");
+    assert_eq!(cf_out.response.think, "cf-ok");
+    assert_eq!(cf_server.recorded_requests().len(), 4);
 }

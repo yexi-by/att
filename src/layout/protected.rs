@@ -19,10 +19,13 @@ pub(crate) fn is_rpgm_unit(unit: &ResolvedUnit) -> bool {
             .is_some_and(|k| k.starts_with("rpgm_"))
 }
 
+/// 按源文本中的 `ProtectedSpan` 字节区间切分自然文本与受保护控制段。
+/// 当 `fallback_rpgm_scan == false`（即调用方已提供 `extract` 阶段按 `ConsumerProfile` + `EngineFlavor`
+/// 落库的可信 `protected_spans`）时，绝不盲扫未声明的反斜杠/ESC/`0x0C` 控制码。
 pub(crate) fn segment_source_text<'a>(
     text: &'a str,
     spans: &[ProtectedSpan],
-    is_rpgm: bool,
+    fallback_rpgm_scan: bool,
 ) -> Vec<Segment<'a>> {
     let mut protected: Vec<(usize, usize)> = Vec::new();
     for span in spans {
@@ -70,13 +73,15 @@ pub(crate) fn segment_source_text<'a>(
     }
 
     let merged = merge_ranges(protected);
-    scan_with_protected_ranges(text, &merged, is_rpgm)
+    scan_with_protected_ranges(text, &merged, fallback_rpgm_scan)
 }
 
+/// 按源单元声明的 `ProtectedSpan` 字面量配额切分目标译文。
+/// 当 `fallback_rpgm_scan == false` 时仅信任 `spans`（及 ATT 掩码 token），不盲扫未声明的 RPG Maker 控制码。
 pub(crate) fn segment_target_text<'a>(
     text: &'a str,
     spans: &[ProtectedSpan],
-    is_rpgm: bool,
+    fallback_rpgm_scan: bool,
 ) -> Vec<Segment<'a>> {
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
     for span in spans {
@@ -125,37 +130,40 @@ pub(crate) fn segment_target_text<'a>(
     }
 
     let merged = merge_ranges(occupied);
-    scan_with_protected_ranges(text, &merged, is_rpgm)
+    scan_with_protected_ranges(text, &merged, fallback_rpgm_scan)
 }
 
 fn scan_with_protected_ranges<'a>(
     text: &'a str,
     protected: &[(usize, usize)],
-    is_rpgm: bool,
+    fallback_rpgm_scan: bool,
 ) -> Vec<Segment<'a>> {
     let mut out = Vec::new();
     let mut cursor = 0usize;
     for &(start, end) in protected {
         if cursor < start {
-            scan_builtin_controls(&text[cursor..start], is_rpgm, &mut out);
+            scan_builtin_controls(&text[cursor..start], fallback_rpgm_scan, &mut out);
         }
         out.push(Segment::Control(&text[start..end]));
         cursor = end;
     }
     if cursor < text.len() {
-        scan_builtin_controls(&text[cursor..], is_rpgm, &mut out);
+        scan_builtin_controls(&text[cursor..], fallback_rpgm_scan, &mut out);
     }
     out
 }
 
-fn scan_builtin_controls<'a>(slice: &'a str, is_rpgm: bool, out: &mut Vec<Segment<'a>>) {
+fn scan_builtin_controls<'a>(slice: &'a str, fallback_rpgm_scan: bool, out: &mut Vec<Segment<'a>>) {
     let mut natural_start = 0usize;
     let mut i = 0usize;
 
     while i < slice.len() {
         let rest = &slice[i..];
-        let control_len = match_att_short_token(rest)
-            .or_else(|| is_rpgm.then(|| match_rpgm_control(rest)).flatten());
+        let control_len = match_att_short_token(rest).or_else(|| {
+            fallback_rpgm_scan
+                .then(|| match_rpgm_control(rest))
+                .flatten()
+        });
 
         if let Some(len) = control_len {
             if natural_start < i {
@@ -404,6 +412,24 @@ mod tests {
                 Segment::Natural("A"),
                 Segment::Control("\x0C"),
                 Segment::Natural("B"),
+            ]
+        );
+    }
+
+    #[test]
+    fn trusted_spans_mode_skips_blind_rpgm_control_scanning() {
+        let spans = vec![ProtectedSpan::Opaque {
+            token: "⟪v1⟫".into(),
+            original: r"\V[1]".into(),
+            start_byte: 0,
+            end_byte: 5,
+        }];
+        let segs = segment_target_text(r"\V[1]\PX[5]\C[1]A", &spans, false);
+        assert_eq!(
+            segs,
+            vec![
+                Segment::Control(r"\V[1]"),
+                Segment::Natural(r"\PX[5]\C[1]A"),
             ]
         );
     }

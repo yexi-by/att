@@ -1,8 +1,8 @@
 use att::ir::ProtectedSpan;
 use att::language::{
     AdmissionConfig, OPAQUE_BOUNDARY_CHAR, admit_source_text, admit_unit_source,
-    extract_natural_text_from_masked, extract_natural_text_from_spans, normalize_bcp47,
-    review_translation, review_unit_translation,
+    check_adjacent_overlap, check_terminology_mismatch, extract_natural_text_from_masked,
+    extract_natural_text_from_spans, normalize_bcp47, review_translation, review_unit_translation,
 };
 
 #[test]
@@ -341,5 +341,205 @@ fn legacy_v1_boundary_semantics_preserved() {
     assert_eq!(
         review_translation("ja", "zh-Hans", "テスト", "测试ゝゞ", &[]),
         vec!["unexpected_script".to_string()]
+    );
+}
+
+#[test]
+fn check_terminology_mismatch_uses_longest_non_overlapping_and_slash_alternatives() {
+    let terms = vec![
+        ("魔法".to_string(), "魔法".to_string()),
+        ("黒魔法".to_string(), "黑魔术".to_string()),
+        ("MP".to_string(), "魔力 / MP".to_string()),
+        ("聖剣".to_string(), "圣剑／神圣之剑".to_string()),
+        ("N".to_string(), "北".to_string()),
+    ];
+
+    // 最长不重叠匹配：命中「黒魔法」时不得因较短子串「魔法」产生误报
+    assert!(!check_terminology_mismatch(
+        "黒魔法を使う",
+        "施放黑魔术",
+        &[],
+        &terms,
+    ));
+    assert!(check_terminology_mismatch(
+        "黒魔法を使う",
+        "施放暗术",
+        &[],
+        &terms,
+    ));
+
+    // 多译法 `/` 与 `／` 任一命中即通过
+    assert!(!check_terminology_mismatch(
+        "MPが足りない",
+        "魔力不足",
+        &[],
+        &terms,
+    ));
+    assert!(!check_terminology_mismatch(
+        "MPが足りない",
+        "MP不足",
+        &[],
+        &terms,
+    ));
+    assert!(check_terminology_mismatch(
+        "MPが足りない",
+        "能量不足",
+        &[],
+        &terms,
+    ));
+    assert!(!check_terminology_mismatch(
+        "聖剣を装備した",
+        "装备了神圣之剑",
+        &[],
+        &terms,
+    ));
+
+    // ASCII 词界保护：`CAMP` 内部不误命中 `MP`
+    assert!(!check_terminology_mismatch("CAMP", "营地", &[], &terms));
+
+    // 受保护控制符会被剥离，`\N[1]` 中的 `N` 不误命中术语 `N -> 北`
+    let spans = vec![ProtectedSpan::Opaque {
+        token: "⟪n1⟫".into(),
+        original: "\\N[1]".into(),
+        start_byte: 0,
+        end_byte: 5,
+    }];
+    assert!(!check_terminology_mismatch(
+        "\\N[1]は聖剣を手に入れた",
+        "\\N[1]获得了圣剑",
+        &spans,
+        &terms,
+    ));
+    assert!(check_terminology_mismatch(
+        "\\N[1]は聖剣を手に入れた",
+        "\\N[1]获得了铁剑",
+        &spans,
+        &terms,
+    ));
+}
+
+#[test]
+fn check_adjacent_overlap_detects_bleed_and_duplication_without_short_false_positives() {
+    // 原文明显不同但译文完全照抄 -> 命中
+    assert!(check_adjacent_overlap(
+        "森の奥に古い神殿があるらしい。",
+        "听说森林深处有一座古老的神殿。",
+        "まずは村長に話を聞いてみよう。",
+        "听说森林深处有一座古老的神殿！",
+    ));
+
+    // 原文明显不同但上一句吞并了下一句译文（串句）-> 命中
+    assert!(check_adjacent_overlap(
+        "ここは危険だから早く逃げよう。",
+        "这里很危险我们快逃吧，别忘了带上钥匙。",
+        "鍵を持っていくのを忘れるなよ。",
+        "这里很危险我们快逃吧。",
+    ));
+
+    // 短句应答排除误报
+    assert!(!check_adjacent_overlap(
+        "わかりました。",
+        "我知道了。",
+        "承知しました。",
+        "我知道了。",
+    ));
+    assert!(!check_adjacent_overlap("はい", "好的", "ええ", "好的"));
+
+    // 原文高度相似的模板句不误报
+    assert!(!check_adjacent_overlap(
+        "赤のポーションを手に入れた！",
+        "获得了红色药水！",
+        "青のポーションを手に入れた！",
+        "获得了蓝色药水！",
+    ));
+
+    // 正常相邻句不误报
+    assert!(!check_adjacent_overlap(
+        "ここは静かな村だな。",
+        "这里真是个安静的村庄啊。",
+        "ここで少し休んでいこう。",
+        "我们就在这里稍微休息一下吧。",
+    ));
+
+    // 英文长句重复命中、短句不误报
+    assert!(check_adjacent_overlap(
+        "森の奥に古い神殿があるらしい。",
+        "There is an ancient temple deep inside the forest.",
+        "まずは村長に話を聞いてみよう。",
+        "There is an ancient temple deep inside the forest.",
+    ));
+    assert!(!check_adjacent_overlap(
+        "ありがとう",
+        "Thank you",
+        "感謝する",
+        "Thank you",
+    ));
+}
+
+#[test]
+fn review_handles_blank_target_script_missing_and_non_ja_en_source_residuals() {
+    // 空/纯空白译文必须报告 target_script_missing
+    assert!(
+        review_translation("ja", "zh-Hans", "説明", "", &[])
+            .contains(&"target_script_missing".to_string())
+    );
+    assert!(
+        review_translation("ja", "zh-Hans", "説明", "   \t\n　", &[])
+            .contains(&"target_script_missing".to_string())
+    );
+    let spans = vec![ProtectedSpan::Opaque {
+        token: "⟪v1⟫".into(),
+        original: "\\V[1]".into(),
+        start_byte: 4,
+        end_byte: 9,
+    }];
+    assert!(
+        review_unit_translation("ja", "zh-Hans", "HPは\\V[1]", "\\V[1]", &spans, &[])
+            .contains(&"target_script_missing".to_string())
+    );
+
+    // 韩语 / 俄语 / 阿拉伯语 / 泰语 / 中文->英文 / 法语->中文 的源语脚本残留检测
+    assert_eq!(
+        review_translation("ko", "zh-Hans", "계속하시겠습니까?", "要계속吗？", &[]),
+        vec!["source_residual".to_string()]
+    );
+    assert_eq!(
+        review_translation("ko", "zh-Hans", "계속", "继续", &[]),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        review_translation("ko", "zh-Hans", "계속", "계속继续", &["계속".into()]),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        review_translation("ru", "zh-Hans", "Продолжить", "继续 Продолжить", &[]),
+        vec!["source_residual".to_string()]
+    );
+    assert_eq!(
+        review_translation("ar", "zh-Hans", "متابعة", "继续 متابعة", &[]),
+        vec!["source_residual".to_string()]
+    );
+    assert_eq!(
+        review_translation("th", "zh-Hans", "ดำเนินการ", "继续 ดำเนินการ", &[]),
+        vec!["source_residual".to_string()]
+    );
+    assert_eq!(
+        review_translation("zh-Hans", "en-US", "开始游戏", "Start 游戏", &[]),
+        vec!["source_residual".to_string()]
+    );
+    // 同文字体系（繁中 -> 简中）不误报 source_residual
+    assert_eq!(
+        review_translation("zh-Hant", "zh-Hans", "開始遊戲", "开始游戏", &[]),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        review_translation(
+            "fr",
+            "zh-Hans",
+            "Appuyez sur le bouton",
+            "请按 sur le bouton",
+            &[],
+        ),
+        vec!["source_residual".to_string()]
     );
 }

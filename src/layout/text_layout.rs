@@ -39,14 +39,14 @@ pub fn layout_text(
     let full_segments = segment_target_text(text, spans, is_rpgm);
     let hard_lines = split_segments_by_newline(&full_segments);
 
-    let mut working_lines = Vec::new();
+    let mut working_lines: Vec<WorkingLine<'_>> = Vec::new();
     let mut wrapping_stack: Vec<&'static str> = Vec::new();
 
     for hard_line in hard_lines {
         let tokens = scan_line_segments(&hard_line);
         let semantic_indent_required = continuation_indent
             && !wrapping_stack.is_empty()
-            && continuation_indent_position(&tokens).is_some();
+            && continuation_indent_token_index(&tokens).is_some();
         let first_indent_cells = if semantic_indent_required {
             CONTINUATION_INDENT_CELLS
         } else {
@@ -64,15 +64,13 @@ pub fn layout_text(
                     continuation_indent,
                 )
             }
-            _ => vec![join_tokens(&tokens)],
+            _ => vec![tokens],
         };
 
-        for (index, line_str) in wrapped.into_iter().enumerate() {
-            let segs = segment_target_text(&line_str, spans, is_rpgm);
-            let line_tokens = scan_line_segments(&segs);
+        for (index, line_tokens) in wrapped.into_iter().enumerate() {
             update_wrapping_stack(&line_tokens, &mut wrapping_stack);
             working_lines.push(WorkingLine {
-                text: line_str,
+                tokens: line_tokens,
                 automatically_generated_continuation: index > 0,
                 semantic_indent_required: index == 0 && semantic_indent_required,
             });
@@ -80,14 +78,13 @@ pub fn layout_text(
     }
 
     if continuation_indent {
-        apply_continuation_indents(&mut working_lines, spans, is_rpgm);
+        apply_continuation_indents(&mut working_lines);
     }
 
     let mut max_overflow_cells: Option<usize> = None;
     if let Some(limit) = max_cells {
         for line in &working_lines {
-            let segs = segment_target_text(&line.text, spans, is_rpgm);
-            let w = line_width(&scan_line_segments(&segs));
+            let w = line_width(&line.tokens);
             if w > limit {
                 max_overflow_cells = Some(max_overflow_cells.map_or(w, |cur| cur.max(w)));
             }
@@ -96,7 +93,7 @@ pub fn layout_text(
 
     let joined = working_lines
         .iter()
-        .map(|l| l.text.as_str())
+        .map(|l| join_tokens(&l.tokens))
         .collect::<Vec<_>>()
         .join("\n");
 
@@ -107,8 +104,8 @@ pub fn layout_text(
     }
 }
 
-struct WorkingLine {
-    text: String,
+struct WorkingLine<'a> {
+    tokens: Vec<DisplayToken<'a>>,
     automatically_generated_continuation: bool,
     semantic_indent_required: bool,
 }
@@ -239,16 +236,16 @@ struct DpCost {
     total_lines: usize,
 }
 
-fn wrap_line(
-    tokens: &[DisplayToken<'_>],
+fn wrap_line<'a>(
+    tokens: &[DisplayToken<'a>],
     spans: &[ProtectedSpan],
     max_cells: usize,
     first_indent_cells: usize,
     initial_stack: &[&'static str],
     reserve_continuation_indent: bool,
-) -> Vec<String> {
+) -> Vec<Vec<DisplayToken<'a>>> {
     if tokens.is_empty() {
-        return vec![String::new()];
+        return vec![Vec::new()];
     }
 
     let stack_nonempty_at = compute_stack_nonempty_positions(tokens, initial_stack);
@@ -282,18 +279,18 @@ fn wrap_line(
     }
 
     // 若不存在满足 valid_output_range 的断点（如单个行首禁则字符），则回退为整行输出
-    vec![join_tokens(tokens)]
+    vec![tokens.to_vec()]
 }
 
-fn solve_dp(
-    tokens: &[DisplayToken<'_>],
+fn solve_dp<'a>(
+    tokens: &[DisplayToken<'a>],
     candidates: &[BreakCandidate],
     max_cells: usize,
     first_indent_cells: usize,
     stack_nonempty_at: &[bool],
     reserve_continuation_indent: bool,
     strict_limit: bool,
-) -> Option<Vec<String>> {
+) -> Option<Vec<Vec<DisplayToken<'a>>>> {
     let mut prefix_width = Vec::with_capacity(tokens.len() + 1);
     prefix_width.push(0usize);
     for t in tokens {
@@ -432,11 +429,11 @@ fn solve_dp(
         let dec = decisions.get(start).copied().flatten()?;
         match dec.next {
             None => {
-                output.push(join_tokens(&tokens[start..]));
+                output.push(tokens[start..].to_vec());
                 break;
             }
             Some(cand) => {
-                output.push(join_tokens(&tokens[start..cand.head_end]));
+                output.push(tokens[start..cand.head_end].to_vec());
                 start = cand.tail_start;
             }
         }
@@ -671,43 +668,42 @@ fn join_tokens(tokens: &[DisplayToken<'_>]) -> String {
     out
 }
 
-fn apply_continuation_indents(lines: &mut [WorkingLine], spans: &[ProtectedSpan], is_rpgm: bool) {
+fn apply_continuation_indents(lines: &mut [WorkingLine<'_>]) {
     let mut wrapping_stack = Vec::new();
     for line in lines {
-        let segs = segment_target_text(&line.text, spans, is_rpgm);
-        let tokens = scan_line_segments(&segs);
         let insert_at = if (line.automatically_generated_continuation
             || line.semantic_indent_required)
             && !wrapping_stack.is_empty()
         {
-            continuation_indent_position(&tokens)
+            continuation_indent_token_index(&line.tokens)
         } else {
             None
         };
-        if let Some(pos) = insert_at {
-            line.text.insert_str(pos, FULLWIDTH_INDENT);
-            let updated_segs = segment_target_text(&line.text, spans, is_rpgm);
-            let updated_tokens = scan_line_segments(&updated_segs);
-            update_wrapping_stack(&updated_tokens, &mut wrapping_stack);
-        } else {
-            update_wrapping_stack(&tokens, &mut wrapping_stack);
+        if let Some(tok_idx) = insert_at {
+            line.tokens.insert(
+                tok_idx,
+                DisplayToken {
+                    text: FULLWIDTH_INDENT,
+                    kind: DisplayTokenKind::Whitespace,
+                    width_cells: CONTINUATION_INDENT_CELLS,
+                },
+            );
         }
+        update_wrapping_stack(&line.tokens, &mut wrapping_stack);
     }
 }
 
-fn continuation_indent_position(tokens: &[DisplayToken<'_>]) -> Option<usize> {
-    let mut insert_at = 0usize;
+fn continuation_indent_token_index(tokens: &[DisplayToken<'_>]) -> Option<usize> {
     let mut first_non_control = 0usize;
     while first_non_control < tokens.len()
         && tokens[first_non_control].kind == DisplayTokenKind::Control
     {
-        insert_at += tokens[first_non_control].text.len();
         first_non_control += 1;
     }
     tokens
         .get(first_non_control)
         .is_some_and(|t| t.kind == DisplayTokenKind::Visible)
-        .then_some(insert_at)
+        .then_some(first_non_control)
 }
 
 fn update_wrapping_stack(tokens: &[DisplayToken<'_>], stack: &mut Vec<&'static str>) {
@@ -1086,5 +1082,32 @@ mod tests {
         assert_eq!(balanced.text, "「甲乙丙，\n　丁，\n　戊己」");
         assert_eq!(balanced.max_overflow_cells, Some(10));
         assert_eq!(balanced.limit_cells, Some(2));
+    }
+
+    #[test]
+    fn segments_whole_text_once_so_spans_quota_is_not_duplicated_per_line() {
+        // 仅第 1 行的 `*` 属于 ProtectedSpan；第 2 行的 `*` 为普通可见字符，
+        // U+3000 续行缩进应插在第 2 行 `*` 之前，且计入可见宽度。
+        let star_span = vec![ProtectedSpan::Opaque {
+            token: "⟪p1⟫".into(),
+            original: "*".into(),
+            start_byte: 3,
+            end_byte: 4,
+        }];
+        let out = layout_text("「*甲\n*乙」", &star_span, false, Some(3), true);
+        assert_eq!(out.text, "「*甲\n　*乙」");
+        // 第 2 行：`　`(2) + `*`(1) + `乙`(2) + `」`(2) = 7 cells > 6 cells
+        assert_eq!(out.max_overflow_cells, Some(7));
+
+        // 仅第 1 行的 `「` 受保护（Control，不压入括号栈），第 2 行的 `「` 属可见字符（压入括号栈），
+        // 因此第 2 行不缩进，第 3 行缩进！
+        let quote_span = vec![ProtectedSpan::Opaque {
+            token: "⟪p1⟫".into(),
+            original: "「".into(),
+            start_byte: 0,
+            end_byte: "「".len(),
+        }];
+        let q_out = layout_text("「甲\n「乙\n丙」", &quote_span, false, None, true);
+        assert_eq!(q_out.text, "「甲\n「乙\n　丙」");
     }
 }

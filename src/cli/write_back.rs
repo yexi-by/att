@@ -1,14 +1,21 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use clap::Args;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::adapter::{WriteBackInput, adapter_for, validate_isolated_target_root};
 use crate::cli::{Cli, CommandOutput};
 use crate::config::AppConfig;
-use crate::db::Database;
+use crate::db::{Database, ProjectLock};
 use crate::error::{AttError, AttResult};
-use crate::ir::{AdapterKind, ResolvedUnit, ResourceKind, RunCommand, RunStatus};
+use crate::ir::{
+    AdapterKind, EngineFlavor, ProtectedSpan, ResolvedUnit, ResourceKind, RunCommand, RunStatus,
+    UnitStatus,
+};
+use crate::kernel::placeholders::{
+    validate_restored_patch_text_for_unit, validate_translation_invariants,
+};
 use crate::layout::{
     LayoutOptions, LayoutRules, WriteBackUnit, apply_write_back_layout_with_spans,
 };
@@ -33,6 +40,16 @@ pub struct WriteBackArgs {
 }
 
 pub fn run(cli: &Cli, args: &WriteBackArgs) -> AttResult<CommandOutput> {
+    if cli.config.is_some() {
+        let _ = AppConfig::load(cli.config.as_deref(), false)?;
+    }
+    if !cli.db.is_file() {
+        return Err(AttError::fatal(
+            "db_not_found",
+            format!("database not found: {}", cli.db.display()),
+        ));
+    }
+    let _lock = ProjectLock::try_acquire(&cli.db)?;
     let mut db = Database::open_existing(&cli.db)?;
     let project = db.get_project()?;
     let (cfg, _) = AppConfig::load(cli.config.as_deref(), false)?;
@@ -48,6 +65,15 @@ pub fn run(cli: &Cli, args: &WriteBackArgs) -> AttResult<CommandOutput> {
     // 2. 加载待回写单元与受保护片段
     let resolved_units = db.load_resolved_units(project.project_id)?;
     let spans_by_unit = db.load_unit_protected_spans(project.project_id)?;
+
+    // 2.5 排版前强不变量与占位符守卫（零文件写出前拦截脏数据）
+    validate_write_back_units(
+        "pre_layout",
+        project.adapter,
+        project.engine_flavor,
+        &resolved_units,
+        &spans_by_unit,
+    )?;
 
     // 3. 在内存中加载并校验 LayoutRules（退出码 2 时零数据库与磁盘写入）
     let new_layout_rules: Option<LayoutRules> = match &args.layout_rules {
@@ -109,6 +135,16 @@ pub fn run(cli: &Cli, args: &WriteBackArgs) -> AttResult<CommandOutput> {
             u
         })
         .collect();
+
+    // 4.5 排版后强不变量与占位符守卫（防止排版阶段破坏占位符或单行约束）
+    validate_write_back_units(
+        "post_layout",
+        project.adapter,
+        project.engine_flavor,
+        &final_units,
+        &spans_by_unit,
+    )?;
+
     let units_total = final_units.len();
 
     // 5. 执行 FormatAdapter::write_back 并提交数据库运行元数据
@@ -181,25 +217,103 @@ pub fn run(cli: &Cli, args: &WriteBackArgs) -> AttResult<CommandOutput> {
         "roundtrip_verified": wb_report.roundtrip_verified,
         "units_total": units_total,
         "layout_warnings": layout_warnings,
+        "adapter_warnings": wb_report.warnings,
         "last_write_back_at": last_write_back_at,
     });
 
-    let warning_strings: Vec<String> = layout_warnings
+    let mut warning_strings: Vec<String> = layout_warnings
         .iter()
         .map(|w| format!("{}: {}", w.code, w.message))
         .collect();
+    for w in &wb_report.warnings {
+        warning_strings.push(w.to_warning_line());
+    }
 
     let human = format!(
-        "Wrote back {} unit(s) across {} file(s) (copied={}, fallback_source={}, layout_warnings={}) to {}",
+        "Wrote back {} unit(s) across {} file(s) (copied={}, fallback_source={}, layout_warnings={}, adapter_warnings={}) to {}",
         wb_report.units_written,
         wb_report.files_written,
         wb_report.files_copied,
         wb_report.units_fallback_source,
-        warning_strings.len(),
+        layout_warnings.len(),
+        wb_report.warnings.len(),
         args.out.display()
     );
 
     let mut out = CommandOutput::new(data, human);
     out.warnings = warning_strings;
     Ok(out)
+}
+
+fn validate_write_back_units(
+    stage: &'static str,
+    adapter: AdapterKind,
+    engine_flavor: Option<EngineFlavor>,
+    units: &[ResolvedUnit],
+    spans_by_unit: &HashMap<i64, Vec<ProtectedSpan>>,
+) -> AttResult<()> {
+    let mut violations: Vec<Value> = Vec::new();
+
+    for unit in units {
+        if !matches!(unit.status, UnitStatus::Translated | UnitStatus::Patched) {
+            continue;
+        }
+        let spans = spans_by_unit
+            .get(&unit.unit_id)
+            .map_or(&[][..], Vec::as_slice);
+
+        if let Err(msg) = validate_restored_patch_text_for_unit(
+            adapter,
+            engine_flavor,
+            Some(unit.kind),
+            unit.role,
+            Some(&unit.locator_json),
+            &unit.source_text,
+            spans,
+            &unit.final_text,
+        ) {
+            violations.push(json!({
+                "unit_id": unit.unit_id,
+                "stage": stage,
+                "scope_key": unit.scope_key,
+                "group_key": unit.group_key,
+                "unit_key": unit.unit_key,
+                "role": unit.role,
+                "reason": "protected_span_mismatch",
+                "message": msg,
+            }));
+        }
+
+        if let Err(msg) =
+            validate_translation_invariants(&unit.source_text, &unit.final_text, unit.role)
+        {
+            violations.push(json!({
+                "unit_id": unit.unit_id,
+                "stage": stage,
+                "scope_key": unit.scope_key,
+                "group_key": unit.group_key,
+                "unit_key": unit.unit_key,
+                "role": unit.role,
+                "reason": "translation_invariant_violation",
+                "message": msg,
+            }));
+        }
+    }
+
+    if !violations.is_empty() {
+        let count = violations.len();
+        return Err(AttError::validation_with_details(
+            "write_back_validation_failed",
+            format!(
+                "write-back aborted: {count} validation violation(s) detected at `{stage}`; no files were written"
+            ),
+            json!({
+                "stage": stage,
+                "violation_count": count,
+                "violations": violations,
+            }),
+        ));
+    }
+
+    Ok(())
 }

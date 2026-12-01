@@ -892,3 +892,428 @@ fn validate_restored_patch_text_handles_shared_delimiters_and_opaque_containing_
     assert!(validate_restored_patch_text(&angle_with_br, "<br> <hi>").is_ok());
     assert!(validate_restored_patch_text(&angle_with_br, "<br> <hi").is_err());
 }
+
+#[test]
+fn apply_patches_enforces_hard_invariants_and_recomputes_review_flags() {
+    use att::ir::ResourceKind;
+
+    let (_tmp, mut db, pid) = setup_two_scope_db();
+    let all = db.query_units(pid, &QueryFilter::default()).unwrap();
+    let speaker = &all.results[0];
+    let body = &all.results[1];
+    let choice1 = &all.results[3];
+
+    // 1. 拦截空/纯空白译文、\r、\0、BOM 以及单行角色含 \n（退出码 2 且整批回滚）
+    for bad_text in [
+        "",
+        "   \t\u{3000}",
+        "爱丽丝\r",
+        "爱丽丝\0",
+        "\u{FEFF}爱丽丝",
+        "爱\n丽丝",
+    ] {
+        let err = db
+            .apply_patches(
+                pid,
+                &[PatchEntry {
+                    unit_id: speaker.unit_id,
+                    translated_text: bad_text.to_string(),
+                    expected_source_hash: Some(speaker.source_hash.clone()),
+                    clear_review_flags: false,
+                }],
+                false,
+                &|u, txt| validate_restored_patch_text(&u.protected_spans, txt),
+            )
+            .expect_err(&format!("must reject bad_text={bad_text:?}"));
+        assert_eq!(err.exit_code(), 2);
+        assert_eq!(
+            err.details().unwrap()["conflicts"][0]["reason"],
+            "translation_invariant_violation"
+        );
+    }
+
+    // Choice 单行角色同样拒绝 \n；Body 允许 \n
+    let err_choice = db
+        .apply_patches(
+            pid,
+            &[PatchEntry {
+                unit_id: choice1.unit_id,
+                translated_text: "否\n取消".to_string(),
+                expected_source_hash: None,
+                clear_review_flags: false,
+            }],
+            false,
+            &|u, txt| validate_restored_patch_text(&u.protected_spans, txt),
+        )
+        .expect_err("single-line Choice must reject newline");
+    assert_eq!(err_choice.exit_code(), 2);
+
+    db.apply_patches(
+        pid,
+        &[PatchEntry {
+            unit_id: body.unit_id,
+            translated_text: "HP恢复到了\n\\V[12]！".to_string(),
+            expected_source_hash: Some(body.source_hash.clone()),
+            clear_review_flags: false,
+        }],
+        false,
+        &|u, txt| validate_restored_patch_text(&u.protected_spans, txt),
+    )
+    .expect("Body role allows newline");
+
+    // 2. 预置旧审校标记，写入干净中文后自动消除；写入含假名残余则自动标出 source_residual
+    db.connection()
+        .execute(
+            "UPDATE units SET review_flags_json = '[\"stale_patch_source_changed\",\"source_residual\"]' WHERE unit_id = ?1",
+            [speaker.unit_id],
+        )
+        .unwrap();
+
+    db.apply_patches(
+        pid,
+        &[PatchEntry {
+            unit_id: speaker.unit_id,
+            translated_text: "爱丽丝".to_string(),
+            expected_source_hash: None,
+            clear_review_flags: false,
+        }],
+        false,
+        &|_, _| Ok(()),
+    )
+    .unwrap();
+    let q_clean = db
+        .query_units(
+            pid,
+            &QueryFilter {
+                unit_ids: vec![speaker.unit_id],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(q_clean.results[0].review_flags.is_empty());
+
+    // 写入含未放行假名的译文 -> 自动重算出 source_residual
+    db.apply_patches(
+        pid,
+        &[PatchEntry {
+            unit_id: speaker.unit_id,
+            translated_text: "爱丽丝アリス".to_string(),
+            expected_source_hash: None,
+            clear_review_flags: false,
+        }],
+        false,
+        &|_, _| Ok(()),
+    )
+    .unwrap();
+    let q_res = db
+        .query_units(
+            pid,
+            &QueryFilter {
+                unit_ids: vec![speaker.unit_id],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(q_res.results[0].review_flags, vec!["source_residual"]);
+
+    // 写入 terms 资源：未遵循术语时自动标出 terminology_mismatch，遵循后消除
+    db.upsert_resource(
+        pid,
+        ResourceKind::Terms,
+        &json!({
+            "version": 1,
+            "terms": [{"source": "アリス", "target": "アリス"}]
+        }),
+    )
+    .unwrap();
+    db.apply_patches(
+        pid,
+        &[PatchEntry {
+            unit_id: speaker.unit_id,
+            translated_text: "爱丽丝".to_string(),
+            expected_source_hash: None,
+            clear_review_flags: false,
+        }],
+        false,
+        &|_, _| Ok(()),
+    )
+    .unwrap();
+    let q_term_mismatch = db
+        .query_units(
+            pid,
+            &QueryFilter {
+                unit_ids: vec![speaker.unit_id],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        q_term_mismatch.results[0].review_flags,
+        vec!["terminology_mismatch"]
+    );
+
+    // 遵循 terms 资源且 allowed_terms 放行 `アリス` -> 不再报 source_residual 与 terminology_mismatch
+    db.apply_patches(
+        pid,
+        &[PatchEntry {
+            unit_id: speaker.unit_id,
+            translated_text: "爱丽丝アリス".to_string(),
+            expected_source_hash: None,
+            clear_review_flags: false,
+        }],
+        false,
+        &|_, _| Ok(()),
+    )
+    .unwrap();
+    let q_allowed = db
+        .query_units(
+            pid,
+            &QueryFilter {
+                unit_ids: vec![speaker.unit_id],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(q_allowed.results[0].review_flags.is_empty());
+
+    // clear_review_flags = true 强制清空为 []（即使含残余假名与术语不一致）
+    db.apply_patches(
+        pid,
+        &[PatchEntry {
+            unit_id: speaker.unit_id,
+            translated_text: "测试です".to_string(),
+            expected_source_hash: None,
+            clear_review_flags: true,
+        }],
+        false,
+        &|_, _| Ok(()),
+    )
+    .unwrap();
+    let q_cleared = db
+        .query_units(
+            pid,
+            &QueryFilter {
+                unit_ids: vec![speaker.unit_id],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(q_cleared.results[0].review_flags.is_empty());
+
+    // \u{000c} 换页符豁免校验（复用 placeholders::validate_translation_invariants）
+    assert!(
+        att::kernel::placeholders::validate_translation_invariants(
+            "\u{000c}",
+            "\u{000c}",
+            UnitRole::Body
+        )
+        .is_ok()
+    );
+    assert!(
+        att::kernel::placeholders::validate_translation_invariants("テスト", "   ", UnitRole::Body)
+            .is_err()
+    );
+}
+
+#[test]
+fn reset_units_to_pending_and_batch_reset_operation_and_query_enhancements() {
+    use att::db::repo::{PatchOperation, ResetToPendingFilter};
+
+    let (_tmp, mut db, pid) = setup_two_scope_db();
+    // 给 g0 设置 context_note 并把 choice_1 设为 skipped 以验证不会被误重置
+    db.connection()
+        .execute(
+            "UPDATE groups SET context_note = '宿屋での会話' WHERE group_key = 'ev1:p0:c0'",
+            [],
+        )
+        .unwrap();
+
+    let all = db.query_units(pid, &QueryFilter::default()).unwrap();
+    let u_speaker = all.results[0].unit_id;
+    let u_body = all.results[1].unit_id;
+    let u_choice0 = all.results[2].unit_id;
+    let u_choice1 = all.results[3].unit_id;
+    let speaker_hash = all.results[0].source_hash.clone();
+
+    db.connection()
+        .execute(
+            "UPDATE units SET status = 'translated', translated_text = '爱丽丝', review_flags_json = '[\"source_residual\"]', retry_count = 2 WHERE unit_id = ?1",
+            [u_speaker],
+        )
+        .unwrap();
+    db.connection()
+        .execute(
+            "UPDATE units SET status = 'rejected', error_json = '{\"code\":\"err\"}', retry_count = 3 WHERE unit_id = ?1",
+            [u_body],
+        )
+        .unwrap();
+    db.connection()
+        .execute(
+            "UPDATE units SET status = 'patched', translated_text = '<msg>是</msg>', review_flags_json = '[\"stale_patch_source_changed\"]' WHERE unit_id = ?1",
+            [u_choice0],
+        )
+        .unwrap();
+    db.connection()
+        .execute(
+            "UPDATE units SET status = 'skipped' WHERE unit_id = ?1",
+            [u_choice1],
+        )
+        .unwrap();
+
+    // Query 增强：--role + --source-file（兼容反斜杠）+ 暴露 context_note / source_file
+    let q_role = db
+        .query_units(
+            pid,
+            &QueryFilter {
+                role: Some(UnitRole::Speaker),
+                source_file: Some("data\\Map001.json".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(q_role.total_matched, 1);
+    assert_eq!(q_role.results[0].unit_id, u_speaker);
+    assert_eq!(q_role.results[0].source_file, "data/Map001.json");
+    assert_eq!(q_role.results[0].context_note, "宿屋での会話");
+
+    // 1. reset_units_to_pending 空条件报错防误清全库
+    let err_empty = db
+        .reset_units_to_pending(pid, &ResetToPendingFilter::default(), false)
+        .unwrap_err();
+    assert_eq!(err_empty.exit_code(), 2);
+    assert_eq!(err_empty.error_code(), "missing_reset_filter");
+
+    // 非法 status（skipped/pending）报错
+    let err_st = db
+        .reset_units_to_pending(
+            pid,
+            &ResetToPendingFilter {
+                statuses: vec![UnitStatus::Skipped],
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap_err();
+    assert_eq!(err_st.exit_code(), 2);
+    assert_eq!(err_st.error_code(), "invalid_reset_status");
+
+    // 2. --dry-run 预演返回受影响数与样例但不修改 DB
+    let dry = db
+        .reset_units_to_pending(
+            pid,
+            &ResetToPendingFilter {
+                scope: Some("rpgm:data/Map002.json".to_string()),
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap();
+    assert!(dry.dry_run);
+    assert!(dry.rolled_back);
+    assert_eq!(dry.matched, 1); // 仅命中 choice_0 (patched)，自动跳过 skipped 的 choice_1
+    assert_eq!(dry.reset, 0);
+    assert_eq!(dry.samples.len(), 1);
+    assert_eq!(dry.samples[0].unit_id, u_choice0);
+
+    // 3. 正式按 scope + flag 组合重置 Map001 中带 source_residual 的单元
+    let res_flag = db
+        .reset_units_to_pending(
+            pid,
+            &ResetToPendingFilter {
+                scope: Some("rpgm:data/Map001.json".to_string()),
+                flag: Some("source_residual".to_string()),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(res_flag.matched, 1);
+    assert_eq!(res_flag.reset, 1);
+    let q_sp = db
+        .query_units(
+            pid,
+            &QueryFilter {
+                unit_ids: vec![u_speaker],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(q_sp.results[0].status, UnitStatus::Pending);
+    assert!(q_sp.results[0].translated_text.is_none());
+    assert!(q_sp.results[0].review_flags.is_empty());
+    let retry_sp: i64 = db
+        .connection()
+        .query_row(
+            "SELECT retry_count FROM units WHERE unit_id = ?1",
+            [u_speaker],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(retry_sp, 0);
+
+    // 4. 批量混合 patch + reset（带乐观锁校验）
+    let bad_mix = db
+        .apply_patch_operations(
+            pid,
+            &[
+                PatchOperation::Patch(PatchEntry {
+                    unit_id: u_speaker,
+                    translated_text: "新爱丽丝".to_string(),
+                    expected_source_hash: Some(speaker_hash.clone()),
+                    clear_review_flags: false,
+                }),
+                PatchOperation::Reset {
+                    unit_id: u_body,
+                    expected_source_hash: Some("0".repeat(64)),
+                },
+            ],
+            false,
+            &|u, txt| validate_restored_patch_text(&u.protected_spans, txt),
+        )
+        .unwrap_err();
+    assert_eq!(bad_mix.exit_code(), 2);
+
+    let ok_mix = db
+        .apply_patch_operations(
+            pid,
+            &[
+                PatchOperation::Patch(PatchEntry {
+                    unit_id: u_speaker,
+                    translated_text: "新爱丽丝".to_string(),
+                    expected_source_hash: Some(speaker_hash),
+                    clear_review_flags: false,
+                }),
+                PatchOperation::Reset {
+                    unit_id: u_body,
+                    expected_source_hash: None,
+                },
+            ],
+            false,
+            &|u, txt| validate_restored_patch_text(&u.protected_spans, txt),
+        )
+        .unwrap();
+    assert_eq!(ok_mix.applied, 2);
+    assert_eq!(ok_mix.patched, 1);
+    assert_eq!(ok_mix.reset, 1);
+
+    let q_body = db
+        .query_units(
+            pid,
+            &QueryFilter {
+                unit_ids: vec![u_body],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(q_body.results[0].status, UnitStatus::Pending);
+    assert!(q_body.results[0].error.is_none());
+    let retry_body: i64 = db
+        .connection()
+        .query_row(
+            "SELECT retry_count FROM units WHERE unit_id = ?1",
+            [u_body],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(retry_body, 0);
+}

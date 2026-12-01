@@ -298,6 +298,17 @@ impl LayoutRule {
     }
 }
 
+pub(crate) fn is_layout_prohibited_unit(unit: &ResolvedUnit) -> bool {
+    if matches!(unit.role, UnitRole::Speaker | UnitRole::Choice) {
+        return true;
+    }
+    let locator_kind = unit.locator_json.get("kind").and_then(Value::as_str);
+    if locator_kind == Some("rpgm_event_choice") {
+        return true;
+    }
+    locator_kind == Some("rpgm_rule") && is_partial_or_nested_rpgm_rule(&unit.locator_json)
+}
+
 fn ensure_unit_layout_allowed(unit: &ResolvedUnit, rule_num: usize) -> AttResult<()> {
     if matches!(unit.role, UnitRole::Speaker | UnitRole::Choice) {
         return Err(AttError::validation(

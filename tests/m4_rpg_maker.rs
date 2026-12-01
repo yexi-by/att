@@ -434,7 +434,9 @@ role = 'message'
                     ("rpgm:data/Map001.json", _, "choice_2") => {
                         (UnitStatus::Translated, "否".to_string())
                     }
-                    ("rpgm:data/Map001.json", k, "m0") if k.contains(":r2:") => {
+                    ("rpgm:data/Map001.json", k, "m0")
+                        if k.starts_with("ev1:p0:c9:p0:root:pat:") =>
+                    {
                         (UnitStatus::Patched, "欢迎！".to_string())
                     }
                     ("rpgm:data/QuestEntries.json", _, "m0") => {
@@ -2037,28 +2039,33 @@ fn title_sync_accepts_utf8_bom_index_html_and_syncs_all_three_targets() {
 }
 
 #[test]
-fn title_sync_invalid_entry_html_aborts_before_copying_target_root() {
+fn title_sync_supports_uppercase_skips_decoys_and_gracefully_degrades_with_warnings() {
     let tmp = TempDir::new().unwrap();
     let adapter = RpgMakerAdapter;
 
-    for (case_name, html_body) in [
-        (
-            "uppercase_title",
-            "<!doctype html><html><head><TITLE>Orig</TITLE></head><body></body></html>",
-        ),
-        (
-            "missing_title",
-            "<!doctype html><html><head></head><body></body></html>",
-        ),
-    ] {
-        let game = tmp.path().join(case_name);
+    // 1. 大写 <TITLE> + 注释/script/style/textarea/template 诱饵应正常同步，无告警
+    {
+        let game = tmp.path().join("uppercase_and_decoys");
         fs::create_dir_all(game.join("data")).unwrap();
         write_json(&game.join("data/System.json"), &minimal_system_json("Orig"));
         write_json(
             &game.join("package.json"),
             &json!({"name": "mz", "main": "index.html", "window": {"title": "Orig"}}),
         );
-        fs::write(game.join("index.html"), html_body).unwrap();
+        fs::write(
+            game.join("index.html"),
+            concat!(
+                "<!doctype html><html><head>",
+                "<!-- <title>comment decoy</title> -->",
+                "<script>var x = '<title>script decoy</title>';</script>",
+                "<style>/* <title>style decoy</title> */</style>",
+                "<textarea><title>textarea decoy</title></textarea>",
+                "<template><template></template><title>template decoy</title></template>",
+                "<TITLE>Orig</TITLE>",
+                "</head><body></body></html>"
+            ),
+        )
+        .unwrap();
 
         let extracted = adapter
             .extract(&ExtractContext {
@@ -2069,7 +2076,110 @@ fn title_sync_invalid_entry_html_aborts_before_copying_target_root() {
                 placeholder_rules: None,
             })
             .unwrap();
+        let resolved: Vec<ResolvedUnit> = extracted
+            .scopes
+            .iter()
+            .flat_map(|s| {
+                s.groups.iter().flat_map(move |g| {
+                    g.units.iter().map(move |u| {
+                        let is_title = s.scope_key == "rpgm:data/System.json"
+                            && g.group_key == "system:title"
+                            && u.unit_key == "gameTitle";
+                        ResolvedUnit {
+                            unit_id: 1,
+                            scope_key: s.scope_key.clone(),
+                            source_file: s.source_file.clone(),
+                            group_key: g.group_key.clone(),
+                            unit_key: u.unit_key.clone(),
+                            kind: g.kind,
+                            role: u.role,
+                            status: if is_title {
+                                UnitStatus::Translated
+                            } else {
+                                UnitStatus::Pending
+                            },
+                            source_text: u.source_text.clone(),
+                            final_text: if is_title {
+                                "新标题".to_string()
+                            } else {
+                                u.source_text.clone()
+                            },
+                            review_flags: vec![],
+                            locator_json: u.locator_json.clone(),
+                        }
+                    })
+                })
+            })
+            .collect();
 
+        let out_dir = tmp.path().join("uppercase_and_decoys_out");
+        let wb = adapter
+            .write_back(WriteBackInput {
+                source_root: &game,
+                target_root: &out_dir,
+                engine_flavor: Some(EngineFlavor::Mz),
+                units: &resolved,
+                adapter_config_json: "{}",
+            })
+            .unwrap();
+        assert!(wb.roundtrip_verified);
+        assert!(
+            wb.warnings.is_empty(),
+            "unexpected warnings: {:?}",
+            wb.warnings
+        );
+        let out_html = fs::read_to_string(out_dir.join("index.html")).unwrap();
+        assert!(out_html.contains("<TITLE>新标题</TITLE>"));
+        assert!(out_html.contains("<!-- <title>comment decoy</title> -->"));
+        assert!(out_html.contains("var x = '<title>script decoy</title>';"));
+    }
+
+    // 2. 缺失 <title>、多个有效 <title>、仅存在 <title2>/<titles>、或 package.json.main 异常：
+    //    不再阻断 write-back，记录 warning 并优雅跳过 HTML 标题同步
+    for (case_name, pkg_json, html_body) in [
+        (
+            "missing_title",
+            json!({"name": "mz", "main": "index.html", "window": {"title": "Orig"}}),
+            Some("<!doctype html><html><head></head><body></body></html>"),
+        ),
+        (
+            "duplicate_titles",
+            json!({"name": "mz", "main": "index.html", "window": {"title": "Orig"}}),
+            Some("<!doctype html><html><head><title>A</title><TITLE>B</TITLE></head></html>"),
+        ),
+        (
+            "bad_tag_title2",
+            json!({"name": "mz", "main": "index.html", "window": {"title": "Orig"}}),
+            Some("<!doctype html><html><head><title2>Orig</title2></head></html>"),
+        ),
+        (
+            "missing_main_html",
+            json!({"name": "mz", "main": "missing.html", "window": {"title": "Orig"}}),
+            None,
+        ),
+        (
+            "remote_main_url",
+            json!({"name": "mz", "main": "https://example.com/index.html", "window": {"title": "Orig"}}),
+            Some("<!doctype html><html><head><title>Orig</title></head></html>"),
+        ),
+    ] {
+        let game = tmp.path().join(case_name);
+        fs::create_dir_all(game.join("data")).unwrap();
+        write_json(&game.join("data/System.json"), &minimal_system_json("Orig"));
+        write_json(&game.join("package.json"), &pkg_json);
+        if let Some(body) = html_body {
+            fs::write(game.join("index.html"), body).unwrap();
+        }
+
+        let extracted = adapter
+            .extract(&ExtractContext {
+                source_root: &game,
+                engine_flavor: Some(EngineFlavor::Mz),
+                adapter_config_json: "{}",
+                extract_rules_json: None,
+                placeholder_rules: None,
+            })
+            .unwrap();
         let resolved: Vec<ResolvedUnit> = extracted
             .scopes
             .iter()
@@ -2107,7 +2217,7 @@ fn title_sync_invalid_entry_html_aborts_before_copying_target_root() {
             .collect();
 
         let out_dir = tmp.path().join(format!("{case_name}_out"));
-        let err = adapter
+        let wb = adapter
             .write_back(WriteBackInput {
                 source_root: &game,
                 target_root: &out_dir,
@@ -2115,17 +2225,32 @@ fn title_sync_invalid_entry_html_aborts_before_copying_target_root() {
                 units: &resolved,
                 adapter_config_json: "{}",
             })
-            .unwrap_err();
-        assert_eq!(err.exit_code(), 2, "case={case_name}");
-        assert_eq!(
-            err.error_code(),
-            "invalid_entry_html_title",
-            "case={case_name}"
-        );
+            .unwrap();
+        assert!(wb.roundtrip_verified, "case={case_name}");
         assert!(
-            !out_dir.exists(),
-            "case={case_name}: target_root must remain completely unwritten on pre-copy title_sync failure"
+            wb.warnings
+                .iter()
+                .any(|w| w.code == "title_sync_html_skipped"),
+            "case={case_name} expected title_sync_html_skipped warning, got {:?}",
+            wb.warnings
         );
+        // System.json 与 package.json 仍然成功同步
+        let out_sys: Value =
+            serde_json::from_str(&fs::read_to_string(out_dir.join("data/System.json")).unwrap())
+                .unwrap();
+        assert_eq!(out_sys["gameTitle"], "新标题", "case={case_name}");
+        let out_pkg: Value =
+            serde_json::from_str(&fs::read_to_string(out_dir.join("package.json")).unwrap())
+                .unwrap();
+        assert_eq!(out_pkg["window"]["title"], "新标题", "case={case_name}");
+        if let Some(body) = html_body {
+            // 原 index.html 未被破坏
+            assert_eq!(
+                fs::read_to_string(out_dir.join("index.html")).unwrap(),
+                body,
+                "case={case_name}"
+            );
+        }
     }
 }
 
@@ -2207,45 +2332,13 @@ fn title_sync_accepts_crlf_opening_title_tag_and_preserves_attributes() {
         })
         .unwrap();
     assert!(wb.roundtrip_verified);
+    assert!(wb.warnings.is_empty());
 
     let out_html = fs::read_to_string(out_dir.join("index.html")).unwrap();
     assert_eq!(
         out_html,
         "<!doctype html><html><head><title\r\n  lang=\"ja\">新标题</title></head><body></body></html>"
     );
-
-    // 确保 `<title2>` / `<titles>` 仍会被拒绝
-    for bad_tag_html in [
-        "<!doctype html><html><head><title2>Orig</title2></head></html>",
-        "<!doctype html><html><head><titles>Orig</titles></head></html>",
-    ] {
-        let bad_game = tmp.path().join("bad_tag");
-        fs::create_dir_all(bad_game.join("data")).unwrap();
-        write_json(
-            &bad_game.join("data/System.json"),
-            &minimal_system_json("Orig"),
-        );
-        write_json(
-            &bad_game.join("package.json"),
-            &json!({"name": "mz", "main": "index.html", "window": {"title": "Orig"}}),
-        );
-        fs::write(bad_game.join("index.html"), bad_tag_html).unwrap();
-
-        let bad_out = tmp.path().join("bad_tag_out");
-        let _ = fs::remove_dir_all(&bad_out);
-        let err = adapter
-            .write_back(WriteBackInput {
-                source_root: &bad_game,
-                target_root: &bad_out,
-                engine_flavor: Some(EngineFlavor::Mz),
-                units: &resolved,
-                adapter_config_json: "{}",
-            })
-            .unwrap_err();
-        assert_eq!(err.exit_code(), 2);
-        assert_eq!(err.error_code(), "invalid_entry_html_title");
-        assert!(!bad_out.exists());
-    }
 }
 
 #[test]
@@ -2365,4 +2458,1312 @@ fn plugins_js_ignores_leading_comments_strings_and_similar_identifiers_on_extrac
         assert_eq!(err.exit_code(), 2);
         assert_eq!(err.error_code(), "invalid_plugins_js");
     }
+}
+
+#[test]
+fn extract_rules_group_key_stable_across_insert_delete_reorder_and_multi_span() {
+    let tmp = TempDir::new().unwrap();
+    let game = tmp.path().join("stable_rules_game");
+    fs::create_dir_all(game.join("data")).unwrap();
+    fs::create_dir_all(game.join("js")).unwrap();
+    write_json(&game.join("data/System.json"), &minimal_system_json("T"));
+    write_json(
+        &game.join("data/QuestEntries.json"),
+        &json!([{"title": "最初のクエスト"}]),
+    );
+    write_json(
+        &game.join("data/Multi.json"),
+        &json!({"msg": "[A:甲原文] / [B:乙原文]"}),
+    );
+    write_json(
+        &game.join("data/ExtraNew.json"),
+        &json!({"label": "新追加ラベル"}),
+    );
+    write_json(
+        &game.join("data/Map001.json"),
+        &json!({
+            "displayName": "",
+            "events": [null, {"id": 1, "pages": [{"list": [
+                {"code": 356, "indent": 0, "parameters": ["Notice ようこそ"]},
+                {"code": 0, "indent": 0, "parameters": []}
+            ]}]}]
+        }),
+    );
+    fs::write(
+        game.join("js/plugins.js"),
+        "var $plugins = [\n{\"name\":\"QuestWindow\",\"status\":true,\"description\":\"\",\"parameters\":{\"title\":\"秘密の依頼\"}}\n];\n",
+    )
+    .unwrap();
+
+    let rules_v1 = ExtractRules::parse_toml(
+        r#"
+version = 2
+
+[[rule]]
+file = 'QuestEntries.json'
+path = '[].title'
+role = 'title'
+
+[[rule]]
+file = 'Multi.json'
+path = 'msg'
+pattern = '\[A:(?<text>[^]]+)\]'
+
+[[rule]]
+file = 'Multi.json'
+path = 'msg'
+pattern = '\[B:(?<text>[^]]+)\]'
+
+[[rule]]
+plugin = 'QuestWindow'
+path = 'title'
+role = 'title'
+
+[[rule]]
+code = 356
+parameter = 0
+pattern = '\ANotice\s+(?<text>.+)\z'
+role = 'message'
+"#,
+    )
+    .unwrap()
+    .to_json_value()
+    .unwrap();
+
+    let db_path = tmp.path().join("att.db");
+    let mut db = Database::open_or_create(&db_path).unwrap();
+    let proj = db
+        .init_project(&InitProjectParams {
+            name: "stable-rules".to_string(),
+            adapter: AdapterKind::RpgMaker,
+            engine_flavor: Some(EngineFlavor::Mv),
+            source_lang: "ja".to_string(),
+            target_lang: "zh-Hans".to_string(),
+            source_root: game.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+
+    let adapter = RpgMakerAdapter;
+    let ext1 = adapter
+        .extract(&ExtractContext {
+            source_root: &game,
+            engine_flavor: Some(EngineFlavor::Mv),
+            adapter_config_json: "{}",
+            extract_rules_json: Some(&rules_v1),
+            placeholder_rules: None,
+        })
+        .unwrap();
+    assert!(ext1.warnings.is_empty(), "warnings: {:?}", ext1.warnings);
+
+    // 确认任何规则 group_key 都不含 `rule:` 或 `:r<idx>:`
+    let mut keys_before: BTreeMap<(String, String), String> = BTreeMap::new();
+    for s in &ext1.scopes {
+        for g in &s.groups {
+            if g.units
+                .iter()
+                .any(|u| u.locator_json.get("kind").and_then(Value::as_str) == Some("rpgm_rule"))
+            {
+                assert!(
+                    !g.group_key.starts_with("rule:")
+                        && g.group_key.split(':').all(|seg| {
+                            !(seg.starts_with('r')
+                                && seg.len() > 1
+                                && seg[1..].bytes().all(|b| b.is_ascii_digit()))
+                        }),
+                    "unexpected rule_index in group_key: {}",
+                    g.group_key
+                );
+                keys_before.insert(
+                    (s.scope_key.clone(), g.units[0].source_text.clone()),
+                    g.group_key.clone(),
+                );
+            }
+        }
+    }
+    assert_eq!(
+        keys_before[&(
+            "rpgm:data/QuestEntries.json".to_string(),
+            "最初のクエスト".to_string()
+        )],
+        "file:i0.k5:title"
+    );
+    assert_eq!(
+        keys_before[&("rpgm:js/plugins.js".to_string(), "秘密の依頼".to_string())],
+        "plugin:QuestWindow:k5:title"
+    );
+    let multi_a_key = &keys_before[&("rpgm:data/Multi.json".to_string(), "甲原文".to_string())];
+    let multi_b_key = &keys_before[&("rpgm:data/Multi.json".to_string(), "乙原文".to_string())];
+    assert_ne!(multi_a_key, multi_b_key);
+    assert!(multi_a_key.starts_with("file:k3:msg:pat:"));
+    assert!(multi_b_key.starts_with("file:k3:msg:pat:"));
+
+    db.reextract_ir(proj.project_id, &ext1.scopes, false)
+        .unwrap();
+
+    let all_before = db.load_resolved_units(proj.project_id).unwrap();
+    let rule_units_before: Vec<_> = all_before
+        .iter()
+        .filter(|u| u.locator_json.get("kind").and_then(Value::as_str) == Some("rpgm_rule"))
+        .collect();
+    assert_eq!(rule_units_before.len(), 5);
+
+    // 将前 3 条标记为 Translated，后 2 条标记为 Patched
+    for u in &rule_units_before[..3] {
+        db.apply_translation_outcomes(
+            proj.project_id,
+            &[UnitTranslationOutcome::Translated {
+                unit_id: u.unit_id,
+                translated_text: format!("译_{}", u.source_text),
+                review_flags: vec![],
+            }],
+        )
+        .unwrap();
+    }
+    for u in &rule_units_before[3..] {
+        db.apply_patches(
+            proj.project_id,
+            &[PatchEntry {
+                unit_id: u.unit_id,
+                translated_text: format!("定稿_{}", u.source_text),
+                expected_source_hash: None,
+                clear_review_flags: false,
+            }],
+            false,
+            &|_, _| Ok(()),
+        )
+        .unwrap();
+    }
+
+    // 在 plugins.js 头部插入新插件（偏移 plugin_index），并在 extract-rules.toml 头部插入新规则 + 颠倒既有规则顺序
+    fs::write(
+        game.join("js/plugins.js"),
+        concat!(
+            "var $plugins = [\n",
+            "{\"name\":\"OtherPlugin\",\"status\":true,\"description\":\"\",\"parameters\":{}},\n",
+            "{\"name\":\"QuestWindow\",\"status\":true,\"description\":\"\",\"parameters\":{\"title\":\"秘密の依頼\"}}\n",
+            "];\n"
+        ),
+    )
+    .unwrap();
+
+    let rules_v2 = ExtractRules::parse_toml(
+        r#"
+version = 2
+
+[[rule]]
+file = 'ExtraNew.json'
+path = 'label'
+role = 'label'
+
+[[rule]]
+code = 356
+parameter = 0
+pattern = '\ANotice\s+(?<text>.+)\z'
+role = 'message'
+
+[[rule]]
+plugin = 'QuestWindow'
+path = 'title'
+role = 'title'
+
+[[rule]]
+file = 'Multi.json'
+path = 'msg'
+pattern = '\[B:(?<text>[^]]+)\]'
+
+[[rule]]
+file = 'Multi.json'
+path = 'msg'
+pattern = '\[A:(?<text>[^]]+)\]'
+
+[[rule]]
+file = 'QuestEntries.json'
+path = '[].title'
+role = 'title'
+"#,
+    )
+    .unwrap()
+    .to_json_value()
+    .unwrap();
+
+    let ext2 = adapter
+        .extract(&ExtractContext {
+            source_root: &game,
+            engine_flavor: Some(EngineFlavor::Mv),
+            adapter_config_json: "{}",
+            extract_rules_json: Some(&rules_v2),
+            placeholder_rules: None,
+        })
+        .unwrap();
+    let stats2 = db
+        .reextract_ir(proj.project_id, &ext2.scopes, false)
+        .unwrap();
+    assert_eq!(stats2.deleted_units, 0);
+    assert_eq!(stats2.inserted, 1);
+
+    let all_after = db.load_resolved_units(proj.project_id).unwrap();
+    for old_u in &rule_units_before {
+        let found = all_after
+            .iter()
+            .find(|u| {
+                u.scope_key == old_u.scope_key
+                    && u.group_key == old_u.group_key
+                    && u.unit_key == old_u.unit_key
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected stable group_key `{}` in scope `{}`",
+                    old_u.group_key, old_u.scope_key
+                )
+            });
+        assert_eq!(found.unit_id, old_u.unit_id);
+        assert!(matches!(
+            found.status,
+            UnitStatus::Translated | UnitStatus::Patched
+        ));
+    }
+    // 校验 plugins.js 更新后的 plugin_index=1 可正常写回
+    let out_dir = tmp.path().join("reordered_out");
+    let wb = adapter
+        .write_back(WriteBackInput {
+            source_root: &game,
+            target_root: &out_dir,
+            engine_flavor: Some(EngineFlavor::Mv),
+            units: &all_after,
+            adapter_config_json: "{}",
+        })
+        .unwrap();
+    assert!(wb.roundtrip_verified);
+    let out_plugins = fs::read_to_string(out_dir.join("js/plugins.js")).unwrap();
+    assert!(out_plugins.contains("定稿_秘密の依頼"));
+    let out_multi: Value =
+        serde_json::from_str(&fs::read_to_string(out_dir.join("data/Multi.json")).unwrap())
+            .unwrap();
+    assert_eq!(out_multi["msg"], "[A:译_甲原文] / [B:译_乙原文]");
+}
+
+#[test]
+fn mz_and_mv_speaker_with_blank_401_preserves_401_and_per_line_templates() {
+    let tmp = TempDir::new().unwrap();
+    let adapter = RpgMakerAdapter;
+
+    // 1. MZ: 101 有说话人但后续 401 全空白 + 多行 401/405 保留各自原行 indent 与未知字段
+    let mz_game = tmp.path().join("mz_blank_401");
+    fs::create_dir_all(mz_game.join("data")).unwrap();
+    write_json(&mz_game.join("data/System.json"), &minimal_system_json("T"));
+    write_json(
+        &mz_game.join("data/Map001.json"),
+        &json!({
+            "displayName": "",
+            "events": [null, {"id": 1, "pages": [{"list": [
+                {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2, "アリス"]},
+                {"code": 401, "indent": 1, "parameters": [""], "meta": "blank0"},
+                {"code": 401, "indent": 2, "parameters": ["   "], "meta": "blank1"},
+                {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2, ""]},
+                {"code": 401, "indent": 1, "parameters": ["一行目"], "meta": "L0"},
+                {"code": 401, "indent": 3, "parameters": ["二行目"], "meta": "L1"},
+                {"code": 105, "indent": 0, "parameters": [2, false]},
+                {"code": 405, "indent": 1, "parameters": ["巻物1"], "smeta": "S0"},
+                {"code": 405, "indent": 4, "parameters": ["巻物2"], "smeta": "S1"},
+                {"code": 0, "indent": 0, "parameters": []}
+            ]}]}]
+        }),
+    );
+
+    let mz_ext = adapter
+        .extract(&ExtractContext {
+            source_root: &mz_game,
+            engine_flavor: Some(EngineFlavor::Mz),
+            adapter_config_json: "{}",
+            extract_rules_json: None,
+            placeholder_rules: None,
+        })
+        .unwrap();
+    let mz_resolved: Vec<ResolvedUnit> = mz_ext
+        .scopes
+        .iter()
+        .flat_map(|s| {
+            s.groups.iter().flat_map(move |g| {
+                g.units.iter().map(move |u| {
+                    let (status, final_text) = match u.source_text.as_str() {
+                        "アリス" => (UnitStatus::Translated, "爱丽丝".to_string()),
+                        "一行目\n二行目" => {
+                            (UnitStatus::Translated, "第一行\n第二行\n第三行".to_string())
+                        }
+                        "巻物1\n巻物2" => (UnitStatus::Translated, "滚1\n滚2\n滚3".to_string()),
+                        other => (UnitStatus::Pending, other.to_string()),
+                    };
+                    ResolvedUnit {
+                        unit_id: 1,
+                        scope_key: s.scope_key.clone(),
+                        source_file: s.source_file.clone(),
+                        group_key: g.group_key.clone(),
+                        unit_key: u.unit_key.clone(),
+                        kind: g.kind,
+                        role: u.role,
+                        status,
+                        source_text: u.source_text.clone(),
+                        final_text,
+                        review_flags: vec![],
+                        locator_json: u.locator_json.clone(),
+                    }
+                })
+            })
+        })
+        .collect();
+
+    let mz_out = tmp.path().join("mz_blank_401_out");
+    let wb = adapter
+        .write_back(WriteBackInput {
+            source_root: &mz_game,
+            target_root: &mz_out,
+            engine_flavor: Some(EngineFlavor::Mz),
+            units: &mz_resolved,
+            adapter_config_json: "{}",
+        })
+        .unwrap();
+    assert!(wb.roundtrip_verified);
+
+    let out_mz_map: Value =
+        serde_json::from_str(&fs::read_to_string(mz_out.join("data/Map001.json")).unwrap())
+            .unwrap();
+    let list = out_mz_map["events"][1]["pages"][0]["list"]
+        .as_array()
+        .unwrap();
+    // 原空 401 指令完整保留（未被删除）
+    assert_eq!(list[0]["code"], 101);
+    assert_eq!(list[0]["parameters"][4], "爱丽丝");
+    assert_eq!(list[1]["code"], 401);
+    assert_eq!(list[1]["indent"], 1);
+    assert_eq!(list[1]["parameters"][0], "");
+    assert_eq!(list[1]["meta"], "blank0");
+    assert_eq!(list[2]["code"], 401);
+    assert_eq!(list[2]["indent"], 2);
+    assert_eq!(list[2]["parameters"][0], "   ");
+    assert_eq!(list[2]["meta"], "blank1");
+
+    // 401 按行索引克隆对应原行模板，超出行回退首条模板
+    assert_eq!(list[3]["code"], 101);
+    assert_eq!(list[4]["parameters"][0], "第一行");
+    assert_eq!(list[4]["indent"], 1);
+    assert_eq!(list[4]["meta"], "L0");
+    assert_eq!(list[5]["parameters"][0], "第二行");
+    assert_eq!(list[5]["indent"], 3);
+    assert_eq!(list[5]["meta"], "L1");
+    assert_eq!(list[6]["parameters"][0], "第三行");
+    assert_eq!(list[6]["indent"], 1);
+    assert_eq!(list[6]["meta"], "L0");
+
+    // 405 按行索引克隆对应原行模板，超出行回退首条模板
+    assert_eq!(list[7]["code"], 105);
+    assert_eq!(list[8]["parameters"][0], "滚1");
+    assert_eq!(list[8]["indent"], 1);
+    assert_eq!(list[8]["smeta"], "S0");
+    assert_eq!(list[9]["parameters"][0], "滚2");
+    assert_eq!(list[9]["indent"], 4);
+    assert_eq!(list[9]["smeta"], "S1");
+    assert_eq!(list[10]["parameters"][0], "滚3");
+    assert_eq!(list[10]["indent"], 1);
+    assert_eq!(list[10]["smeta"], "S0");
+
+    // 2. MV mv_regex 首行纯说话人后接空 401：写回第 1 行说话人并原样保留第 2..N 条空 401
+    let mv_game = tmp.path().join("mv_blank_401");
+    fs::create_dir_all(mv_game.join("data")).unwrap();
+    write_json(&mv_game.join("data/System.json"), &minimal_system_json("T"));
+    write_json(
+        &mv_game.join("data/Map001.json"),
+        &json!({
+            "displayName": "",
+            "events": [null, {"id": 1, "pages": [{"list": [
+                {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2]},
+                {"code": 401, "indent": 1, "parameters": ["\\N<アリス>"], "tag": "spk"},
+                {"code": 401, "indent": 2, "parameters": [""], "tag": "e1"},
+                {"code": 401, "indent": 3, "parameters": ["   "], "tag": "e2"},
+                {"code": 0, "indent": 0, "parameters": []}
+            ]}]}]
+        }),
+    );
+
+    let mv_dialogue = MvDialogueRules::parse_toml(
+        "version = 2\n[[rule]]\npattern = '\\A\\\\N<(?<speaker>[^>]*)>'\n",
+    )
+    .unwrap();
+    let mv_cfg = serde_json::json!({ "mv_dialogue": mv_dialogue }).to_string();
+    let mv_ext = adapter
+        .extract(&ExtractContext {
+            source_root: &mv_game,
+            engine_flavor: Some(EngineFlavor::Mv),
+            adapter_config_json: &mv_cfg,
+            extract_rules_json: None,
+            placeholder_rules: None,
+        })
+        .unwrap();
+    let mv_resolved: Vec<ResolvedUnit> = mv_ext
+        .scopes
+        .iter()
+        .flat_map(|s| {
+            s.groups.iter().flat_map(move |g| {
+                g.units.iter().map(move |u| ResolvedUnit {
+                    unit_id: 1,
+                    scope_key: s.scope_key.clone(),
+                    source_file: s.source_file.clone(),
+                    group_key: g.group_key.clone(),
+                    unit_key: u.unit_key.clone(),
+                    kind: g.kind,
+                    role: u.role,
+                    status: if u.role == UnitRole::Speaker {
+                        UnitStatus::Translated
+                    } else {
+                        UnitStatus::Pending
+                    },
+                    source_text: u.source_text.clone(),
+                    final_text: if u.role == UnitRole::Speaker {
+                        "爱丽丝".to_string()
+                    } else {
+                        u.source_text.clone()
+                    },
+                    review_flags: vec![],
+                    locator_json: u.locator_json.clone(),
+                })
+            })
+        })
+        .collect();
+
+    let mv_out = tmp.path().join("mv_blank_401_out");
+    let wb_mv = adapter
+        .write_back(WriteBackInput {
+            source_root: &mv_game,
+            target_root: &mv_out,
+            engine_flavor: Some(EngineFlavor::Mv),
+            units: &mv_resolved,
+            adapter_config_json: &mv_cfg,
+        })
+        .unwrap();
+    assert!(wb_mv.roundtrip_verified);
+
+    let out_mv_map: Value =
+        serde_json::from_str(&fs::read_to_string(mv_out.join("data/Map001.json")).unwrap())
+            .unwrap();
+    let mv_list = out_mv_map["events"][1]["pages"][0]["list"]
+        .as_array()
+        .unwrap();
+    assert_eq!(mv_list.len(), 5);
+    assert_eq!(mv_list[1]["parameters"][0], "\\N<爱丽丝>");
+    assert_eq!(mv_list[1]["indent"], 1);
+    assert_eq!(mv_list[1]["tag"], "spk");
+    assert_eq!(mv_list[2]["parameters"][0], "");
+    assert_eq!(mv_list[2]["indent"], 2);
+    assert_eq!(mv_list[2]["tag"], "e1");
+    assert_eq!(mv_list[3]["parameters"][0], "   ");
+    assert_eq!(mv_list[3]["indent"], 3);
+    assert_eq!(mv_list[3]["tag"], "e2");
+}
+
+#[test]
+fn write_back_incremental_preserves_existing_static_assets_and_unmodified_data() {
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("src_game");
+    fs::create_dir_all(src.join("data")).unwrap();
+    fs::create_dir_all(src.join("fonts")).unwrap();
+    fs::create_dir_all(src.join("css")).unwrap();
+    fs::create_dir_all(src.join("js/plugins")).unwrap();
+    fs::create_dir_all(src.join("audio/bgm")).unwrap();
+
+    write_json(&src.join("data/System.json"), &minimal_system_json("原題"));
+    write_json(
+        &src.join("data/Actors.json"),
+        &json!([null, {"id": 1, "name": "アリス", "nickname": "", "profile": ""}]),
+    );
+    write_json(
+        &src.join("data/Map001.json"),
+        &json!({
+            "displayName": "街",
+            "events": [null, {"id": 1, "pages": [{"list": [
+                {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2, ""]},
+                {"code": 401, "indent": 0, "parameters": ["こんにちは"]},
+                {"code": 0, "indent": 0, "parameters": []}
+            ]}]}]
+        }),
+    );
+    fs::write(src.join("fonts/mplus.ttf"), b"ORIG_FONT").unwrap();
+    fs::write(src.join("css/game.css"), "/* orig css */").unwrap();
+    fs::write(src.join("js/plugins/Custom.js"), "// orig plugin").unwrap();
+    fs::write(src.join("audio/bgm/theme.ogg"), b"ORIG_AUDIO").unwrap();
+
+    let adapter = RpgMakerAdapter;
+    let ext = adapter
+        .extract(&ExtractContext {
+            source_root: &src,
+            engine_flavor: Some(EngineFlavor::Mz),
+            adapter_config_json: "{}",
+            extract_rules_json: None,
+            placeholder_rules: None,
+        })
+        .unwrap();
+
+    let make_resolved = |translate_map: bool| -> Vec<ResolvedUnit> {
+        ext.scopes
+            .iter()
+            .flat_map(|s| {
+                s.groups.iter().flat_map(move |g| {
+                    g.units.iter().map(move |u| {
+                        let is_target = translate_map
+                            && s.scope_key == "rpgm:data/Map001.json"
+                            && u.source_text == "こんにちは";
+                        ResolvedUnit {
+                            unit_id: 1,
+                            scope_key: s.scope_key.clone(),
+                            source_file: s.source_file.clone(),
+                            group_key: g.group_key.clone(),
+                            unit_key: u.unit_key.clone(),
+                            kind: g.kind,
+                            role: u.role,
+                            status: if is_target {
+                                UnitStatus::Translated
+                            } else {
+                                UnitStatus::Pending
+                            },
+                            source_text: u.source_text.clone(),
+                            final_text: if is_target {
+                                "你好世界".to_string()
+                            } else {
+                                u.source_text.clone()
+                            },
+                            review_flags: vec![],
+                            locator_json: u.locator_json.clone(),
+                        }
+                    })
+                })
+            })
+            .collect()
+    };
+
+    // 第 1 次写回空目录：完整输出可运行副本
+    let out_dir = tmp.path().join("out_game");
+    let wb1 = adapter
+        .write_back(WriteBackInput {
+            source_root: &src,
+            target_root: &out_dir,
+            engine_flavor: Some(EngineFlavor::Mz),
+            units: &make_resolved(false),
+            adapter_config_json: "{}",
+        })
+        .unwrap();
+    assert!(wb1.roundtrip_verified);
+    assert!(wb1.files_copied >= 4);
+    assert!(out_dir.join("data/Actors.json").is_file());
+    assert!(out_dir.join("fonts/mplus.ttf").is_file());
+
+    // 在目标目录替换字体/CSS/插件，并对未翻的 data/Actors.json 写入标记字段
+    fs::write(out_dir.join("fonts/mplus.ttf"), b"CUSTOM_ZH_FONT").unwrap();
+    fs::write(out_dir.join("css/game.css"), "/* custom zh css */").unwrap();
+    fs::write(out_dir.join("js/plugins/Custom.js"), "// patched plugin").unwrap();
+    fs::write(out_dir.join("js/plugins/ATT_NamePlate.js"), "// nameplate").unwrap();
+    write_json(
+        &out_dir.join("data/Actors.json"),
+        &json!([null, {"id": 1, "name": "アリス", "custom_preserve": true}]),
+    );
+
+    // 第 2 次写回（仅 Map001.json 有 Translated 改动）
+    let wb2 = adapter
+        .write_back(WriteBackInput {
+            source_root: &src,
+            target_root: &out_dir,
+            engine_flavor: Some(EngineFlavor::Mz),
+            units: &make_resolved(true),
+            adapter_config_json: "{}",
+        })
+        .unwrap();
+    assert!(wb2.roundtrip_verified);
+    assert_eq!(wb2.files_copied, 0);
+    assert_eq!(wb2.files_written, 1);
+
+    // 已有静态资产与无改动的 data/Actors.json 均未被覆盖
+    assert_eq!(
+        fs::read(out_dir.join("fonts/mplus.ttf")).unwrap(),
+        b"CUSTOM_ZH_FONT"
+    );
+    assert_eq!(
+        fs::read_to_string(out_dir.join("css/game.css")).unwrap(),
+        "/* custom zh css */"
+    );
+    assert_eq!(
+        fs::read_to_string(out_dir.join("js/plugins/Custom.js")).unwrap(),
+        "// patched plugin"
+    );
+    assert_eq!(
+        fs::read_to_string(out_dir.join("js/plugins/ATT_NamePlate.js")).unwrap(),
+        "// nameplate"
+    );
+    let out_actors: Value =
+        serde_json::from_str(&fs::read_to_string(out_dir.join("data/Actors.json")).unwrap())
+            .unwrap();
+    assert_eq!(out_actors[1]["custom_preserve"], true);
+
+    // 有改动的 data/Map001.json 正确更新
+    let out_map: Value =
+        serde_json::from_str(&fs::read_to_string(out_dir.join("data/Map001.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        out_map["events"][1]["pages"][0]["list"][1]["parameters"][0],
+        "你好世界"
+    );
+}
+
+#[test]
+fn rpgm_write_back_rejects_source_text_and_structure_mismatch() {
+    let tmp = TempDir::new().unwrap();
+    let adapter = RpgMakerAdapter;
+
+    let build_base_game = |dir: &Path| {
+        fs::create_dir_all(dir.join("data")).unwrap();
+        fs::create_dir_all(dir.join("js")).unwrap();
+        write_json(
+            &dir.join("data/System.json"),
+            &minimal_system_json("元の題"),
+        );
+        write_json(
+            &dir.join("data/Actors.json"),
+            &json!([null, {"id": 1, "name": "アリス", "nickname": "", "profile": ""}]),
+        );
+        write_json(
+            &dir.join("data/Multi.json"),
+            &json!({"msg": "[A:甲] and [B:乙]"}),
+        );
+        write_json(
+            &dir.join("data/Map001.json"),
+            &json!({
+                "displayName": "街",
+                "events": [null, {"id": 1, "pages": [{"list": [
+                    {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2, "アリス"]},
+                    {"code": 401, "indent": 0, "parameters": ["こんにちは"]},
+                    {"code": 102, "indent": 0, "parameters": [["はい", "いいえ"], 0]},
+                    {"code": 105, "indent": 0, "parameters": [2, false]},
+                    {"code": 405, "indent": 0, "parameters": ["スクロール"]},
+                    {"code": 320, "indent": 0, "parameters": [1, "新名"]},
+                    {"code": 356, "indent": 0, "parameters": ["Notice 通知"]},
+                    {"code": 0, "indent": 0, "parameters": []}
+                ]}]}]
+            }),
+        );
+        fs::write(
+            dir.join("js/plugins.js"),
+            "var $plugins = [\n{\"name\":\"PlugA\",\"status\":true,\"description\":\"\",\"parameters\":{\"title\":\"案内\"}}\n];\n",
+        )
+        .unwrap();
+    };
+
+    let rules = ExtractRules::parse_toml(
+        r#"
+version = 2
+[[rule]]
+file = 'Multi.json'
+path = 'msg'
+pattern = '\[A:(?<text>[^]]+)\]'
+[[rule]]
+plugin = 'PlugA'
+path = 'title'
+[[rule]]
+code = 356
+parameter = 0
+pattern = '\ANotice\s+(?<text>.+)\z'
+"#,
+    )
+    .unwrap()
+    .to_json_value()
+    .unwrap();
+
+    type TamperCase = (&'static str, fn(&Path));
+    let tamper_cases: Vec<TamperCase> = vec![
+        ("db_text_changed", |d| {
+            write_json(
+                &d.join("data/Actors.json"),
+                &json!([null, {"id": 1, "name": "ボブ", "nickname": "", "profile": ""}]),
+            );
+        }),
+        ("system_text_changed", |d| {
+            write_json(&d.join("data/System.json"), &minimal_system_json("別の題"));
+        }),
+        ("event_401_code_changed", |d| {
+            let mut map: Value =
+                serde_json::from_str(&fs::read_to_string(d.join("data/Map001.json")).unwrap())
+                    .unwrap();
+            map["events"][1]["pages"][0]["list"][1]["code"] = json!(108);
+            write_json(&d.join("data/Map001.json"), &map);
+        }),
+        ("event_401_extra_line_added", |d| {
+            let mut map: Value =
+                serde_json::from_str(&fs::read_to_string(d.join("data/Map001.json")).unwrap())
+                    .unwrap();
+            map["events"][1]["pages"][0]["list"]
+                .as_array_mut()
+                .unwrap()
+                .insert(
+                    2,
+                    json!({"code": 401, "indent": 0, "parameters": ["追加行"]}),
+                );
+            write_json(&d.join("data/Map001.json"), &map);
+        }),
+        ("event_102_text_changed", |d| {
+            let mut map: Value =
+                serde_json::from_str(&fs::read_to_string(d.join("data/Map001.json")).unwrap())
+                    .unwrap();
+            map["events"][1]["pages"][0]["list"][2]["parameters"][0][0] = json!("変更");
+            write_json(&d.join("data/Map001.json"), &map);
+        }),
+        ("event_405_text_changed", |d| {
+            let mut map: Value =
+                serde_json::from_str(&fs::read_to_string(d.join("data/Map001.json")).unwrap())
+                    .unwrap();
+            map["events"][1]["pages"][0]["list"][4]["parameters"][0] = json!("改変");
+            write_json(&d.join("data/Map001.json"), &map);
+        }),
+        ("event_320_code_changed", |d| {
+            let mut map: Value =
+                serde_json::from_str(&fs::read_to_string(d.join("data/Map001.json")).unwrap())
+                    .unwrap();
+            map["events"][1]["pages"][0]["list"][5]["code"] = json!(324);
+            write_json(&d.join("data/Map001.json"), &map);
+        }),
+        ("plugin_name_mismatch", |d| {
+            fs::write(
+                d.join("js/plugins.js"),
+                "var $plugins = [\n{\"name\":\"PlugB\",\"status\":true,\"description\":\"\",\"parameters\":{\"title\":\"案内\"}}\n];\n",
+            )
+            .unwrap();
+        }),
+        ("rule_span_source_changed", |d| {
+            write_json(
+                &d.join("data/Multi.json"),
+                &json!({"msg": "[A:丙] and [B:乙]"}),
+            );
+        }),
+        ("code_rule_cmd_code_changed", |d| {
+            let mut map: Value =
+                serde_json::from_str(&fs::read_to_string(d.join("data/Map001.json")).unwrap())
+                    .unwrap();
+            map["events"][1]["pages"][0]["list"][6]["code"] = json!(108);
+            write_json(&d.join("data/Map001.json"), &map);
+        }),
+    ];
+
+    for (case_name, tamper) in tamper_cases {
+        let game = tmp.path().join(case_name);
+        build_base_game(&game);
+
+        let ext = adapter
+            .extract(&ExtractContext {
+                source_root: &game,
+                engine_flavor: Some(EngineFlavor::Mz),
+                adapter_config_json: "{}",
+                extract_rules_json: Some(&rules),
+                placeholder_rules: None,
+            })
+            .unwrap();
+        let resolved: Vec<ResolvedUnit> = ext
+            .scopes
+            .iter()
+            .flat_map(|s| {
+                s.groups.iter().flat_map(move |g| {
+                    g.units.iter().map(move |u| ResolvedUnit {
+                        unit_id: 1,
+                        scope_key: s.scope_key.clone(),
+                        source_file: s.source_file.clone(),
+                        group_key: g.group_key.clone(),
+                        unit_key: u.unit_key.clone(),
+                        kind: g.kind,
+                        role: u.role,
+                        status: UnitStatus::Translated,
+                        source_text: u.source_text.clone(),
+                        final_text: format!("ZH_{}", u.source_text),
+                        review_flags: vec![],
+                        locator_json: u.locator_json.clone(),
+                    })
+                })
+            })
+            .collect();
+
+        tamper(&game);
+
+        let out_dir = tmp.path().join(format!("{case_name}_out"));
+        let err = adapter
+            .write_back(WriteBackInput {
+                source_root: &game,
+                target_root: &out_dir,
+                engine_flavor: Some(EngineFlavor::Mz),
+                units: &resolved,
+                adapter_config_json: "{}",
+            })
+            .unwrap_err();
+        assert_eq!(err.exit_code(), 2, "case={case_name}");
+        assert_eq!(
+            err.error_code(),
+            "write_back_source_mismatch",
+            "case={case_name}, err={err}"
+        );
+        assert!(
+            !out_dir.exists(),
+            "case={case_name}: target_root must not be created when source verification fails"
+        );
+    }
+}
+
+#[test]
+fn rpgm_tolerant_mixed_code_params_and_lazy_plugins_js() {
+    let tmp = TempDir::new().unwrap();
+    let adapter = RpgMakerAdapter;
+
+    // 1. 无 plugin 规则时，即使 js/plugins.js 语法破损也不阻断提取
+    let game = tmp.path().join("tolerant_game");
+    fs::create_dir_all(game.join("data")).unwrap();
+    fs::create_dir_all(game.join("js")).unwrap();
+    write_json(&game.join("data/System.json"), &minimal_system_json("T"));
+    fs::write(game.join("js/plugins.js"), "CORRUPTED NOT JS {{{{[").unwrap();
+    write_json(
+        &game.join("data/Map001.json"),
+        &json!({
+            "displayName": "",
+            "events": [null, {"id": 1, "pages": [{"list": [
+                {"code": 122, "indent": 0, "parameters": [1, 1, 0, 0, 42]},
+                {"code": 122, "indent": 0, "parameters": [1, 1, 0, 0, true]},
+                {"code": 122, "indent": 0, "parameters": [1, 1, 0, 0, [1, 2]]},
+                {"code": 122, "indent": 0, "parameters": [1, 1, 0, 0, {"k": 1}]},
+                {"code": 122, "indent": 0, "parameters": [1, 1, 0, 4, "挨拶"]},
+                {"code": 111, "indent": 0, "parameters": [1, 1, 0, 100]},
+                {"code": 111, "indent": 0, "parameters": [12, 0, 0, "秘密鍵"]},
+                {"code": 357, "indent": 0, "parameters": ["PlugA", "Show", "", {"msg": "こんにちは"}]},
+                {"code": 357, "indent": 0, "parameters": ["PlugB", "Num", "", {"msg": 123}]},
+                {"code": 357, "indent": 0, "parameters": ["PlugC", "Arr", "", {"msg": ["x"]}]},
+                {"code": 357, "indent": 0, "parameters": ["PlugD", "Bad", "", 999]},
+                {"code": 357, "indent": 0, "parameters": ["PlugE", "Other", "", {"other": "ok"}]},
+                {"code": 0, "indent": 0, "parameters": []}
+            ]}]}]
+        }),
+    );
+
+    let code_rules = ExtractRules::parse_toml(
+        r#"
+version = 2
+[[rule]]
+code = 122
+parameter = 4
+[[rule]]
+code = 111
+parameter = 3
+[[rule]]
+code = 357
+parameter = 3
+path = 'msg'
+"#,
+    )
+    .unwrap()
+    .to_json_value()
+    .unwrap();
+
+    let ext = adapter
+        .extract(&ExtractContext {
+            source_root: &game,
+            engine_flavor: Some(EngineFlavor::Mz),
+            adapter_config_json: "{}",
+            extract_rules_json: Some(&code_rules),
+            placeholder_rules: None,
+        })
+        .unwrap();
+
+    let extracted_texts: Vec<&str> = ext
+        .scopes
+        .iter()
+        .filter(|s| s.scope_key == "rpgm:data/Map001.json")
+        .flat_map(|s| s.groups.iter().flat_map(|g| g.units.iter()))
+        .map(|u| u.source_text.as_str())
+        .collect();
+    assert_eq!(extracted_texts, vec!["挨拶", "秘密鍵", "こんにちは"]);
+    assert!(
+        ext.warnings
+            .iter()
+            .filter(|w| w.code == "code_rule_non_string_skipped")
+            .count()
+            == 3,
+        "expected 3 code_rule_non_string_skipped warnings, got {:?}",
+        ext.warnings
+    );
+
+    // 2. 存在 plugin 规则时，允许已禁用或未命中插件的 parameters 缺失/非对象；仅对命中且启用的插件强校验
+    fs::write(
+        game.join("js/plugins.js"),
+        concat!(
+            "var $plugins = [\n",
+            "{\"name\":\"DisabledNoParams\",\"status\":false,\"description\":\"\"},\n",
+            "{\"name\":\"UnmatchedNullParams\",\"status\":true,\"description\":\"\",\"parameters\":null},\n",
+            "{\"name\":\"ActiveTarget\",\"status\":true,\"description\":\"\",\"parameters\":{\"title\":\"有効プラグイン\"}}\n",
+            "];\n"
+        ),
+    )
+    .unwrap();
+    let plugin_rule = ExtractRules::parse_toml(
+        "version = 2\n[[rule]]\nplugin = 'ActiveTarget'\npath = 'title'\n",
+    )
+    .unwrap()
+    .to_json_value()
+    .unwrap();
+    let ext_plug = adapter
+        .extract(&ExtractContext {
+            source_root: &game,
+            engine_flavor: Some(EngineFlavor::Mz),
+            adapter_config_json: "{}",
+            extract_rules_json: Some(&plugin_rule),
+            placeholder_rules: None,
+        })
+        .unwrap();
+    let plug_scope = ext_plug
+        .scopes
+        .iter()
+        .find(|s| s.scope_key == "rpgm:js/plugins.js")
+        .unwrap();
+    assert_eq!(plug_scope.groups[0].units[0].source_text, "有効プラグイン");
+
+    // 对启用且被规则命中的插件，若 parameters 为 null 则仍报错 invalid_plugins_js
+    let bad_plugin_rule = ExtractRules::parse_toml(
+        "version = 2\n[[rule]]\nplugin = 'UnmatchedNullParams'\npath = 'title'\n",
+    )
+    .unwrap()
+    .to_json_value()
+    .unwrap();
+    let err = adapter
+        .extract(&ExtractContext {
+            source_root: &game,
+            engine_flavor: Some(EngineFlavor::Mz),
+            adapter_config_json: "{}",
+            extract_rules_json: Some(&bad_plugin_rule),
+            placeholder_rules: None,
+        })
+        .unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+    assert_eq!(err.error_code(), "invalid_plugins_js");
+}
+
+#[test]
+fn rpgm_rule_control_contract_inheritance_and_extract_warnings() {
+    let tmp = TempDir::new().unwrap();
+    let game = tmp.path().join("contract_and_warnings");
+    fs::create_dir_all(game.join("data")).unwrap();
+    fs::create_dir_all(game.join("js")).unwrap();
+    write_json(&game.join("data/System.json"), &minimal_system_json("T"));
+    // 非规范地图 Map000.json 不走内置提取，可通过 file 规则命中标准事件指令验证控制符契约继承
+    write_json(
+        &game.join("data/Map000.json"),
+        &json!({
+            "displayName": "",
+            "events": [null, {"id": 1, "pages": [{"list": [
+                {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2, "\\N[1]"]},
+                {"code": 401, "indent": 0, "parameters": ["\\C[1]勇者\\."]},
+                {"code": 102, "indent": 0, "parameters": [["\\C[2]はい"], 0]},
+                {"code": 105, "indent": 0, "parameters": [2, false]},
+                {"code": 405, "indent": 0, "parameters": ["\\I[5]巻物"]},
+                {"code": 320, "indent": 0, "parameters": [1, "\\N[2]"]},
+                {"code": 325, "indent": 0, "parameters": [1, "\\C[3]紹介"]},
+                {"code": 0, "indent": 0, "parameters": []}
+            ]}]}]
+        }),
+    );
+    write_json(
+        &game.join("data/Map001.json"),
+        &json!({
+            "displayName": "",
+            "events": [null, {"id": 1, "pages": [{"list": [
+                {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2]},
+                {"code": 401, "indent": 0, "parameters": ["普通の台詞"]},
+                {"code": 0, "indent": 0, "parameters": []}
+            ]}]}]
+        }),
+    );
+    fs::write(
+        game.join("js/plugins.js"),
+        "var $plugins = [\n{\"name\":\"OffPlugin\",\"status\":false,\"description\":\"\",\"parameters\":{\"title\":\"オフ\"}}\n];\n",
+    )
+    .unwrap();
+
+    let rules_mz = ExtractRules::parse_toml(
+        r#"
+version = 2
+[[rule]]
+file = 'Map000.json'
+path = 'events[].pages[].list[0].parameters[4]'
+[[rule]]
+file = 'Map000.json'
+path = 'events[].pages[].list[1].parameters[0]'
+[[rule]]
+file = 'Map000.json'
+path = 'events[].pages[].list[2].parameters[0][]'
+[[rule]]
+file = 'Map000.json'
+path = 'events[].pages[].list[4].parameters[0]'
+[[rule]]
+file = 'Map000.json'
+path = 'events[].pages[].list[5].parameters[1]'
+[[rule]]
+file = 'Map000.json'
+path = 'events[].pages[].list[6].parameters[1]'
+[[rule]]
+file = 'MissingCustom.json'
+path = 'title'
+[[rule]]
+plugin = 'OffPlugin'
+path = 'title'
+[[rule]]
+code = 999
+parameter = 0
+"#,
+    )
+    .unwrap()
+    .to_json_value()
+    .unwrap();
+
+    let adapter = RpgMakerAdapter;
+    let ext_mz = adapter
+        .extract(&ExtractContext {
+            source_root: &game,
+            engine_flavor: Some(EngineFlavor::Mz),
+            adapter_config_json: "{}",
+            extract_rules_json: Some(&rules_mz),
+            placeholder_rules: None,
+        })
+        .unwrap();
+
+    let map0_scope = ext_mz
+        .scopes
+        .iter()
+        .find(|s| s.scope_key == "rpgm:data/Map000.json")
+        .unwrap();
+    let find_unit = |src: &str| {
+        map0_scope
+            .groups
+            .iter()
+            .flat_map(|g| g.units.iter())
+            .find(|u| u.source_text == src)
+            .unwrap()
+    };
+
+    assert_eq!(
+        find_unit("\\N[1]").locator_json["consumer"],
+        "extended_text"
+    );
+    assert_eq!(
+        find_unit("\\C[1]勇者\\.").locator_json["consumer"],
+        "message_text"
+    );
+    assert_eq!(
+        find_unit("\\C[2]はい").locator_json["consumer"],
+        "extended_text"
+    );
+    assert_eq!(
+        find_unit("\\I[5]巻物").locator_json["consumer"],
+        "extended_text"
+    );
+    assert_eq!(find_unit("\\N[2]").locator_json["consumer"], "message_text");
+    assert_eq!(
+        find_unit("\\C[3]紹介").locator_json["consumer"],
+        "extended_text"
+    );
+
+    // 验证与 placeholders.rs:838-854 接通：401 的 \C[1] 和 \. 都被正确编译为受保护占位符
+    let u_401 = find_unit("\\C[1]勇者\\.");
+    let compiled = compile_protected_spans_with_context(
+        AdapterKind::RpgMaker,
+        u_401,
+        &map0_scope.scope_key,
+        GroupKind::Database,
+        None,
+        None,
+        Some(EngineFlavor::Mz),
+    )
+    .unwrap();
+    assert_eq!(compiled.spans.len(), 2);
+    assert!(compiled.masked_source.contains("⟪c1⟫"));
+    assert!(compiled.masked_source.contains("⟪c2⟫"));
+
+    // 验证各类提取告警全部上报
+    assert!(
+        ext_mz
+            .warnings
+            .iter()
+            .any(|w| w.code == "missing_rule_target_file"),
+        "warnings: {:?}",
+        ext_mz.warnings
+    );
+    assert!(
+        ext_mz
+            .warnings
+            .iter()
+            .any(|w| w.code == "disabled_plugin_skipped"),
+        "warnings: {:?}",
+        ext_mz.warnings
+    );
+    assert!(
+        ext_mz
+            .warnings
+            .iter()
+            .any(|w| w.code == "extract_rule_zero_matches"),
+        "warnings: {:?}",
+        ext_mz.warnings
+    );
+
+    // MV 对话规则零捕获告警
+    let mv_dlg = MvDialogueRules::parse_toml(
+        "version = 2\n[[rule]]\npattern = '\\A【(?<speaker>[^】]+)】'\n",
+    )
+    .unwrap();
+    let mv_cfg = serde_json::json!({ "mv_dialogue": mv_dlg }).to_string();
+    let ext_mv = adapter
+        .extract(&ExtractContext {
+            source_root: &game,
+            engine_flavor: Some(EngineFlavor::Mv),
+            adapter_config_json: &mv_cfg,
+            extract_rules_json: None,
+            placeholder_rules: None,
+        })
+        .unwrap();
+    assert!(
+        ext_mv
+            .warnings
+            .iter()
+            .any(|w| w.code == "mv_dialogue_rule_zero_matches"),
+        "warnings: {:?}",
+        ext_mv.warnings
+    );
+}
+
+#[test]
+fn rpgm_rule_non_standard_targets_keep_default_builtin_control_protection() {
+    let tmp = TempDir::new().unwrap();
+    let game = tmp.path().join("plugin_and_custom_controls");
+    fs::create_dir_all(game.join("data")).unwrap();
+    fs::create_dir_all(game.join("js")).unwrap();
+    write_json(&game.join("data/System.json"), &minimal_system_json("T"));
+    write_json(
+        &game.join("data/Actors.json"),
+        &json!([null, {"id": 1, "name": "アリス", "nickname": "", "profile": "", "note": "<tag:\\C[2]>"}]),
+    );
+    write_json(
+        &game.join("data/Quests.json"),
+        &json!([{"desc": "\\C[2]討伐\\V[1]体"}]),
+    );
+    write_json(
+        &game.join("data/Map001.json"),
+        &json!({
+            "displayName": "",
+            "events": [null, {"id": 1, "pages": [{"list": [
+                {"code": 356, "indent": 0, "parameters": ["D_TEXT \\C[2]勇者\\N[1]"]},
+                {"code": 357, "indent": 0, "parameters": ["QuestPlug", "Show", "", {"msg": "\\I[5]報酬\\V[2]G"}]},
+                {"code": 0, "indent": 0, "parameters": []}
+            ]}]}]
+        }),
+    );
+    fs::write(
+        game.join("js/plugins.js"),
+        r#"var $plugins = [
+{"name":"BannerPlug","status":true,"description":"","parameters":{"banner":"\\C[3]告知\\V[9]"}}
+];
+"#,
+    )
+    .unwrap();
+
+    let rules = ExtractRules::parse_toml(
+        r#"
+version = 2
+[[rule]]
+file = 'Quests.json'
+path = '[].desc'
+[[rule]]
+plugin = 'BannerPlug'
+path = 'banner'
+[[rule]]
+code = 356
+parameter = 0
+pattern = '\AD_TEXT\s+(?<text>.+)\z'
+[[rule]]
+code = 357
+parameter = 3
+path = 'msg'
+[[rule]]
+file = 'Actors.json'
+path = '[].note'
+"#,
+    )
+    .unwrap()
+    .to_json_value()
+    .unwrap();
+
+    let adapter = RpgMakerAdapter;
+    let ext = adapter
+        .extract(&ExtractContext {
+            source_root: &game,
+            engine_flavor: Some(EngineFlavor::Mz),
+            adapter_config_json: "{}",
+            extract_rules_json: Some(&rules),
+            placeholder_rules: None,
+        })
+        .unwrap();
+
+    let find_rule_unit = |scope_key: &str, src: &str| {
+        let scope = ext
+            .scopes
+            .iter()
+            .find(|s| s.scope_key == scope_key)
+            .unwrap();
+        let (group, unit) = scope
+            .groups
+            .iter()
+            .flat_map(|g| g.units.iter().map(move |u| (g, u)))
+            .find(|(_, u)| u.source_text == src)
+            .unwrap();
+        (scope, group, unit)
+    };
+
+    // 自定义 JSON、js/plugins.js 与 code=356/357 不写 `consumer`，默认受内置控制符保护
+    for (scope_key, src) in [
+        ("rpgm:data/Quests.json", "\\C[2]討伐\\V[1]体"),
+        ("rpgm:js/plugins.js", "\\C[3]告知\\V[9]"),
+        ("rpgm:data/Map001.json", "\\C[2]勇者\\N[1]"),
+        ("rpgm:data/Map001.json", "\\I[5]報酬\\V[2]G"),
+    ] {
+        let (scope, group, unit) = find_rule_unit(scope_key, src);
+        assert!(
+            unit.locator_json.get("consumer").is_none(),
+            "expected omitted consumer for {scope_key} ({src}), got {}",
+            unit.locator_json
+        );
+        let compiled = compile_protected_spans_with_context(
+            AdapterKind::RpgMaker,
+            unit,
+            &scope.scope_key,
+            group.kind,
+            None,
+            None,
+            Some(EngineFlavor::Mz),
+        )
+        .unwrap();
+        assert_eq!(
+            compiled.spans.len(),
+            2,
+            "expected 2 builtin control spans for {scope_key} ({src}), got {:?}",
+            compiled.spans
+        );
+    }
+
+    // 已知标准纯文本槽 Actors.note 显式写入 `consumer = "plain_text"`，不误保护 `\C[2]`
+    let (actors_scope, actors_group, note_unit) =
+        find_rule_unit("rpgm:data/Actors.json", "<tag:\\C[2]>");
+    assert_eq!(note_unit.locator_json["consumer"], "plain_text");
+    let compiled_note = compile_protected_spans_with_context(
+        AdapterKind::RpgMaker,
+        note_unit,
+        &actors_scope.scope_key,
+        actors_group.kind,
+        None,
+        None,
+        Some(EngineFlavor::Mz),
+    )
+    .unwrap();
+    assert!(compiled_note.spans.is_empty());
 }

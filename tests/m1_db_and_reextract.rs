@@ -776,3 +776,283 @@ fn apply_translation_outcomes_enforces_project_isolation_rollback_and_indexed_pl
     assert_eq!(stats.counts_by_status.rejected, 51); // (a) 中的 1 条 + 批量的 50 条
     assert_eq!(stats.counts_by_status.pending, 0);
 }
+
+#[test]
+fn reextract_ir_handles_protected_spans_change_for_pending_skipped_translated_and_patched() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (_db_path, mut db, pid) = init_sample_db(&tmp);
+
+    let ir1 = vec![IrScope {
+        scope_key: "rpgm:data/Map001.json".to_string(),
+        scope_ordinal: 0,
+        title: "Map001".to_string(),
+        source_file: "data/Map001.json".to_string(),
+        metadata_json: json!({}),
+        groups: vec![IrGroup {
+            group_key: "g0".to_string(),
+            group_ordinal: 0,
+            kind: GroupKind::Dialogue,
+            context_note: String::new(),
+            metadata_json: json!({}),
+            units: vec![
+                make_unit(
+                    "u_pend_to_skip",
+                    0,
+                    UnitRole::Body,
+                    "[TAG]",
+                    UnitStatus::Pending,
+                ),
+                make_unit(
+                    "u_skip_to_pend",
+                    1,
+                    UnitRole::Body,
+                    "テスト[TAG]",
+                    UnitStatus::Skipped,
+                ),
+                make_unit(
+                    "u_tr_incompat",
+                    2,
+                    UnitRole::Body,
+                    "体力[TAG]回復",
+                    UnitStatus::Pending,
+                ),
+                make_unit(
+                    "u_pat_incompat",
+                    3,
+                    UnitRole::Body,
+                    "魔法[TAG]詠唱",
+                    UnitStatus::Pending,
+                ),
+                make_unit(
+                    "u_pat_compat",
+                    4,
+                    UnitRole::Body,
+                    "攻撃[TAG]発動",
+                    UnitStatus::Pending,
+                ),
+            ],
+        }],
+    }];
+    db.reextract_ir(pid, &ir1, false).unwrap();
+
+    let q1 = db.query_units(pid, &Default::default()).unwrap();
+    let uid = |k: &str| q1.results.iter().find(|u| u.unit_key == k).unwrap().unit_id;
+
+    db.connection()
+        .execute(
+            "UPDATE units SET status = 'translated', translated_text = '体力恢复' WHERE unit_id = ?1",
+            [uid("u_tr_incompat")],
+        )
+        .unwrap();
+    db.connection()
+        .execute(
+            "UPDATE units SET status = 'patched', translated_text = '魔法咏唱' WHERE unit_id = ?1",
+            [uid("u_pat_incompat")],
+        )
+        .unwrap();
+    db.connection()
+        .execute(
+            "UPDATE units SET status = 'patched', translated_text = '攻击[TAG]发动' WHERE unit_id = ?1",
+            [uid("u_pat_compat")],
+        )
+        .unwrap();
+
+    // 新增自定义占位符规则保护 `[TAG]`，各单元 source_hash 不变，但 protected_spans_json 发生变化。
+    let tag_span = |src: &str| {
+        let start = src.find("[TAG]").unwrap();
+        vec![ProtectedSpan::Opaque {
+            token: "⟪p1⟫".to_string(),
+            original: "[TAG]".to_string(),
+            start_byte: start,
+            end_byte: start + "[TAG]".len(),
+        }]
+    };
+
+    let mut ir2 = ir1;
+    let units2 = &mut ir2[0].groups[0].units;
+    units2[0].protected_spans = tag_span(&units2[0].source_text);
+    units2[0].initial_status = UnitStatus::Skipped;
+    units2[1].protected_spans = tag_span(&units2[1].source_text);
+    units2[1].initial_status = UnitStatus::Pending;
+    units2[2].protected_spans = tag_span(&units2[2].source_text);
+    units2[3].protected_spans = tag_span(&units2[3].source_text);
+    units2[4].protected_spans = tag_span(&units2[4].source_text);
+
+    let stats2 = db.reextract_ir(pid, &ir2, false).unwrap();
+    assert_eq!(stats2.spans_changed_rejected, 2);
+    assert_eq!(stats2.rejected, 2);
+    assert_eq!(stats2.patched, 1);
+    assert_eq!(stats2.skipped, 1);
+    assert_eq!(stats2.pending, 1);
+
+    let q2 = db.query_units(pid, &Default::default()).unwrap();
+    let by_key = |k: &str| q2.results.iter().find(|u| u.unit_key == k).unwrap();
+
+    assert_eq!(by_key("u_pend_to_skip").status, UnitStatus::Skipped);
+    assert_eq!(by_key("u_skip_to_pend").status, UnitStatus::Pending);
+
+    // 不兼容的 translated/patched 必须保留原译文文本并转为 rejected 且写入 error_json
+    let tr_bad = by_key("u_tr_incompat");
+    assert_eq!(tr_bad.status, UnitStatus::Rejected);
+    assert_eq!(tr_bad.translated_text.as_deref(), Some("体力恢复"));
+    assert_eq!(
+        tr_bad.error.as_ref().unwrap()["code"],
+        "placeholder_rules_changed_incompatible"
+    );
+    assert_eq!(
+        tr_bad.error.as_ref().unwrap()["previous_status"],
+        "translated"
+    );
+
+    let pat_bad = by_key("u_pat_incompat");
+    assert_eq!(pat_bad.status, UnitStatus::Rejected);
+    assert_eq!(pat_bad.translated_text.as_deref(), Some("魔法咏唱"));
+    assert_eq!(
+        pat_bad.error.as_ref().unwrap()["code"],
+        "placeholder_rules_changed_incompatible"
+    );
+    assert_eq!(
+        pat_bad.error.as_ref().unwrap()["previous_status"],
+        "patched"
+    );
+
+    // 兼容新占位符规则的 patched 必须保持不变
+    let pat_ok = by_key("u_pat_compat");
+    assert_eq!(pat_ok.status, UnitStatus::Patched);
+    assert_eq!(pat_ok.translated_text.as_deref(), Some("攻击[TAG]发动"));
+    assert!(pat_ok.error.is_none());
+}
+
+#[test]
+fn apply_translation_outcomes_protects_patched_unless_explicitly_overwritten() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (_db_path, mut db, pid) = init_sample_db(&tmp);
+
+    let ir = vec![IrScope {
+        scope_key: "rpgm:data/Map001.json".to_string(),
+        scope_ordinal: 0,
+        title: "Map001".to_string(),
+        source_file: "data/Map001.json".to_string(),
+        metadata_json: json!({}),
+        groups: vec![IrGroup {
+            group_key: "g0".to_string(),
+            group_ordinal: 0,
+            kind: GroupKind::Dialogue,
+            context_note: String::new(),
+            metadata_json: json!({}),
+            units: vec![
+                make_unit("u1", 0, UnitRole::Body, "おはよう", UnitStatus::Pending),
+                make_unit("u2", 1, UnitRole::Body, "こんにちは", UnitStatus::Pending),
+            ],
+        }],
+    }];
+    db.reextract_ir(pid, &ir, false).unwrap();
+    let q = db.query_units(pid, &Default::default()).unwrap();
+    let u1_id = q.results[0].unit_id;
+    let u2_id = q.results[1].unit_id;
+
+    // 先手动将 u1 设为 patched
+    db.connection()
+        .execute(
+            "UPDATE units SET status = 'patched', translated_text = '人工定稿' WHERE unit_id = ?1",
+            [u1_id],
+        )
+        .unwrap();
+
+    // 默认 apply_translation_outcomes 不得覆写 u1（无论 Translated 还是 Rejected），但正常写入 u2
+    db.apply_translation_outcomes(
+        pid,
+        &[
+            UnitTranslationOutcome::Translated {
+                unit_id: u1_id,
+                translated_text: "不应覆盖的机翻".to_string(),
+                review_flags: vec![],
+            },
+            UnitTranslationOutcome::Translated {
+                unit_id: u2_id,
+                translated_text: "你好".to_string(),
+                review_flags: vec![],
+            },
+        ],
+    )
+    .unwrap();
+
+    db.apply_translation_outcomes(
+        pid,
+        &[UnitTranslationOutcome::Rejected {
+            unit_id: u1_id,
+            error_json: json!({"code": "should_not_overwrite"}),
+        }],
+    )
+    .unwrap();
+
+    let q_protected = db.query_units(pid, &Default::default()).unwrap();
+    assert_eq!(q_protected.results[0].status, UnitStatus::Patched);
+    assert_eq!(
+        q_protected.results[0].translated_text.as_deref(),
+        Some("人工定稿")
+    );
+    assert_eq!(q_protected.results[1].status, UnitStatus::Translated);
+    assert_eq!(
+        q_protected.results[1].translated_text.as_deref(),
+        Some("你好")
+    );
+
+    // 显式 allow_overwrite_patched = true 允许覆盖 patched
+    db.apply_translation_outcomes_with_options(
+        pid,
+        &[UnitTranslationOutcome::Translated {
+            unit_id: u1_id,
+            translated_text: "显式覆盖后的译文".to_string(),
+            review_flags: vec![],
+        }],
+        true,
+    )
+    .unwrap();
+
+    let q_overwritten = db.query_units(pid, &Default::default()).unwrap();
+    assert_eq!(q_overwritten.results[0].status, UnitStatus::Translated);
+    assert_eq!(
+        q_overwritten.results[0].translated_text.as_deref(),
+        Some("显式覆盖后的译文")
+    );
+}
+
+#[test]
+fn project_lock_enforces_exclusivity_and_precise_cancel_run_only_cancels_recorded_runs() {
+    use att::db::ProjectLock;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let (db_path, mut db, pid) = init_sample_db(&tmp);
+
+    // 1. ProjectLock 排他锁测试
+    let lock1 = ProjectLock::try_acquire(&db_path).expect("acquire lock 1");
+    assert_eq!(lock1.lock_path(), att::db::lock_path_for(&db_path));
+    let err = ProjectLock::try_acquire(&db_path).expect_err("second lock must fail");
+    assert_eq!(err.error_code(), "project_locked");
+    assert_eq!(err.exit_code(), 1);
+    drop(lock1);
+    let _lock2 = ProjectLock::try_acquire(&db_path).expect("re-acquire after drop");
+
+    // 2. 精准取消：外部未登记的 running 行不受本进程 mark_cancelled_runs 影响
+    db.connection()
+        .execute(
+            "INSERT INTO translation_runs (
+                project_id, command, profile_id, model_id, status, stats_json, error_summary, started_at, finished_at
+            ) VALUES (?1, 'translate', NULL, NULL, 'running', '{}', NULL, '2026-01-01T00:00:00Z', NULL)",
+            [pid],
+        )
+        .unwrap();
+    let external_run_id = db.connection().last_insert_rowid();
+    let own_run_id = db
+        .start_run(pid, RunCommand::Translate, Some("primary"), Some("m"))
+        .unwrap();
+
+    att::cli::mark_cancelled_runs(&db_path);
+
+    let runs = db.recent_runs(pid, 10).unwrap();
+    let ext = runs.iter().find(|r| r.run_id == external_run_id).unwrap();
+    let own = runs.iter().find(|r| r.run_id == own_run_id).unwrap();
+    assert_eq!(ext.status, RunStatus::Running);
+    assert_eq!(own.status, RunStatus::Cancelled);
+}

@@ -39,10 +39,14 @@ fn make_profile(url: &str, max_conc: usize) -> LlmProfileConfig {
         model: Some("mock-gpt".to_string()),
         structured_outputs: StructuredOutputsMode::Strict,
         reasoning_effort: None,
+        stream: true,
+        send_prompt_cache_key: true,
         max_concurrent_requests: max_conc,
         rpm_limit: 5000,
         max_transport_retries: 2,
         request_timeout_ms: 5000,
+        read_timeout_ms: 5000,
+        max_retry_after_ms: 120_000,
         proxy: None,
         extra_headers: BTreeMap::new(),
         parameters: BTreeMap::new(),
@@ -191,6 +195,7 @@ fn taskblock_bin_packing_whole_group_oversized_and_scope_reset() {
     let blocks = build_task_blocks(
         &scopes,
         &BatchPlanOptions {
+            scope: None,
             retry_rejected: false,
             overwrite_patched: false,
             limit: None,
@@ -528,7 +533,7 @@ async fn tier1_to_tier2_to_tier3_rejected_and_fail_on_rejected_and_retry_rejecte
             }
         }
 
-        if user_msg.contains("## 诊断反馈") {
+        if user_msg.contains("## 诊断反馈") && target_ids.as_slice() == [1, 2, 3] {
             // Tier 1 诊断重试：仍破坏 unit 2 的占位符以触发 Tier 2
             return MockAction::chat_ok(
                 r#"{"think":"tier1","items":[{"unit_id":1,"translation":"好天气"},{"unit_id":2,"translation":"HP恢复"},{"unit_id":3,"translation":"谢谢"}]}"#,
@@ -671,7 +676,7 @@ structured_outputs = "strict"
 
     // 校验静态前缀在初次请求与 Tier 1 诊断重试之间保持字节一致
     let reqs = server.recorded_requests();
-    assert_eq!(reqs.len(), 6); // 初次请求 + tier1 + 左拆分 + 右拆分 + u2 + u3
+    assert_eq!(reqs.len(), 7); // 初次请求 + tier1 + 左拆分 + 右拆分 + u2 首次 + u2 诊断重试 + u3
     assert_eq!(
         reqs[0].body_json["messages"][0],
         reqs[1].body_json["messages"][0]
@@ -1464,4 +1469,963 @@ async fn single_group_multi_unit_tier2_isolation_propagates_sibling_context() {
         scopes[0].groups[0].units[1].translated_text.as_deref(),
         Some("早上好")
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resume_and_retry_rejected_preserve_previous_context_and_remask_placeholders() {
+    let server = MockLlmServer::start_with_handler(Arc::new(|req| {
+        let user_raw = req.body_json["messages"][1]["content"].as_str().unwrap();
+        let json_part = user_raw.split("\n\n## 诊断反馈").next().unwrap();
+        let payload: Value = serde_json::from_str(json_part).unwrap();
+        let mut items = Vec::new();
+        for tg in payload["target_groups"].as_array().unwrap() {
+            for u in tg["units"].as_array().unwrap() {
+                if let Some(uid) = u.get("unit_id").and_then(Value::as_i64) {
+                    let src = u["source_text"].as_str().unwrap();
+                    let tr = match src {
+                        s if s.contains("⟪n1⟫") => "你好⟪n1⟫！".to_string(),
+                        s if s.contains("⟪v1⟫") => "HP恢复了⟪v1⟫点".to_string(),
+                        _ => format!("译文:{uid}"),
+                    };
+                    items.push(json!({"unit_id": uid, "translation": tr}));
+                }
+            }
+        }
+        MockAction::chat_ok(&json!({"think": "ok", "items": items}).to_string())
+    }))
+    .await;
+
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("att.db");
+    let mut db = Database::open_or_create(&db_path).unwrap();
+    let project = db
+        .init_project(&InitProjectParams {
+            name: "resume_remask_test".to_string(),
+            adapter: AdapterKind::RpgMaker,
+            engine_flavor: Some(EngineFlavor::Mz),
+            source_lang: "ja".to_string(),
+            target_lang: "zh-Hans".to_string(),
+            source_root: "D:/dummy".to_string(),
+        })
+        .unwrap();
+
+    // g0: \N[1]おはよう (Pending)
+    // g1: …… (Skipped)
+    // g2: HPが\V[12]回復 (Pending)
+    // g3: 次のセリフ (Pending)
+    let ir = vec![IrScope {
+        scope_key: "rpgm:data/Map001.json".to_string(),
+        scope_ordinal: 0,
+        title: "Map001".to_string(),
+        source_file: "data/Map001.json".to_string(),
+        metadata_json: json!({}),
+        groups: vec![
+            IrGroup {
+                group_key: "g0".to_string(),
+                group_ordinal: 0,
+                kind: GroupKind::Dialogue,
+                context_note: String::new(),
+                metadata_json: json!({}),
+                units: vec![make_ir_unit(
+                    "body",
+                    0,
+                    UnitRole::Body,
+                    "\\N[1]おはよう",
+                    "rpgm:data/Map001.json",
+                    GroupKind::Dialogue,
+                    UnitStatus::Pending,
+                )],
+            },
+            IrGroup {
+                group_key: "g1".to_string(),
+                group_ordinal: 1,
+                kind: GroupKind::Dialogue,
+                context_note: String::new(),
+                metadata_json: json!({}),
+                units: vec![make_ir_unit(
+                    "body",
+                    0,
+                    UnitRole::Body,
+                    "……",
+                    "rpgm:data/Map001.json",
+                    GroupKind::Dialogue,
+                    UnitStatus::Skipped,
+                )],
+            },
+            IrGroup {
+                group_key: "g2".to_string(),
+                group_ordinal: 2,
+                kind: GroupKind::Dialogue,
+                context_note: String::new(),
+                metadata_json: json!({}),
+                units: vec![make_ir_unit(
+                    "body",
+                    0,
+                    UnitRole::Body,
+                    "HPが\\V[12]回復",
+                    "rpgm:data/Map001.json",
+                    GroupKind::Dialogue,
+                    UnitStatus::Pending,
+                )],
+            },
+            IrGroup {
+                group_key: "g3".to_string(),
+                group_ordinal: 3,
+                kind: GroupKind::Dialogue,
+                context_note: String::new(),
+                metadata_json: json!({}),
+                units: vec![make_ir_unit(
+                    "body",
+                    0,
+                    UnitRole::Body,
+                    "次のセリフ",
+                    "rpgm:data/Map001.json",
+                    GroupKind::Dialogue,
+                    UnitStatus::Pending,
+                )],
+            },
+        ],
+    }];
+    db.reextract_ir(project.project_id, &ir, false).unwrap();
+
+    let prof = make_profile(&server.base_url, 1);
+    let mut cfg = AppConfig::default();
+    cfg.translation.target_task_user_message_characters = 8; // 每个 group 单独成块
+    cfg.translation.sliding_window_groups = 2;
+    cfg.llm.profiles.insert("primary".to_string(), prof.clone());
+
+    // 第 1 轮：--limit 1，仅翻译 g0（unit 1）
+    let client1 = LlmClient::new("primary", &prof).unwrap();
+    let rep1 = run_translate_with_client(
+        &mut db,
+        &cfg,
+        &TranslateOptions {
+            limit: Some(1),
+            ..TranslateOptions::default()
+        },
+        client1,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep1.units_translated, 1);
+
+    // 第 2 轮续翻：翻译 g2（Block 0）与 g3（Block 1）
+    // - g2 的 previous_context 必须包含 [g0, g1]，且 g0.translated_text 已重掩码为 "你好⟪n1⟫！"（非 "\N[1]"）
+    // - g3 的 previous_context 必须包含 [g2]，且通过 translated_cache 动态注入重掩码后的 "HP恢复了⟪v1⟫点"（非 "\V[12]"）
+    let client2 = LlmClient::new("primary", &prof).unwrap();
+    let rep2 = run_translate_with_client(
+        &mut db,
+        &cfg,
+        &TranslateOptions::default(),
+        client2,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep2.units_translated, 2);
+
+    let reqs = server.recorded_requests();
+    assert_eq!(reqs.len(), 3);
+
+    let p_g2: Value = serde_json::from_str(
+        reqs[1].body_json["messages"][1]["content"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let g2_prev = p_g2["previous_context"].as_array().unwrap();
+    assert_eq!(g2_prev.len(), 2);
+    assert_eq!(g2_prev[0]["group_key"], "g0");
+    assert_eq!(g2_prev[0]["units"][0]["source_text"], "⟪n1⟫おはよう");
+    assert_eq!(g2_prev[0]["units"][0]["translated_text"], "你好⟪n1⟫！");
+    assert_eq!(g2_prev[1]["group_key"], "g1");
+
+    let p_g3: Value = serde_json::from_str(
+        reqs[2].body_json["messages"][1]["content"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let g3_prev = p_g3["previous_context"].as_array().unwrap();
+    assert_eq!(g3_prev.len(), 1);
+    assert_eq!(g3_prev[0]["group_key"], "g2");
+    assert_eq!(g3_prev[0]["units"][0]["source_text"], "HPが⟪v1⟫回復");
+    assert_eq!(g3_prev[0]["units"][0]["translated_text"], "HP恢复了⟪v1⟫点");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pure_database_scope_runs_concurrently_while_dialogue_scope_serializes() {
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let active_cl = Arc::clone(&active);
+    let peak_cl = Arc::clone(&peak);
+
+    let server = MockLlmServer::start_with_handler(Arc::new(move |req| {
+        let cur = active_cl.fetch_add(1, Ordering::SeqCst) + 1;
+        peak_cl.fetch_max(cur, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(120));
+        active_cl.fetch_sub(1, Ordering::SeqCst);
+
+        let user_raw = req.body_json["messages"][1]["content"].as_str().unwrap();
+        let payload: Value = serde_json::from_str(user_raw).unwrap();
+        let mut items = Vec::new();
+        for tg in payload["target_groups"].as_array().unwrap() {
+            for u in tg["units"].as_array().unwrap() {
+                if let Some(uid) = u.get("unit_id").and_then(Value::as_i64) {
+                    items.push(json!({"unit_id": uid, "translation": format!("道具{uid}")}));
+                }
+            }
+        }
+        MockAction::chat_ok(&json!({"think": "ok", "items": items}).to_string())
+    }))
+    .await;
+
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("att.db");
+    let mut db = Database::open_or_create(&db_path).unwrap();
+    let project = db
+        .init_project(&InitProjectParams {
+            name: "db_conc_test".to_string(),
+            adapter: AdapterKind::RpgMaker,
+            engine_flavor: Some(EngineFlavor::Mz),
+            source_lang: "ja".to_string(),
+            target_lang: "zh-Hans".to_string(),
+            source_root: "D:/dummy".to_string(),
+        })
+        .unwrap();
+
+    // 单个纯 Database Scope 内包含 3 个不同 Group，预算为 4 强制拆为 3 个块
+    let ir = vec![IrScope {
+        scope_key: "rpgm:data/Items.json".to_string(),
+        scope_ordinal: 0,
+        title: "Items".to_string(),
+        source_file: "data/Items.json".to_string(),
+        metadata_json: json!({}),
+        groups: vec![
+            IrGroup {
+                group_key: "item:1".to_string(),
+                group_ordinal: 0,
+                kind: GroupKind::Database,
+                context_note: String::new(),
+                metadata_json: json!({}),
+                units: vec![make_ir_unit(
+                    "name",
+                    0,
+                    UnitRole::Name,
+                    "ポーション一",
+                    "rpgm:data/Items.json",
+                    GroupKind::Database,
+                    UnitStatus::Pending,
+                )],
+            },
+            IrGroup {
+                group_key: "item:2".to_string(),
+                group_ordinal: 1,
+                kind: GroupKind::Database,
+                context_note: String::new(),
+                metadata_json: json!({}),
+                units: vec![make_ir_unit(
+                    "name",
+                    0,
+                    UnitRole::Name,
+                    "ポーション二",
+                    "rpgm:data/Items.json",
+                    GroupKind::Database,
+                    UnitStatus::Pending,
+                )],
+            },
+            IrGroup {
+                group_key: "item:3".to_string(),
+                group_ordinal: 2,
+                kind: GroupKind::Database,
+                context_note: String::new(),
+                metadata_json: json!({}),
+                units: vec![make_ir_unit(
+                    "name",
+                    0,
+                    UnitRole::Name,
+                    "ポーション三",
+                    "rpgm:data/Items.json",
+                    GroupKind::Database,
+                    UnitStatus::Pending,
+                )],
+            },
+        ],
+    }];
+    db.reextract_ir(project.project_id, &ir, false).unwrap();
+
+    let prof = make_profile(&server.base_url, 3);
+    let mut cfg = AppConfig::default();
+    cfg.translation.target_task_user_message_characters = 4;
+    cfg.translation.sliding_window_groups = 2; // 即使开启滑动窗口，纯 Database Scope 也不应被串行
+    cfg.llm.profiles.insert("primary".to_string(), prof.clone());
+
+    let client = LlmClient::new("primary", &prof).unwrap();
+    let rep = run_translate_with_client(
+        &mut db,
+        &cfg,
+        &TranslateOptions::default(),
+        client,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep.blocks_completed, 3);
+    assert_eq!(rep.units_translated, 3);
+    assert!(
+        peak.load(Ordering::SeqCst) >= 2,
+        "pure Database scope should execute concurrently even when sliding_window_groups > 0, peak={}",
+        peak.load(Ordering::SeqCst)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn safe_exact_match_dedup_reuses_speakers_and_db_ui_without_reusing_dialogue_body() {
+    let sent_ids = Arc::new(std::sync::Mutex::new(Vec::<i64>::new()));
+    let sent_ids_cl = Arc::clone(&sent_ids);
+
+    let server = MockLlmServer::start_with_handler(Arc::new(move |req| {
+        let user_raw = req.body_json["messages"][1]["content"].as_str().unwrap();
+        let payload: Value = serde_json::from_str(user_raw).unwrap();
+        let mut items = Vec::new();
+        for tg in payload["target_groups"].as_array().unwrap() {
+            for u in tg["units"].as_array().unwrap() {
+                if let Some(uid) = u.get("unit_id").and_then(Value::as_i64) {
+                    sent_ids_cl.lock().unwrap().push(uid);
+                    let src = u["source_text"].as_str().unwrap();
+                    let tr = match src {
+                        "ボブ" => "鲍勃",
+                        "ポーション" => "回复药",
+                        "薬草" => "草药新译",
+                        "ありがとう" => "谢谢你",
+                        _ => "其他",
+                    };
+                    items.push(json!({"unit_id": uid, "translation": tr}));
+                }
+            }
+        }
+        MockAction::chat_ok(&json!({"think": "ok", "items": items}).to_string())
+    }))
+    .await;
+
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("att.db");
+    let mut db = Database::open_or_create(&db_path).unwrap();
+    let project = db
+        .init_project(&InitProjectParams {
+            name: "dedup_test".to_string(),
+            adapter: AdapterKind::RpgMaker,
+            engine_flavor: Some(EngineFlavor::Mz),
+            source_lang: "ja".to_string(),
+            target_lang: "zh-Hans".to_string(),
+            source_root: "D:/dummy".to_string(),
+        })
+        .unwrap();
+
+    // Scope 0 (Map001 Dialogue):
+    //   g0: speaker "アリス" (预先 patched -> "爱丽丝")
+    //   g1: speaker "アリス" (Pending -> 命中无冲突预复用表!) + body "ありがとう" (Pending -> 必须送 LLM)
+    //   g2: speaker "アリス" (Pending -> 命中预复用表!) + body "ありがとう" (Pending -> 同文剧情正文绝不复用，必须送 LLM!)
+    //   g3: speaker "ボブ" (Pending -> 本轮首条送 LLM)
+    //   g4: speaker "ボブ" (Pending -> 本轮 follower 自动复用!)
+    //   g5: speaker "ボブ" (Pending -> 本轮 follower 自动复用!)
+    // Scope 1 (Items Database):
+    //   item:1 name "薬草" (预先 patched -> "药草")
+    //   item:2 name "薬草" (预先 patched -> "草药"，与 item:1 冲突！)
+    //   item:3 name "薬草" (Pending -> 因历史冲突不得自动复用，必须送 LLM!)
+    //   item:4 name "ポーション" (Pending -> 本轮首条送 LLM)
+    //   item:5 name "ポーション" (Pending -> 本轮 follower 自动复用!)
+    //   item:6 name "ポーション" (Pending -> 本轮 follower 自动复用!)
+    let ir = vec![
+        IrScope {
+            scope_key: "rpgm:data/Map001.json".to_string(),
+            scope_ordinal: 0,
+            title: "Map001".to_string(),
+            source_file: "data/Map001.json".to_string(),
+            metadata_json: json!({}),
+            groups: vec![
+                IrGroup {
+                    group_key: "g0".to_string(),
+                    group_ordinal: 0,
+                    kind: GroupKind::Dialogue,
+                    context_note: String::new(),
+                    metadata_json: json!({}),
+                    units: vec![make_ir_unit(
+                        "speaker",
+                        0,
+                        UnitRole::Speaker,
+                        "アリス",
+                        "rpgm:data/Map001.json",
+                        GroupKind::Dialogue,
+                        UnitStatus::Pending,
+                    )],
+                },
+                IrGroup {
+                    group_key: "g1".to_string(),
+                    group_ordinal: 1,
+                    kind: GroupKind::Dialogue,
+                    context_note: String::new(),
+                    metadata_json: json!({}),
+                    units: vec![
+                        make_ir_unit(
+                            "speaker",
+                            0,
+                            UnitRole::Speaker,
+                            "アリス",
+                            "rpgm:data/Map001.json",
+                            GroupKind::Dialogue,
+                            UnitStatus::Pending,
+                        ),
+                        make_ir_unit(
+                            "body",
+                            1,
+                            UnitRole::Body,
+                            "ありがとう",
+                            "rpgm:data/Map001.json",
+                            GroupKind::Dialogue,
+                            UnitStatus::Pending,
+                        ),
+                    ],
+                },
+                IrGroup {
+                    group_key: "g2".to_string(),
+                    group_ordinal: 2,
+                    kind: GroupKind::Dialogue,
+                    context_note: String::new(),
+                    metadata_json: json!({}),
+                    units: vec![
+                        make_ir_unit(
+                            "speaker",
+                            0,
+                            UnitRole::Speaker,
+                            "アリス",
+                            "rpgm:data/Map001.json",
+                            GroupKind::Dialogue,
+                            UnitStatus::Pending,
+                        ),
+                        make_ir_unit(
+                            "body",
+                            1,
+                            UnitRole::Body,
+                            "ありがとう",
+                            "rpgm:data/Map001.json",
+                            GroupKind::Dialogue,
+                            UnitStatus::Pending,
+                        ),
+                    ],
+                },
+                IrGroup {
+                    group_key: "g3".to_string(),
+                    group_ordinal: 3,
+                    kind: GroupKind::Dialogue,
+                    context_note: String::new(),
+                    metadata_json: json!({}),
+                    units: vec![make_ir_unit(
+                        "speaker",
+                        0,
+                        UnitRole::Speaker,
+                        "ボブ",
+                        "rpgm:data/Map001.json",
+                        GroupKind::Dialogue,
+                        UnitStatus::Pending,
+                    )],
+                },
+                IrGroup {
+                    group_key: "g4".to_string(),
+                    group_ordinal: 4,
+                    kind: GroupKind::Dialogue,
+                    context_note: String::new(),
+                    metadata_json: json!({}),
+                    units: vec![make_ir_unit(
+                        "speaker",
+                        0,
+                        UnitRole::Speaker,
+                        "ボブ",
+                        "rpgm:data/Map001.json",
+                        GroupKind::Dialogue,
+                        UnitStatus::Pending,
+                    )],
+                },
+                IrGroup {
+                    group_key: "g5".to_string(),
+                    group_ordinal: 5,
+                    kind: GroupKind::Dialogue,
+                    context_note: String::new(),
+                    metadata_json: json!({}),
+                    units: vec![make_ir_unit(
+                        "speaker",
+                        0,
+                        UnitRole::Speaker,
+                        "ボブ",
+                        "rpgm:data/Map001.json",
+                        GroupKind::Dialogue,
+                        UnitStatus::Pending,
+                    )],
+                },
+            ],
+        },
+        IrScope {
+            scope_key: "rpgm:data/Items.json".to_string(),
+            scope_ordinal: 1,
+            title: "Items".to_string(),
+            source_file: "data/Items.json".to_string(),
+            metadata_json: json!({}),
+            groups: vec![
+                IrGroup {
+                    group_key: "item:1".to_string(),
+                    group_ordinal: 0,
+                    kind: GroupKind::Database,
+                    context_note: String::new(),
+                    metadata_json: json!({}),
+                    units: vec![make_ir_unit(
+                        "name",
+                        0,
+                        UnitRole::Name,
+                        "薬草",
+                        "rpgm:data/Items.json",
+                        GroupKind::Database,
+                        UnitStatus::Pending,
+                    )],
+                },
+                IrGroup {
+                    group_key: "item:2".to_string(),
+                    group_ordinal: 1,
+                    kind: GroupKind::Database,
+                    context_note: String::new(),
+                    metadata_json: json!({}),
+                    units: vec![make_ir_unit(
+                        "name",
+                        0,
+                        UnitRole::Name,
+                        "薬草",
+                        "rpgm:data/Items.json",
+                        GroupKind::Database,
+                        UnitStatus::Pending,
+                    )],
+                },
+                IrGroup {
+                    group_key: "item:3".to_string(),
+                    group_ordinal: 2,
+                    kind: GroupKind::Database,
+                    context_note: String::new(),
+                    metadata_json: json!({}),
+                    units: vec![make_ir_unit(
+                        "name",
+                        0,
+                        UnitRole::Name,
+                        "薬草",
+                        "rpgm:data/Items.json",
+                        GroupKind::Database,
+                        UnitStatus::Pending,
+                    )],
+                },
+                IrGroup {
+                    group_key: "item:4".to_string(),
+                    group_ordinal: 3,
+                    kind: GroupKind::Database,
+                    context_note: String::new(),
+                    metadata_json: json!({}),
+                    units: vec![make_ir_unit(
+                        "name",
+                        0,
+                        UnitRole::Name,
+                        "ポーション",
+                        "rpgm:data/Items.json",
+                        GroupKind::Database,
+                        UnitStatus::Pending,
+                    )],
+                },
+                IrGroup {
+                    group_key: "item:5".to_string(),
+                    group_ordinal: 4,
+                    kind: GroupKind::Database,
+                    context_note: String::new(),
+                    metadata_json: json!({}),
+                    units: vec![make_ir_unit(
+                        "name",
+                        0,
+                        UnitRole::Name,
+                        "ポーション",
+                        "rpgm:data/Items.json",
+                        GroupKind::Database,
+                        UnitStatus::Pending,
+                    )],
+                },
+                IrGroup {
+                    group_key: "item:6".to_string(),
+                    group_ordinal: 5,
+                    kind: GroupKind::Database,
+                    context_note: String::new(),
+                    metadata_json: json!({}),
+                    units: vec![make_ir_unit(
+                        "name",
+                        0,
+                        UnitRole::Name,
+                        "ポーション",
+                        "rpgm:data/Items.json",
+                        GroupKind::Database,
+                        UnitStatus::Pending,
+                    )],
+                },
+            ],
+        },
+    ];
+    db.reextract_ir(project.project_id, &ir, false).unwrap();
+
+    let seeded = db.load_stored_scopes(project.project_id).unwrap();
+    let g0_alice_id = seeded[0].groups[0].units[0].unit_id;
+    let item1_herb_id = seeded[1].groups[0].units[0].unit_id;
+    let item2_herb_id = seeded[1].groups[1].units[0].unit_id;
+
+    db.apply_patches(
+        project.project_id,
+        &[
+            PatchEntry {
+                unit_id: g0_alice_id,
+                translated_text: "爱丽丝".to_string(),
+                expected_source_hash: None,
+                clear_review_flags: true,
+            },
+            PatchEntry {
+                unit_id: item1_herb_id,
+                translated_text: "药草".to_string(),
+                expected_source_hash: None,
+                clear_review_flags: true,
+            },
+            PatchEntry {
+                unit_id: item2_herb_id,
+                translated_text: "草药".to_string(),
+                expected_source_hash: None,
+                clear_review_flags: true,
+            },
+        ],
+        false,
+        &|u, txt| validate_restored_patch_text(&u.protected_spans, txt),
+    )
+    .unwrap();
+
+    let prof = make_profile(&server.base_url, 2);
+    let mut cfg = AppConfig::default();
+    cfg.llm.profiles.insert("primary".to_string(), prof.clone());
+
+    let client = LlmClient::new("primary", &prof).unwrap();
+    let rep = run_translate_with_client(
+        &mut db,
+        &cfg,
+        &TranslateOptions::default(),
+        client,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    // 总计 11 条待译：6 条安全复用（2 条预复用 アリス + 2 条本轮复用 ボブ + 2 条本轮复用 ポーション），
+    // 仅 5 条真正发给 LLM（2 条同文 Dialogue 正文 ありがとう + 1 条 ボブ + 1 条冲突 薬草 + 1 条 ポーション）
+    assert_eq!(rep.units_targeted, 11);
+    assert_eq!(rep.units_translated, 11);
+    assert_eq!(rep.units_reused, 6);
+    assert_eq!(rep.units_rejected, 0);
+    assert_eq!(sent_ids.lock().unwrap().len(), 5);
+
+    let after = db.load_stored_scopes(project.project_id).unwrap();
+    assert_eq!(
+        after[0].groups[1].units[0].translated_text.as_deref(),
+        Some("爱丽丝")
+    );
+    assert_eq!(
+        after[0].groups[2].units[0].translated_text.as_deref(),
+        Some("爱丽丝")
+    );
+    assert_eq!(
+        after[0].groups[4].units[0].translated_text.as_deref(),
+        Some("鲍勃")
+    );
+    assert_eq!(
+        after[0].groups[5].units[0].translated_text.as_deref(),
+        Some("鲍勃")
+    );
+    assert_eq!(
+        after[1].groups[2].units[0].translated_text.as_deref(),
+        Some("草药新译")
+    );
+    assert_eq!(
+        after[1].groups[4].units[0].translated_text.as_deref(),
+        Some("回复药")
+    );
+    assert_eq!(
+        after[1].groups[5].units[0].translated_text.as_deref(),
+        Some("回复药")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn translate_scope_filter_isolates_target_scope_and_rejects_unknown_scope() {
+    let server = MockLlmServer::start_with_handler(Arc::new(|req| {
+        let user_raw = req.body_json["messages"][1]["content"].as_str().unwrap();
+        let payload: Value = serde_json::from_str(user_raw).unwrap();
+        let mut items = Vec::new();
+        for tg in payload["target_groups"].as_array().unwrap() {
+            for u in tg["units"].as_array().unwrap() {
+                if let Some(uid) = u.get("unit_id").and_then(Value::as_i64) {
+                    items.push(json!({"unit_id": uid, "translation": format!("仅目标域{uid}")}));
+                }
+            }
+        }
+        MockAction::chat_ok(&json!({"think": "ok", "items": items}).to_string())
+    }))
+    .await;
+
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("att.db");
+    let mut db = Database::open_or_create(&db_path).unwrap();
+    let project = db
+        .init_project(&InitProjectParams {
+            name: "scope_filter_test".to_string(),
+            adapter: AdapterKind::RpgMaker,
+            engine_flavor: Some(EngineFlavor::Mz),
+            source_lang: "ja".to_string(),
+            target_lang: "zh-Hans".to_string(),
+            source_root: "D:/dummy".to_string(),
+        })
+        .unwrap();
+
+    let ir = vec![
+        IrScope {
+            scope_key: "rpgm:data/Map001.json".to_string(),
+            scope_ordinal: 0,
+            title: "Map001".to_string(),
+            source_file: "data/Map001.json".to_string(),
+            metadata_json: json!({}),
+            groups: vec![IrGroup {
+                group_key: "g0".to_string(),
+                group_ordinal: 0,
+                kind: GroupKind::Dialogue,
+                context_note: String::new(),
+                metadata_json: json!({}),
+                units: vec![make_ir_unit(
+                    "body",
+                    0,
+                    UnitRole::Body,
+                    "マップ一のセリフ",
+                    "rpgm:data/Map001.json",
+                    GroupKind::Dialogue,
+                    UnitStatus::Pending,
+                )],
+            }],
+        },
+        IrScope {
+            scope_key: "rpgm:data/Map002.json".to_string(),
+            scope_ordinal: 1,
+            title: "Map002".to_string(),
+            source_file: "data/Map002.json".to_string(),
+            metadata_json: json!({}),
+            groups: vec![IrGroup {
+                group_key: "g1".to_string(),
+                group_ordinal: 0,
+                kind: GroupKind::Dialogue,
+                context_note: String::new(),
+                metadata_json: json!({}),
+                units: vec![make_ir_unit(
+                    "body",
+                    0,
+                    UnitRole::Body,
+                    "マップ二のセリフ",
+                    "rpgm:data/Map002.json",
+                    GroupKind::Dialogue,
+                    UnitStatus::Pending,
+                )],
+            }],
+        },
+    ];
+    db.reextract_ir(project.project_id, &ir, false).unwrap();
+
+    let prof = make_profile(&server.base_url, 1);
+    let mut cfg = AppConfig::default();
+    cfg.llm.profiles.insert("primary".to_string(), prof.clone());
+
+    // 1. 不存在的 scope -> 校验错误退出码 2，且不发送 LLM 请求、不写入 translation_runs
+    let client_bad = LlmClient::new("primary", &prof).unwrap();
+    let err = run_translate_with_client(
+        &mut db,
+        &cfg,
+        &TranslateOptions {
+            scope: Some("rpgm:data/Map999.json".to_string()),
+            ..TranslateOptions::default()
+        },
+        client_bad,
+        CancellationToken::new(),
+    )
+    .await
+    .expect_err("unknown scope must fail validation");
+    assert_eq!(err.exit_code(), 2);
+    assert_eq!(err.error_code(), "unknown_scope");
+    assert!(server.recorded_requests().is_empty());
+    assert!(
+        db.recent_runs(project.project_id, 5)
+            .unwrap()
+            .iter()
+            .all(|r| r.command != att::ir::RunCommand::Translate)
+    );
+
+    // 2. 仅翻译 Map002 -> Map001 保持 Pending，Map002 转为 Translated
+    let client_ok = LlmClient::new("primary", &prof).unwrap();
+    let rep = run_translate_with_client(
+        &mut db,
+        &cfg,
+        &TranslateOptions {
+            scope: Some("rpgm:data/Map002.json".to_string()),
+            ..TranslateOptions::default()
+        },
+        client_ok,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep.units_targeted, 1);
+    assert_eq!(rep.units_translated, 1);
+    assert_eq!(server.recorded_requests().len(), 1);
+
+    let after = db.load_stored_scopes(project.project_id).unwrap();
+    assert_eq!(after[0].groups[0].units[0].status, UnitStatus::Pending);
+    assert_eq!(after[1].groups[0].units[0].status, UnitStatus::Translated);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn translate_attaches_terminology_mismatch_and_adjacent_overlap_review_flags() {
+    let server = MockLlmServer::start_with_handler(Arc::new(|req| {
+        let user_raw = req.body_json["messages"][1]["content"].as_str().unwrap();
+        let payload: Value = serde_json::from_str(user_raw).unwrap();
+        let mut items = Vec::new();
+        for tg in payload["target_groups"].as_array().unwrap() {
+            for u in tg["units"].as_array().unwrap() {
+                if let Some(uid) = u.get("unit_id").and_then(Value::as_i64) {
+                    let tr = match uid {
+                        // unit 1 漏译术语 王国騎士団 -> 触发 terminology_mismatch
+                        1 => "据说森林深处隐藏着铁卫队的古老神殿。".to_string(),
+                        // unit 2 原文与 unit 1 完全不同，但译文照抄 unit 1 -> 触发 adjacent_overlap
+                        2 => "据说森林深处隐藏着铁卫队的古老神殿！".to_string(),
+                        // unit 3 正常使用术语 王国骑士团，且与 unit 2 无重叠 -> 零告警
+                        3 => "王国骑士团的团长已经率队前往北方的要塞。".to_string(),
+                        _ => format!("其他译文{uid}"),
+                    };
+                    items.push(json!({"unit_id": uid, "translation": tr}));
+                }
+            }
+        }
+        MockAction::chat_ok(&json!({"think": "ok", "items": items}).to_string())
+    }))
+    .await;
+
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("att.db");
+    let mut db = Database::open_or_create(&db_path).unwrap();
+    let project = db
+        .init_project(&InitProjectParams {
+            name: "review_wiring_test".to_string(),
+            adapter: AdapterKind::RpgMaker,
+            engine_flavor: Some(EngineFlavor::Mz),
+            source_lang: "ja".to_string(),
+            target_lang: "zh-Hans".to_string(),
+            source_root: "D:/dummy".to_string(),
+        })
+        .unwrap();
+
+    let ir = vec![IrScope {
+        scope_key: "rpgm:data/Map001.json".to_string(),
+        scope_ordinal: 0,
+        title: "Map001".to_string(),
+        source_file: "data/Map001.json".to_string(),
+        metadata_json: json!({}),
+        groups: vec![
+            IrGroup {
+                group_key: "g0".to_string(),
+                group_ordinal: 0,
+                kind: GroupKind::Dialogue,
+                context_note: String::new(),
+                metadata_json: json!({}),
+                units: vec![make_ir_unit(
+                    "body",
+                    0,
+                    UnitRole::Body,
+                    "森の奥に王国騎士団の古い神殿があるらしい。",
+                    "rpgm:data/Map001.json",
+                    GroupKind::Dialogue,
+                    UnitStatus::Pending,
+                )],
+            },
+            IrGroup {
+                group_key: "g1".to_string(),
+                group_ordinal: 1,
+                kind: GroupKind::Dialogue,
+                context_note: String::new(),
+                metadata_json: json!({}),
+                units: vec![make_ir_unit(
+                    "body",
+                    0,
+                    UnitRole::Body,
+                    "まずは村長に明日の出発予定を聞いてみよう。",
+                    "rpgm:data/Map001.json",
+                    GroupKind::Dialogue,
+                    UnitStatus::Pending,
+                )],
+            },
+            IrGroup {
+                group_key: "g2".to_string(),
+                group_ordinal: 2,
+                kind: GroupKind::Dialogue,
+                context_note: String::new(),
+                metadata_json: json!({}),
+                units: vec![make_ir_unit(
+                    "body",
+                    0,
+                    UnitRole::Body,
+                    "王国騎士団の団長はすでに北の砦へ向かった。",
+                    "rpgm:data/Map001.json",
+                    GroupKind::Dialogue,
+                    UnitStatus::Pending,
+                )],
+            },
+        ],
+    }];
+    db.reextract_ir(project.project_id, &ir, false).unwrap();
+
+    let terms_path = tmp.path().join("terms.json");
+    std::fs::write(
+        &terms_path,
+        r#"{"version":1,"terms":[{"source":"王国騎士団","target":"王国骑士团"}]}"#,
+    )
+    .unwrap();
+
+    let prof = make_profile(&server.base_url, 1);
+    let mut cfg = AppConfig::default();
+    cfg.llm.profiles.insert("primary".to_string(), prof.clone());
+
+    let client = LlmClient::new("primary", &prof).unwrap();
+    let rep = run_translate_with_client(
+        &mut db,
+        &cfg,
+        &TranslateOptions {
+            terms_path: Some(terms_path),
+            ..TranslateOptions::default()
+        },
+        client,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(rep.units_translated, 3);
+    assert_eq!(rep.review_flagged, 2);
+
+    let after = db.load_stored_scopes(project.project_id).unwrap();
+    assert_eq!(
+        after[0].groups[0].units[0].review_flags,
+        vec!["terminology_mismatch".to_string()]
+    );
+    assert_eq!(
+        after[0].groups[1].units[0].review_flags,
+        vec!["adjacent_overlap".to_string()]
+    );
+    assert!(after[0].groups[2].units[0].review_flags.is_empty());
 }

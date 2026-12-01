@@ -5,8 +5,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::cli::{Cli, CommandOutput};
 use crate::config::{AppConfig, ReasoningEffort};
-use crate::db::Database;
-use crate::error::AttResult;
+use crate::db::{Database, ProjectLock};
+use crate::error::{AttError, AttResult};
 use crate::kernel::TranslateOptions;
 
 #[derive(Debug, Args)]
@@ -30,6 +30,10 @@ pub struct TranslateArgs {
     /// character-cards.json 路径
     #[arg(long)]
     pub cards: Option<PathBuf>,
+
+    /// 仅翻译指定 scope_key 内的待处理单元
+    #[arg(long)]
+    pub scope: Option<String>,
 
     /// 重试当前处于 rejected 状态的单元
     #[arg(long)]
@@ -56,6 +60,13 @@ pub async fn run(
     if cli.config.is_some() {
         let _ = AppConfig::load(cli.config.as_deref(), true)?;
     }
+    if !cli.db.is_file() {
+        return Err(AttError::fatal(
+            "db_not_found",
+            format!("database not found: {}", cli.db.display()),
+        ));
+    }
+    let _lock = ProjectLock::try_acquire(&cli.db)?;
     let mut db = Database::open_existing(&cli.db)?;
     let (cfg, _) = AppConfig::load(cli.config.as_deref(), true)?;
 
@@ -65,6 +76,7 @@ pub async fn run(
         reasoning_effort: args.reasoning_effort,
         terms_path: args.terms.clone(),
         cards_path: args.cards.clone(),
+        scope: args.scope.clone(),
         retry_rejected: args.retry_rejected,
         overwrite_patched: args.overwrite_patched,
         limit: args.limit,
@@ -73,17 +85,33 @@ pub async fn run(
 
     let report = crate::kernel::run_translate(&mut db, &cfg, &opts, cancel).await?;
     let data = serde_json::to_value(&report)?;
-    let human = format!(
-        "Translation run #{} ({}, profile `{}` / `{}`): {}/{} block(s), {} translated, {} rejected, {} review-flagged",
-        report.run_id,
-        report.status,
-        report.profile,
-        report.model,
-        report.blocks_completed,
-        report.blocks_total,
-        report.units_translated,
-        report.units_rejected,
-        report.review_flagged,
-    );
+    let human = if report.units_reused > 0 {
+        format!(
+            "Translation run #{} ({}, profile `{}` / `{}`): {}/{} block(s), {} translated ({} reused), {} rejected, {} review-flagged",
+            report.run_id,
+            report.status,
+            report.profile,
+            report.model,
+            report.blocks_completed,
+            report.blocks_total,
+            report.units_translated,
+            report.units_reused,
+            report.units_rejected,
+            report.review_flagged,
+        )
+    } else {
+        format!(
+            "Translation run #{} ({}, profile `{}` / `{}`): {}/{} block(s), {} translated, {} rejected, {} review-flagged",
+            report.run_id,
+            report.status,
+            report.profile,
+            report.model,
+            report.blocks_completed,
+            report.blocks_total,
+            report.units_translated,
+            report.units_rejected,
+            report.review_flagged,
+        )
+    };
     Ok(CommandOutput::new(data, human))
 }

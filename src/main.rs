@@ -1,9 +1,13 @@
+use std::io::Write;
 use std::process::ExitCode;
 
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
-use att::cli::{error_data_for_command, execute_cli, mark_cancelled_runs, parse_from_args};
+use att::cli::{
+    Commands, default_tracing_filter, error_data_for_command, execute_cli,
+    format_human_error_details, format_human_warnings, mark_cancelled_runs, parse_from_args,
+};
 use att::error::{EXIT_CANCELLED, EXIT_SUCCESS, JsonEnvelope};
 
 #[tokio::main]
@@ -13,7 +17,7 @@ async fn main() -> ExitCode {
         Err(code) => return ExitCode::from(code as u8),
     };
 
-    init_tracing(cli.quiet, cli.verbose);
+    init_tracing(cli.quiet, cli.verbose, &cli.command);
 
     let cancel = CancellationToken::new();
     spawn_signal_listener(cancel.clone());
@@ -32,8 +36,16 @@ async fn main() -> ExitCode {
                         return ExitCode::from(1);
                     }
                 }
-            } else if !cli.quiet && !output.human_text.is_empty() {
-                println!("{}", output.human_text);
+            } else if !cli.quiet {
+                if !output.human_text.is_empty() {
+                    println!("{}", output.human_text);
+                }
+                if !output.warnings.is_empty() {
+                    let _ = std::io::stdout().flush();
+                    for line in format_human_warnings(&output.warnings) {
+                        eprintln!("{line}");
+                    }
+                }
             }
             ExitCode::from(EXIT_SUCCESS as u8)
         }
@@ -53,23 +65,19 @@ async fn main() -> ExitCode {
                 }
             } else {
                 eprintln!("error [{}]: {err}", err.error_code());
+                if let Some(details) = err.details() {
+                    for line in format_human_error_details(details) {
+                        eprintln!("{line}");
+                    }
+                }
             }
             ExitCode::from(err.exit_code() as u8)
         }
     }
 }
 
-fn init_tracing(quiet: bool, verbose: u8) {
-    let level = if quiet {
-        "error"
-    } else {
-        match verbose {
-            0 => "warn",
-            1 => "info",
-            2 => "debug",
-            _ => "trace",
-        }
-    };
+fn init_tracing(quiet: bool, verbose: u8, command: &Commands) {
+    let level = default_tracing_filter(quiet, verbose, command);
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level));
     let _ = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)

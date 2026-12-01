@@ -1,8 +1,12 @@
 pub mod repo;
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use rusqlite::{Connection, OpenFlags};
+use serde_json::json;
 
 use crate::error::{AttError, AttResult};
 
@@ -17,9 +21,144 @@ const EXPECTED_TABLES: [&str; 6] = [
     "units",
 ];
 
+static ACTIVE_RUNS: OnceLock<Mutex<HashMap<PathBuf, Vec<i64>>>> = OnceLock::new();
+
+fn active_runs_registry() -> &'static Mutex<HashMap<PathBuf, Vec<i64>>> {
+    ACTIVE_RUNS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn canonical_db_key(path: &Path) -> PathBuf {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        }
+    });
+    #[cfg(windows)]
+    {
+        PathBuf::from(resolved.to_string_lossy().to_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        resolved
+    }
+}
+
+pub(crate) fn record_active_run(db_path: &Path, run_id: i64) {
+    let key = canonical_db_key(db_path);
+    if let Ok(mut map) = active_runs_registry().lock() {
+        let entry = map.entry(key).or_default();
+        if !entry.contains(&run_id) {
+            entry.push(run_id);
+        }
+    }
+}
+
+pub(crate) fn clear_active_run(db_path: &Path, run_id: i64) {
+    let key = canonical_db_key(db_path);
+    if let Ok(mut map) = active_runs_registry().lock()
+        && let Some(ids) = map.get_mut(&key)
+    {
+        ids.retain(|&id| id != run_id);
+        if ids.is_empty() {
+            map.remove(&key);
+        }
+    }
+}
+
+pub(crate) fn clear_all_active_runs_for(db_path: &Path) {
+    let key = canonical_db_key(db_path);
+    if let Ok(mut map) = active_runs_registry().lock() {
+        map.remove(&key);
+    }
+}
+
+pub fn take_active_runs(db_path: &Path) -> Vec<i64> {
+    let key = canonical_db_key(db_path);
+    if let Ok(mut map) = active_runs_registry().lock() {
+        map.remove(&key).unwrap_or_default()
+    } else {
+        Vec::new()
+    }
+}
+
+pub fn lock_path_for(db_path: &Path) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+/// 轻量跨进程排他项目锁（基于 `<db_path>.lock` 与 OS 文件锁；进程退出时由系统自动释放）。
+#[derive(Debug)]
+pub struct ProjectLock {
+    path: PathBuf,
+    file: File,
+}
+
+impl ProjectLock {
+    pub fn try_acquire(db_path: &Path) -> AttResult<Self> {
+        let lock_path = lock_path_for(db_path);
+        if let Some(parent) = lock_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|err| {
+                AttError::fatal(
+                    "project_lock_error",
+                    format!("failed to open lock file `{}`: {err}", lock_path.display()),
+                )
+            })?;
+
+        match file.try_lock() {
+            Ok(()) => Ok(Self {
+                path: lock_path,
+                file,
+            }),
+            Err(std::fs::TryLockError::WouldBlock) => Err(AttError::fatal_with_details(
+                "project_locked",
+                format!(
+                    "project database `{}` is locked by another ATT write process (lock file: `{}`); wait for it to finish and retry",
+                    db_path.display(),
+                    lock_path.display()
+                ),
+                json!({
+                    "db_path": db_path.to_string_lossy(),
+                    "lock_path": lock_path.to_string_lossy(),
+                }),
+            )),
+            Err(std::fs::TryLockError::Error(err)) => Err(AttError::fatal(
+                "project_lock_error",
+                format!("failed to acquire lock `{}`: {err}", lock_path.display()),
+            )),
+        }
+    }
+
+    pub fn lock_path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ProjectLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
 #[derive(Debug)]
 pub struct Database {
     conn: Connection,
+    path: PathBuf,
 }
 
 impl Database {
@@ -46,7 +185,10 @@ impl Database {
         }
 
         validate_schema_v2(&conn)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            path: path.to_path_buf(),
+        })
     }
 
     /// 打开已存在且已初始化的 ATT 2.0 数据库，不创建新文件。
@@ -77,7 +219,14 @@ impl Database {
             ));
         }
 
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            path: path.to_path_buf(),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     pub fn connection(&self) -> &Connection {

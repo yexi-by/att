@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use pcre2::bytes::{Regex as Pcre2Regex, RegexBuilder as Pcre2RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -770,31 +770,37 @@ fn resolve_rpgm_contract(
     group_kind: GroupKind,
     engine_flavor: Option<EngineFlavor>,
 ) -> ControlContract {
-    let loc_kind = unit.locator_json.get("kind").and_then(Value::as_str);
+    resolve_rpgm_contract_from_parts(&unit.locator_json, unit.role, group_kind, engine_flavor)
+}
+
+fn resolve_rpgm_contract_from_parts(
+    locator_json: &Value,
+    role: UnitRole,
+    group_kind: GroupKind,
+    engine_flavor: Option<EngineFlavor>,
+) -> ControlContract {
+    let loc_kind = locator_json.get("kind").and_then(Value::as_str);
     match loc_kind {
         Some("rpgm_db") => {
-            let file = unit
-                .locator_json
+            let file = locator_json
                 .get("file")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let field = unit
-                .locator_json
+            let field = locator_json
                 .get("field")
                 .and_then(Value::as_str)
                 .unwrap_or("");
             database_control_contract(engine_flavor, file, field)
         }
         Some("rpgm_system") => {
-            let ptr = unit
-                .locator_json
+            let ptr = locator_json
                 .get("json_pointer")
                 .and_then(Value::as_str)
                 .unwrap_or("");
             system_control_contract(ptr)
         }
         Some("rpgm_event_lines") => {
-            if unit.role == UnitRole::Speaker {
+            if role == UnitRole::Speaker {
                 let consumer = if engine_flavor == Some(EngineFlavor::Mv) {
                     ConsumerProfile::Plain
                 } else {
@@ -821,7 +827,7 @@ fn resolve_rpgm_contract(
             format_arity: None,
         },
         Some("rpgm_event_single") => {
-            let consumer = match unit.role {
+            let consumer = match role {
                 UnitRole::Name => ConsumerProfile::Message,
                 UnitRole::Profile => ConsumerProfile::Extended,
                 _ => ConsumerProfile::Plain,
@@ -836,14 +842,13 @@ fn resolve_rpgm_contract(
             format_arity: None,
         },
         _ => {
-            let consumer = match unit.locator_json.get("consumer").and_then(Value::as_str) {
+            let consumer = match locator_json.get("consumer").and_then(Value::as_str) {
                 Some("plain_text") => ConsumerProfile::Plain,
                 Some("extended_text") => ConsumerProfile::Extended,
                 Some("message_text") | None => ConsumerProfile::Message,
                 Some(_) => ConsumerProfile::Message,
             };
-            let format_arity = unit
-                .locator_json
+            let format_arity = locator_json
                 .get("format_arity")
                 .and_then(Value::as_u64)
                 .map(|n| n as usize);
@@ -1044,7 +1049,7 @@ fn scan_rpgm_builtin_slice(
     while i < bytes.len() {
         let b = bytes[i];
 
-        if b == 0x0C {
+        if contract.consumer == ConsumerProfile::Message && b == 0x0C {
             out.push(RawSpan::Opaque {
                 start: base_offset + i,
                 end: base_offset + i + 1,
@@ -1281,20 +1286,274 @@ pub fn apply_protected_spans(source_text: &str, spans: &[ProtectedSpan]) -> AttR
     Ok(out)
 }
 
+/// 校验译文必须满足的硬不变量：
+/// 1. 非空原文（豁免含 `U+000C` 换页符的特例）不得产出空字符串或纯空白译文；
+/// 2. 译文不得包含 `\r`、`\0` 或 UTF-8 BOM（`\u{FEFF}`）；
+/// 3. 单行结构角色（`Speaker`/`Choice`/`Name`/`Title`/`Label`）在原文不含 `\n` 时，译文不得包含 `\n`。
+pub fn validate_translation_invariants(
+    source_text: &str,
+    translated_text: &str,
+    role: UnitRole,
+) -> Result<(), String> {
+    if translated_text.contains('\r') {
+        return Err("译文包含非法回车符 `\\r`（CR）".to_string());
+    }
+    if translated_text.contains('\0') {
+        return Err("译文包含非法空字节 `\\0`（NUL）".to_string());
+    }
+    if translated_text.contains('\u{FEFF}') {
+        return Err("译文包含非法 UTF-8 BOM（`\\u{FEFF}`）".to_string());
+    }
+
+    let source_has_content = !source_text.trim().is_empty();
+    let exempt_form_feed = source_text.contains('\u{000C}') && translated_text.contains('\u{000C}');
+    if source_has_content && translated_text.trim().is_empty() && !exempt_form_feed {
+        return Err("非空原文产出空字符串或纯空白译文".to_string());
+    }
+
+    let is_single_line_role = matches!(
+        role,
+        UnitRole::Speaker | UnitRole::Choice | UnitRole::Name | UnitRole::Title | UnitRole::Label
+    );
+    if is_single_line_role && !source_text.contains('\n') && translated_text.contains('\n') {
+        return Err(format!(
+            "单行结构角色 `{role}` 的原文不含换行符，译文禁止包含 `\\n`"
+        ));
+    }
+
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy)]
+enum BuiltinRescanPolicy {
+    None,
+    RpgMaker {
+        contract: ControlContract,
+        engine_flavor: Option<EngineFlavor>,
+    },
+}
+
+fn is_format_arg_literal(original: &str) -> bool {
+    let bytes = original.as_bytes();
+    bytes.len() >= 2 && bytes[0] == b'%' && bytes[1..].iter().all(u8::is_ascii_digit)
+}
+
+fn is_ordered_rpgm_builtin_opaque(token: &str, original: &str) -> bool {
+    if is_format_arg_literal(original) {
+        return false;
+    }
+    if token == "⟪nl⟫" {
+        return original == "\u{000C}";
+    }
+    let is_builtin_token =
+        token.starts_with("⟪v") || token.starts_with("⟪n") || token.starts_with("⟪c");
+    is_builtin_token && matches!(original.as_bytes().first(), Some(b'\\' | 0x1B))
+}
+
+fn masked_slice_has_natural_text(masked_slice: &str) -> bool {
+    let mut i = 0usize;
+    while i < masked_slice.len() {
+        let rest = &masked_slice[i..];
+        if let Some(o_rel) = rest.find('⟪') {
+            if rest[..o_rel].chars().any(|ch| !ch.is_whitespace()) {
+                return true;
+            }
+            let after_open = &rest[o_rel + '⟪'.len_utf8()..];
+            if let Some(c_rel) = after_open.find('⟫') {
+                i += o_rel + '⟪'.len_utf8() + c_rel + '⟫'.len_utf8();
+            } else {
+                // 未闭合的 `⟪` 当作文本处理
+                return true;
+            }
+        } else {
+            return rest.chars().any(|ch| !ch.is_whitespace());
+        }
+    }
+    false
+}
+
+fn extract_masked_wrapper_inners<'a>(
+    masked_source: &'a str,
+    wrappers_by_open: &BTreeMap<&str, (usize, &str)>,
+    wrappers_by_close: &BTreeMap<&str, (usize, &str)>,
+    wrapper_count: usize,
+) -> Vec<Option<&'a str>> {
+    let mut open_ends: Vec<Option<usize>> = vec![None; wrapper_count];
+    let mut inners: Vec<Option<&'a str>> = vec![None; wrapper_count];
+    let mut stack: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+
+    while i < masked_source.len() {
+        let rest = &masked_source[i..];
+        let Some(o_rel) = rest.find('⟪') else {
+            break;
+        };
+        let token_start = i + o_rel;
+        let after_open = &masked_source[token_start + '⟪'.len_utf8()..];
+        let Some(c_rel) = after_open.find('⟫') else {
+            break;
+        };
+        let token_end = token_start + '⟪'.len_utf8() + c_rel + '⟫'.len_utf8();
+        let tok = &masked_source[token_start..token_end];
+        if let Some(&(w_idx, _)) = wrappers_by_open.get(tok) {
+            if open_ends[w_idx].is_none() {
+                open_ends[w_idx] = Some(token_end);
+            }
+            stack.push(w_idx);
+        } else if let Some(&(w_idx, _)) = wrappers_by_close.get(tok)
+            && stack.last() == Some(&w_idx)
+        {
+            stack.pop();
+            if let Some(inner_start) = open_ends[w_idx]
+                && inners[w_idx].is_none()
+            {
+                inners[w_idx] = Some(&masked_source[inner_start..token_start]);
+            }
+        }
+        i = token_end;
+    }
+
+    inners
+}
+
+fn collect_uncovered_masked_slices(masked_source: &str) -> Vec<&str> {
+    let mut slices = Vec::new();
+    let mut i = 0usize;
+    while i < masked_source.len() {
+        let rest = &masked_source[i..];
+        if let Some(o_rel) = rest.find('⟪') {
+            if o_rel > 0 {
+                slices.push(&rest[..o_rel]);
+            }
+            let after_open = &rest[o_rel + '⟪'.len_utf8()..];
+            if let Some(c_rel) = after_open.find('⟫') {
+                i += o_rel + '⟪'.len_utf8() + c_rel + '⟫'.len_utf8();
+            } else {
+                slices.push(&rest[o_rel..]);
+                break;
+            }
+        } else {
+            if !rest.is_empty() {
+                slices.push(rest);
+            }
+            break;
+        }
+    }
+    slices
+}
+
+fn format_control_for_diagnostic(raw: &str) -> String {
+    if raw == "\u{000C}" {
+        "\\u{000C}".to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+fn count_rpgm_builtins_in_slices(
+    slices: &[&str],
+    contract: ControlContract,
+    engine_flavor: Option<EngineFlavor>,
+) -> BTreeMap<String, usize> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for &slice in slices {
+        if slice.is_empty() {
+            continue;
+        }
+        for raw in scan_rpgm_builtin_slice(slice, 0, contract, engine_flavor) {
+            let lit = &slice[raw.start()..raw.end()];
+            *counts.entry(lit.to_string()).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+fn find_fabricated_rpgm_controls(
+    baseline: &BTreeMap<String, usize>,
+    actual: &BTreeMap<String, usize>,
+) -> Vec<String> {
+    let mut fabricated = Vec::new();
+    for (lit, &act_cnt) in actual {
+        let base_cnt = baseline.get(lit).copied().unwrap_or(0);
+        for _ in base_cnt..act_cnt {
+            fabricated.push(format_control_for_diagnostic(lit));
+        }
+    }
+    fabricated
+}
+
 pub fn validate_and_restore_llm_text(
-    _masked_source: &str,
+    masked_source: &str,
     spans: &[ProtectedSpan],
     llm_output: &str,
+) -> Result<String, PlaceholderMismatch> {
+    validate_and_restore_llm_text_impl(
+        masked_source,
+        spans,
+        llm_output,
+        BuiltinRescanPolicy::RpgMaker {
+            contract: ControlContract {
+                consumer: ConsumerProfile::Message,
+                format_arity: None,
+            },
+            engine_flavor: None,
+        },
+    )
+}
+
+/// 结合单元适配器与 RPG Maker 消费契约，校验并还原 LLM 译文，
+/// 同时拦截凭空新增的内置控制符、控制符顺序反转及 Wrapper 空壳移位。
+#[allow(clippy::too_many_arguments)]
+pub fn validate_and_restore_llm_text_for_unit(
+    adapter: AdapterKind,
+    engine_flavor: Option<EngineFlavor>,
+    group_kind: Option<GroupKind>,
+    role: UnitRole,
+    locator_json: Option<&Value>,
+    masked_source: &str,
+    spans: &[ProtectedSpan],
+    llm_output: &str,
+) -> Result<String, PlaceholderMismatch> {
+    let policy = match adapter {
+        AdapterKind::Jsonl => BuiltinRescanPolicy::None,
+        AdapterKind::RpgMaker => {
+            let contract = match (locator_json, group_kind) {
+                (Some(loc), Some(kind)) => {
+                    resolve_rpgm_contract_from_parts(loc, role, kind, engine_flavor)
+                }
+                _ => ControlContract {
+                    consumer: ConsumerProfile::Message,
+                    format_arity: None,
+                },
+            };
+            BuiltinRescanPolicy::RpgMaker {
+                contract,
+                engine_flavor,
+            }
+        }
+    };
+    validate_and_restore_llm_text_impl(masked_source, spans, llm_output, policy)
+}
+
+fn validate_and_restore_llm_text_impl(
+    masked_source: &str,
+    spans: &[ProtectedSpan],
+    llm_output: &str,
+    rescan_policy: BuiltinRescanPolicy,
 ) -> Result<String, PlaceholderMismatch> {
     let mut expected_opaque: BTreeMap<&str, (usize, &str)> = BTreeMap::new();
     let mut wrappers_by_open: BTreeMap<&str, (usize, &str)> = BTreeMap::new();
     let mut wrappers_by_close: BTreeMap<&str, (usize, &str)> = BTreeMap::new();
     let mut wrapper_names: Vec<(&str, &str)> = Vec::new();
+    let mut ordered_spans: Vec<(usize, &str, &str)> = Vec::new();
 
     for span in spans {
         match span {
             ProtectedSpan::Opaque {
-                token, original, ..
+                token,
+                original,
+                start_byte,
+                ..
             } => {
                 if let Some((cnt, prev_orig)) = expected_opaque.get_mut(token.as_str()) {
                     if *prev_orig != original.as_str() {
@@ -1310,6 +1569,9 @@ pub fn validate_and_restore_llm_text(
                     *cnt += 1;
                 } else {
                     expected_opaque.insert(token.as_str(), (1, original.as_str()));
+                }
+                if is_ordered_rpgm_builtin_opaque(token, original) {
+                    ordered_spans.push((*start_byte, token.as_str(), original.as_str()));
                 }
             }
             ProtectedSpan::Wrapper {
@@ -1341,14 +1603,21 @@ pub fn validate_and_restore_llm_text(
         }
     }
 
+    ordered_spans.sort_by_key(|&(start_byte, _, _)| start_byte);
+    let ordered_token_set: HashSet<&str> = ordered_spans.iter().map(|&(_, tok, _)| tok).collect();
+
     let mut actual_opaque: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut actual_ordered: Vec<(&str, &str)> = Vec::with_capacity(ordered_spans.len());
     let mut open_counts = vec![0usize; wrapper_names.len()];
     let mut close_counts = vec![0usize; wrapper_names.len()];
+    let mut wrapper_open_ends: Vec<Option<usize>> = vec![None; wrapper_names.len()];
+    let mut wrapper_inner_slices: Vec<Option<&str>> = vec![None; wrapper_names.len()];
     let mut stack: Vec<usize> = Vec::new();
     let mut missing_tokens: Vec<String> = Vec::new();
     let mut extra_tokens: Vec<String> = Vec::new();
     let mut nesting_err: Option<String> = None;
     let mut restored = String::with_capacity(llm_output.len());
+    let mut restored_protected_ranges: Vec<(usize, usize)> = Vec::new();
 
     let mut i = 0usize;
     while i < llm_output.len() {
@@ -1403,15 +1672,38 @@ pub fn validate_and_restore_llm_text(
                         let tok = &llm_output[token_start..token_end];
                         if let Some(&(_, original)) = expected_opaque.get(tok) {
                             *actual_opaque.entry(tok).or_insert(0) += 1;
+                            if ordered_token_set.contains(tok) {
+                                actual_ordered.push((tok, original));
+                            }
+                            let start = restored.len();
                             restored.push_str(original);
+                            let end = restored.len();
+                            if start < end {
+                                restored_protected_ranges.push((start, end));
+                            }
                         } else if let Some(&(w_idx, open_orig)) = wrappers_by_open.get(tok) {
                             open_counts[w_idx] += 1;
+                            if open_counts[w_idx] == 1 {
+                                wrapper_open_ends[w_idx] = Some(token_end);
+                            }
                             stack.push(w_idx);
+                            let start = restored.len();
                             restored.push_str(open_orig);
+                            let end = restored.len();
+                            if start < end {
+                                restored_protected_ranges.push((start, end));
+                            }
                         } else if let Some(&(w_idx, close_orig)) = wrappers_by_close.get(tok) {
                             close_counts[w_idx] += 1;
                             match stack.pop() {
-                                Some(top) if top == w_idx => {}
+                                Some(top) if top == w_idx => {
+                                    if close_counts[w_idx] == 1
+                                        && let Some(inner_start) = wrapper_open_ends[w_idx]
+                                    {
+                                        wrapper_inner_slices[w_idx] =
+                                            Some(&llm_output[inner_start..token_start]);
+                                    }
+                                }
                                 Some(top) => {
                                     if nesting_err.is_none() {
                                         let (_, exp_close) = wrapper_names[top];
@@ -1428,7 +1720,12 @@ pub fn validate_and_restore_llm_text(
                                     }
                                 }
                             }
+                            let start = restored.len();
                             restored.push_str(close_orig);
+                            let end = restored.len();
+                            if start < end {
+                                restored_protected_ranges.push((start, end));
+                            }
                         } else {
                             extra_tokens.push(tok.to_string());
                         }
@@ -1496,11 +1793,153 @@ pub fn validate_and_restore_llm_text(
         });
     }
 
+    // 校验 RPG Maker 内置 Opaque 控制符相对顺序（豁免 %N 格式参数）
+    let expected_originals: Vec<&str> = ordered_spans.iter().map(|&(_, _, orig)| orig).collect();
+    let actual_originals: Vec<&str> = actual_ordered.iter().map(|&(_, orig)| orig).collect();
+    if expected_originals != actual_originals {
+        let exp_tokens: Vec<&str> = ordered_spans.iter().map(|&(_, tok, _)| tok).collect();
+        let act_tokens: Vec<&str> = actual_ordered.iter().map(|&(tok, _)| tok).collect();
+        return Err(PlaceholderMismatch {
+            error_code: "placeholder_mismatch".to_string(),
+            message: format!(
+                "RPG Maker builtin control code relative order changed: expected [{}], got [{}]",
+                exp_tokens.join(", "),
+                act_tokens.join(", "),
+            ),
+            missing_tokens: Vec::new(),
+            extra_tokens: Vec::new(),
+        });
+    }
+
+    // 校验 Wrapper 内部内容形状（防止内容移出留下空壳，或向原文空壳填入正文）
+    if !wrapper_names.is_empty() && !masked_source.is_empty() {
+        let src_inners = extract_masked_wrapper_inners(
+            masked_source,
+            &wrappers_by_open,
+            &wrappers_by_close,
+            wrapper_names.len(),
+        );
+        for (w_idx, (open_tok, close_tok)) in wrapper_names.iter().enumerate() {
+            if let (Some(src_inner), Some(out_inner)) =
+                (src_inners[w_idx], wrapper_inner_slices[w_idx])
+            {
+                let src_non_empty = !src_inner.trim().is_empty();
+                let out_non_empty = !out_inner.trim().is_empty();
+                let src_has_natural = masked_slice_has_natural_text(src_inner);
+                let out_has_natural = masked_slice_has_natural_text(out_inner);
+
+                if src_has_natural && !out_has_natural {
+                    return Err(PlaceholderMismatch {
+                        error_code: "placeholder_mismatch".to_string(),
+                        message: format!(
+                            "wrapper `{open_tok}...{close_tok}` had non-empty natural text in source but was emptied in LLM output"
+                        ),
+                        missing_tokens: Vec::new(),
+                        extra_tokens: Vec::new(),
+                    });
+                }
+                if !src_non_empty && out_non_empty {
+                    return Err(PlaceholderMismatch {
+                        error_code: "placeholder_mismatch".to_string(),
+                        message: format!(
+                            "wrapper `{open_tok}...{close_tok}` was empty in source but received content in LLM output"
+                        ),
+                        missing_tokens: Vec::new(),
+                        extra_tokens: Vec::new(),
+                    });
+                }
+                if src_non_empty && !out_non_empty {
+                    return Err(PlaceholderMismatch {
+                        error_code: "placeholder_mismatch".to_string(),
+                        message: format!(
+                            "wrapper `{open_tok}...{close_tok}` was non-empty in source but became an empty shell in LLM output"
+                        ),
+                        missing_tokens: Vec::new(),
+                        extra_tokens: Vec::new(),
+                    });
+                }
+            }
+        }
+    }
+
+    // 还原后重扫未受保护切片，拦截凭空新增的 RPG Maker 内置控制符
+    if let BuiltinRescanPolicy::RpgMaker {
+        contract,
+        engine_flavor,
+    } = rescan_policy
+    {
+        let src_uncovered = collect_uncovered_masked_slices(masked_source);
+        let baseline = count_rpgm_builtins_in_slices(&src_uncovered, contract, engine_flavor);
+
+        let restored_uncovered_ranges =
+            compute_uncovered_slices(restored.len(), &restored_protected_ranges);
+        let restored_uncovered: Vec<&str> = restored_uncovered_ranges
+            .iter()
+            .map(|&(s, e)| &restored[s..e])
+            .collect();
+        let actual = count_rpgm_builtins_in_slices(&restored_uncovered, contract, engine_flavor);
+
+        let fabricated = find_fabricated_rpgm_controls(&baseline, &actual);
+        if !fabricated.is_empty() {
+            return Err(PlaceholderMismatch {
+                error_code: "placeholder_mismatch".to_string(),
+                message: format!(
+                    "LLM output introduced unexpected RPG Maker builtin control code(s): {}",
+                    fabricated.join(", ")
+                ),
+                missing_tokens: Vec::new(),
+                extra_tokens: fabricated,
+            });
+        }
+    }
+
     Ok(restored)
 }
 
-/// 校验手动修补后的还原文本是否完整保留所有已声明的不透明片段
-/// （按互不重叠的多重集精确计数）及合法嵌套的包裹标签对。
+fn is_explicit_control_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\\' | '%'
+                | '<'
+                | '>'
+                | '{'
+                | '}'
+                | '['
+                | ']'
+                | '$'
+                | '@'
+                | '#'
+                | '|'
+                | '^'
+                | '~'
+                | '`'
+                | '*'
+                | '_'
+                | '='
+                | '&'
+                | '⟪'
+                | '⟫'
+        )
+}
+
+fn is_relaxed_whitespace_or_punct_custom_opaque(token: &str, original: &str) -> bool {
+    if !token.starts_with("⟪p") || original.is_empty() {
+        return false;
+    }
+    original
+        .chars()
+        .all(|ch| ch == '\t' || (!ch.is_alphanumeric() && !is_explicit_control_char(ch)))
+}
+
+struct MatchedRestoredSpans<'a> {
+    occupied: Vec<(usize, usize)>,
+    replacements: Vec<(usize, usize, &'a str)>,
+}
+
+/// 校验手动修补后的还原文本是否完整保留所有已声明的不透明片段及合法嵌套的包裹标签对。
+/// 对纯空白/普通标点类的自定义 `Opaque`（如 `\A　`）采用 `>= expected_count` 且位置保留策略，
+/// 对内置控制符与含明确控制符号的自定义规则维持严格计数校验。
 pub fn validate_restored_patch_text(
     spans: &[ProtectedSpan],
     restored_text: &str,
@@ -1508,19 +1947,187 @@ pub fn validate_restored_patch_text(
     if spans.is_empty() {
         return Ok(());
     }
+    let _ = match_and_validate_restored_spans(spans, restored_text, None)?;
+    Ok(())
+}
 
-    let mut expected_opaque: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut distinct_pairs: Vec<(&str, &str)> = Vec::new();
+/// 结合单元适配器与 RPG Maker 契约校验修补后的还原文本：
+/// 在 `validate_restored_patch_text` 基础上，额外重扫未受保护切片以拦截凭空新增的内置控制符。
+#[allow(clippy::too_many_arguments)]
+pub fn validate_restored_patch_text_for_unit(
+    adapter: AdapterKind,
+    engine_flavor: Option<EngineFlavor>,
+    group_kind: Option<GroupKind>,
+    role: UnitRole,
+    locator_json: Option<&Value>,
+    source_text: &str,
+    spans: &[ProtectedSpan],
+    restored_text: &str,
+) -> Result<(), String> {
+    let matched = if spans.is_empty() {
+        MatchedRestoredSpans {
+            occupied: Vec::new(),
+            replacements: Vec::new(),
+        }
+    } else {
+        match_and_validate_restored_spans(spans, restored_text, Some(source_text.len()))?
+    };
+
+    if adapter == AdapterKind::RpgMaker {
+        let contract = match (locator_json, group_kind) {
+            (Some(loc), Some(kind)) => {
+                resolve_rpgm_contract_from_parts(loc, role, kind, engine_flavor)
+            }
+            _ => ControlContract {
+                consumer: ConsumerProfile::Message,
+                format_arity: None,
+            },
+        };
+
+        let mut source_occupied: Vec<(usize, usize)> = Vec::new();
+        for span in spans {
+            match span {
+                ProtectedSpan::Opaque {
+                    start_byte,
+                    end_byte,
+                    ..
+                } => {
+                    if *start_byte < *end_byte && *end_byte <= source_text.len() {
+                        source_occupied.push((*start_byte, *end_byte));
+                    }
+                }
+                ProtectedSpan::Wrapper {
+                    open_original,
+                    close_original,
+                    start_byte,
+                    end_byte,
+                    ..
+                } => {
+                    let open_end = start_byte.saturating_add(open_original.len());
+                    let close_start = end_byte.saturating_sub(close_original.len());
+                    if *start_byte < open_end && open_end <= source_text.len() {
+                        source_occupied.push((*start_byte, open_end));
+                    }
+                    if close_start < *end_byte && *end_byte <= source_text.len() {
+                        source_occupied.push((close_start, *end_byte));
+                    }
+                }
+            }
+        }
+        let src_uncovered_ranges = compute_uncovered_slices(source_text.len(), &source_occupied);
+        let src_uncovered: Vec<&str> = src_uncovered_ranges
+            .iter()
+            .map(|&(s, e)| &source_text[s..e])
+            .collect();
+        let baseline = count_rpgm_builtins_in_slices(&src_uncovered, contract, engine_flavor);
+
+        let tgt_uncovered_ranges = compute_uncovered_slices(restored_text.len(), &matched.occupied);
+        let tgt_uncovered: Vec<&str> = tgt_uncovered_ranges
+            .iter()
+            .map(|&(s, e)| &restored_text[s..e])
+            .collect();
+        let actual = count_rpgm_builtins_in_slices(&tgt_uncovered, contract, engine_flavor);
+
+        let fabricated = find_fabricated_rpgm_controls(&baseline, &actual);
+        if !fabricated.is_empty() {
+            return Err(format!(
+                "patched text introduced unexpected RPG Maker builtin control code(s): {}",
+                fabricated.join(", ")
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn escape_bare_placeholder_brackets(text: &str) -> String {
+    if !text.contains('⟪') && !text.contains('⟫') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len() + 16);
+    for ch in text.chars() {
+        match ch {
+            '⟪' => out.push_str("⟪lbr⟫"),
+            '⟫' => out.push_str("⟪rbr⟫"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// 将已还原的译文按 `ProtectedSpan` 重新映射回 ATT 2.0 掩码占位符空间（`⟪...⟫`），
+/// 并将未覆盖区域中的字面 `⟪`/`⟫` 转义为 `⟪lbr⟫`/`⟪rbr⟫`。
+/// 若译文无法与 `spans` 安全一一对应（如缺失占位符或包裹标签嵌套非法），返回 `None`。
+pub fn remask_translated_text(translated: &str, spans: &[ProtectedSpan]) -> Option<String> {
+    if spans.is_empty() {
+        return Some(escape_bare_placeholder_brackets(translated));
+    }
+    let mut matched = match_and_validate_restored_spans(spans, translated, None).ok()?;
+    matched
+        .replacements
+        .sort_by_key(|&(start, end, _)| (start, end));
+    for pair in matched.replacements.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            return None;
+        }
+    }
+
+    let mut out = String::with_capacity(translated.len());
+    let mut cursor = 0usize;
+    for (start, end, token) in matched.replacements {
+        if cursor < start {
+            out.push_str(&escape_bare_placeholder_brackets(
+                &translated[cursor..start],
+            ));
+        }
+        out.push_str(token);
+        cursor = end;
+    }
+    if cursor < translated.len() {
+        out.push_str(&escape_bare_placeholder_brackets(&translated[cursor..]));
+    }
+    Some(out)
+}
+
+fn match_and_validate_restored_spans<'a>(
+    spans: &'a [ProtectedSpan],
+    restored_text: &str,
+    source_len: Option<usize>,
+) -> Result<MatchedRestoredSpans<'a>, String> {
+    struct OpaqueGroup<'a> {
+        entries: Vec<(usize, usize, &'a str)>, // (start_byte, end_byte, token)
+        all_relaxed: bool,
+    }
+
+    let mut expected_opaque: BTreeMap<&'a str, OpaqueGroup<'a>> = BTreeMap::new();
+    let mut distinct_pairs: Vec<(&'a str, &'a str)> = Vec::new();
     let mut expected_pair_counts: Vec<usize> = Vec::new();
+    let mut pair_token_entries: Vec<Vec<(usize, &'a str, &'a str)>> = Vec::new();
 
     for span in spans {
         match span {
-            ProtectedSpan::Opaque { original, .. } => {
-                *expected_opaque.entry(original.as_str()).or_insert(0) += 1;
+            ProtectedSpan::Opaque {
+                token,
+                original,
+                start_byte,
+                end_byte,
+            } => {
+                let relaxed = is_relaxed_whitespace_or_punct_custom_opaque(token, original);
+                let grp = expected_opaque
+                    .entry(original.as_str())
+                    .or_insert_with(|| OpaqueGroup {
+                        entries: Vec::new(),
+                        all_relaxed: true,
+                    });
+                grp.entries.push((*start_byte, *end_byte, token.as_str()));
+                grp.all_relaxed &= relaxed;
             }
             ProtectedSpan::Wrapper {
+                open_token,
+                close_token,
                 open_original,
                 close_original,
+                start_byte,
                 ..
             } => {
                 let open = open_original.as_str();
@@ -1533,16 +2140,30 @@ pub fn validate_restored_patch_text(
                     .position(|&(o, c)| o == open && c == close)
                 {
                     expected_pair_counts[idx] += 1;
+                    pair_token_entries[idx].push((
+                        *start_byte,
+                        open_token.as_str(),
+                        close_token.as_str(),
+                    ));
                 } else {
                     distinct_pairs.push((open, close));
                     expected_pair_counts.push(1);
+                    pair_token_entries.push(vec![(
+                        *start_byte,
+                        open_token.as_str(),
+                        close_token.as_str(),
+                    )]);
                 }
             }
         }
     }
 
-    let mut delim_indices: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut wrapper_delims: Vec<WrapperDelimSpec<'_>> = Vec::new();
+    for entries in &mut pair_token_entries {
+        entries.sort_by_key(|&(start_byte, _, _)| start_byte);
+    }
+
+    let mut delim_indices: BTreeMap<&'a str, usize> = BTreeMap::new();
+    let mut wrapper_delims: Vec<WrapperDelimSpec<'a>> = Vec::new();
 
     for (pair_idx, &(open, close)) in distinct_pairs.iter().enumerate() {
         let count = expected_pair_counts[pair_idx];
@@ -1567,31 +2188,48 @@ pub fn validate_restored_patch_text(
         }
     }
 
-    let mut pure_opaque: Vec<(&str, usize)> = Vec::new();
-    for (original, expected_count) in expected_opaque {
+    let mut opaque_tokens_by_delim: Vec<VecDeque<&'a str>> =
+        vec![VecDeque::new(); wrapper_delims.len()];
+    let mut pure_opaque: Vec<(&'a str, OpaqueGroup<'a>)> = Vec::new();
+
+    for (original, mut grp) in expected_opaque {
         if original.is_empty() {
             continue;
         }
+        grp.entries.sort_by_key(|&(start_byte, _, _)| start_byte);
         if let Some(&delim_idx) = delim_indices.get(original) {
-            wrapper_delims[delim_idx].opaque_expected += expected_count;
+            wrapper_delims[delim_idx].opaque_expected += grp.entries.len();
+            for (_, _, tok) in grp.entries {
+                opaque_tokens_by_delim[delim_idx].push_back(tok);
+            }
         } else {
-            pure_opaque.push((original, expected_count));
+            pure_opaque.push((original, grp));
         }
     }
 
-    #[derive(Clone, Copy)]
-    enum ScanTokenKind {
+    enum ScanTokenKind<'a> {
         Wrapper(usize),
-        Opaque,
+        Opaque {
+            tokens: Vec<&'a str>,
+            relaxed: bool,
+            require_start: bool,
+            require_end: bool,
+        },
     }
 
     struct ScanToken<'a> {
         literal: &'a str,
         expected_count: usize,
-        kind: ScanTokenKind,
+        kind: ScanTokenKind<'a>,
     }
 
-    let mut scan_tokens: Vec<ScanToken<'_>> =
+    impl ScanToken<'_> {
+        fn is_relaxed(&self) -> bool {
+            matches!(self.kind, ScanTokenKind::Opaque { relaxed: true, .. })
+        }
+    }
+
+    let mut scan_tokens: Vec<ScanToken<'a>> =
         Vec::with_capacity(wrapper_delims.len() + pure_opaque.len());
     for (delim_idx, spec) in wrapper_delims.iter().enumerate() {
         scan_tokens.push(ScanToken {
@@ -1600,18 +2238,27 @@ pub fn validate_restored_patch_text(
             kind: ScanTokenKind::Wrapper(delim_idx),
         });
     }
-    for (original, expected_count) in pure_opaque {
+    for (original, grp) in pure_opaque {
+        let require_start = grp.all_relaxed && grp.entries.iter().any(|&(s, _, _)| s == 0);
+        let require_end = grp.all_relaxed
+            && source_len.is_some_and(|slen| grp.entries.iter().any(|&(_, e, _)| e == slen));
+        let tokens: Vec<&'a str> = grp.entries.iter().map(|&(_, _, tok)| tok).collect();
         scan_tokens.push(ScanToken {
             literal: original,
-            expected_count,
-            kind: ScanTokenKind::Opaque,
+            expected_count: tokens.len(),
+            kind: ScanTokenKind::Opaque {
+                tokens,
+                relaxed: grp.all_relaxed,
+                require_start,
+                require_end,
+            },
         });
     }
 
     scan_tokens.sort_by(|a, b| {
-        b.literal
-            .len()
-            .cmp(&a.literal.len())
+        a.is_relaxed()
+            .cmp(&b.is_relaxed())
+            .then_with(|| b.literal.len().cmp(&a.literal.len()))
             .then_with(|| {
                 matches!(b.kind, ScanTokenKind::Wrapper(_))
                     .cmp(&matches!(a.kind, ScanTokenKind::Wrapper(_)))
@@ -1621,6 +2268,7 @@ pub fn validate_restored_patch_text(
 
     let mut occupied: Vec<(usize, usize)> = Vec::new();
     let mut wrapper_events: Vec<(usize, usize, usize)> = Vec::new();
+    let mut replacements: Vec<(usize, usize, &'a str)> = Vec::new();
 
     for token in scan_tokens {
         let mut cursor = 0usize;
@@ -1641,34 +2289,104 @@ pub fn validate_restored_patch_text(
         }
 
         let actual_count = matched_ranges.len();
-        if actual_count != token.expected_count {
-            return match token.kind {
-                ScanTokenKind::Wrapper(delim_idx)
-                    if wrapper_delims[delim_idx].opaque_expected > 0 =>
-                {
-                    Err(format!(
-                        "protected literal `{}` expected {} occurrence(s) ({} wrapper, {} opaque), found {actual_count}",
-                        token.literal,
-                        token.expected_count,
-                        wrapper_delims[delim_idx].expected_total,
-                        wrapper_delims[delim_idx].opaque_expected,
-                    ))
+        match token.kind {
+            ScanTokenKind::Opaque {
+                tokens,
+                relaxed: true,
+                require_start,
+                require_end,
+            } => {
+                if actual_count < token.expected_count {
+                    return Err(format!(
+                        "opaque protected span `{}` expected at least {} occurrence(s), found {actual_count}",
+                        token.literal, token.expected_count
+                    ));
                 }
-                ScanTokenKind::Wrapper(_) => Err(format!(
-                    "wrapper delimiter `{}` expected {} occurrence(s), found {actual_count}",
-                    token.literal, token.expected_count
-                )),
-                ScanTokenKind::Opaque => Err(format!(
-                    "opaque protected span `{}` expected {} occurrence(s), found {actual_count}",
-                    token.literal, token.expected_count
-                )),
-            };
-        }
+                if require_start && !matched_ranges.iter().any(|&(s, _)| s == 0) {
+                    return Err(format!(
+                        "position-sensitive opaque protected span `{}` must be preserved at text start",
+                        token.literal
+                    ));
+                }
+                if require_end
+                    && !matched_ranges
+                        .iter()
+                        .any(|&(_, e)| e == restored_text.len())
+                {
+                    return Err(format!(
+                        "position-sensitive opaque protected span `{}` must be preserved at text end",
+                        token.literal
+                    ));
+                }
 
-        for (start, end) in matched_ranges {
-            occupied.push((start, end));
-            if let ScanTokenKind::Wrapper(delim_idx) = token.kind {
-                wrapper_events.push((start, end, delim_idx));
+                // 优先选中首/尾位置锚定的匹配项，补齐至 expected_count 个
+                let mut selected_indices: Vec<usize> = Vec::with_capacity(token.expected_count);
+                if require_start && let Some(idx) = matched_ranges.iter().position(|&(s, _)| s == 0)
+                {
+                    selected_indices.push(idx);
+                }
+                if require_end
+                    && selected_indices.len() < token.expected_count
+                    && let Some(idx) = matched_ranges
+                        .iter()
+                        .rposition(|&(_, e)| e == restored_text.len())
+                    && !selected_indices.contains(&idx)
+                {
+                    selected_indices.push(idx);
+                }
+                for idx in 0..matched_ranges.len() {
+                    if selected_indices.len() >= token.expected_count {
+                        break;
+                    }
+                    if !selected_indices.contains(&idx) {
+                        selected_indices.push(idx);
+                    }
+                }
+                selected_indices.sort_unstable();
+
+                for (tok, idx) in tokens.into_iter().zip(selected_indices) {
+                    let (start, end) = matched_ranges[idx];
+                    occupied.push((start, end));
+                    replacements.push((start, end, tok));
+                }
+            }
+            ScanTokenKind::Opaque {
+                tokens,
+                relaxed: false,
+                ..
+            } => {
+                if actual_count != token.expected_count {
+                    return Err(format!(
+                        "opaque protected span `{}` expected {} occurrence(s), found {actual_count}",
+                        token.literal, token.expected_count
+                    ));
+                }
+                for (tok, (start, end)) in tokens.into_iter().zip(matched_ranges) {
+                    occupied.push((start, end));
+                    replacements.push((start, end, tok));
+                }
+            }
+            ScanTokenKind::Wrapper(delim_idx) => {
+                if actual_count != token.expected_count {
+                    return if wrapper_delims[delim_idx].opaque_expected > 0 {
+                        Err(format!(
+                            "protected literal `{}` expected {} occurrence(s) ({} wrapper, {} opaque), found {actual_count}",
+                            token.literal,
+                            token.expected_count,
+                            wrapper_delims[delim_idx].expected_total,
+                            wrapper_delims[delim_idx].opaque_expected,
+                        ))
+                    } else {
+                        Err(format!(
+                            "wrapper delimiter `{}` expected {} occurrence(s), found {actual_count}",
+                            token.literal, token.expected_count
+                        ))
+                    };
+                }
+                for (start, end) in matched_ranges {
+                    occupied.push((start, end));
+                    wrapper_events.push((start, end, delim_idx));
+                }
             }
         }
     }
@@ -1680,15 +2398,52 @@ pub fn validate_restored_patch_text(
                 return Err("overlapping wrapper delimiters detected in patched text".to_string());
             }
         }
-        validate_wrapper_nesting(
+        let chosen = validate_wrapper_nesting(
             &wrapper_events,
             &wrapper_delims,
             &distinct_pairs,
             &expected_pair_counts,
         )?;
+
+        let mut pair_queues: Vec<VecDeque<(&'a str, &'a str)>> = pair_token_entries
+            .into_iter()
+            .map(|entries| {
+                entries
+                    .into_iter()
+                    .map(|(_, open_tok, close_tok)| (open_tok, close_tok))
+                    .collect()
+            })
+            .collect();
+        let mut close_stack: Vec<&'a str> = Vec::new();
+        for (&(start, end, _), transition) in wrapper_events.iter().zip(chosen) {
+            match transition {
+                WrapperTransition::Push(pair_idx) => {
+                    let (open_tok, close_tok) = pair_queues[pair_idx]
+                        .pop_front()
+                        .ok_or_else(|| "wrapper token queue exhausted".to_string())?;
+                    replacements.push((start, end, open_tok));
+                    close_stack.push(close_tok);
+                }
+                WrapperTransition::Pop(_) => {
+                    let close_tok = close_stack
+                        .pop()
+                        .ok_or_else(|| "wrapper close stack underflow".to_string())?;
+                    replacements.push((start, end, close_tok));
+                }
+                WrapperTransition::SkipOpaque(delim_idx) => {
+                    let tok = opaque_tokens_by_delim[delim_idx]
+                        .pop_front()
+                        .ok_or_else(|| "opaque token queue exhausted".to_string())?;
+                    replacements.push((start, end, tok));
+                }
+            }
+        }
     }
 
-    Ok(())
+    Ok(MatchedRestoredSpans {
+        occupied,
+        replacements,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -1696,6 +2451,13 @@ enum WrapperRole {
     Open(usize),
     Close(usize),
     Symmetric(usize),
+}
+
+#[derive(Clone, Copy)]
+enum WrapperTransition {
+    Pop(usize),
+    Push(usize),
+    SkipOpaque(usize),
 }
 
 struct WrapperDelimSpec<'a> {
@@ -1730,14 +2492,7 @@ fn validate_wrapper_nesting(
     wrapper_delims: &[WrapperDelimSpec<'_>],
     distinct_pairs: &[(&str, &str)],
     expected_pair_counts: &[usize],
-) -> Result<(), String> {
-    #[derive(Clone, Copy)]
-    enum Transition {
-        Pop(usize),
-        Push(usize),
-        SkipOpaque(usize),
-    }
-
+) -> Result<Vec<WrapperTransition>, String> {
     type FailedStateKey = (usize, Vec<usize>, Vec<usize>, Vec<usize>);
 
     struct SearchCtx<'a> {
@@ -1768,8 +2523,9 @@ fn validate_wrapper_nesting(
             remaining_opens: &mut Vec<usize>,
             matched_counts: &mut Vec<usize>,
             remaining_opaque: &mut Vec<usize>,
+            chosen: &mut Vec<WrapperTransition>,
         ) -> bool {
-            let mut undo: Vec<Transition> = Vec::new();
+            let mut undo: Vec<WrapperTransition> = Vec::new();
 
             let result = loop {
                 self.steps += 1;
@@ -1826,7 +2582,7 @@ fn validate_wrapper_nesting(
                 let (_, _, delim_idx) = self.events[pos];
                 let spec = &self.wrapper_delims[delim_idx];
 
-                let mut transitions: Vec<Transition> = Vec::new();
+                let mut transitions: Vec<WrapperTransition> = Vec::new();
                 if let Some(&top) = stack.last() {
                     let can_close_top = spec.roles.iter().any(|role| {
                         matches!(
@@ -1835,7 +2591,7 @@ fn validate_wrapper_nesting(
                         )
                     });
                     if can_close_top && matched_counts[top] < self.expected_pair_counts[top] {
-                        transitions.push(Transition::Pop(top));
+                        transitions.push(WrapperTransition::Pop(top));
                     }
                 }
 
@@ -1843,12 +2599,12 @@ fn validate_wrapper_nesting(
                     match role {
                         WrapperRole::Open(p) => {
                             if remaining_opens[p] > 0 {
-                                transitions.push(Transition::Push(p));
+                                transitions.push(WrapperTransition::Push(p));
                             }
                         }
                         WrapperRole::Symmetric(p) => {
                             if stack.last() != Some(&p) && remaining_opens[p] > 0 {
-                                transitions.push(Transition::Push(p));
+                                transitions.push(WrapperTransition::Push(p));
                             }
                         }
                         WrapperRole::Close(_) => {}
@@ -1856,7 +2612,7 @@ fn validate_wrapper_nesting(
                 }
 
                 if remaining_opaque[delim_idx] > 0 {
-                    transitions.push(Transition::SkipOpaque(delim_idx));
+                    transitions.push(WrapperTransition::SkipOpaque(delim_idx));
                 }
 
                 if transitions.is_empty() {
@@ -1888,22 +2644,22 @@ fn validate_wrapper_nesting(
                 }
 
                 if transitions.len() == 1 {
-                    match transitions[0] {
-                        Transition::Pop(top) => {
+                    let tr = transitions[0];
+                    match tr {
+                        WrapperTransition::Pop(top) => {
                             stack.pop();
                             matched_counts[top] += 1;
-                            undo.push(Transition::Pop(top));
                         }
-                        Transition::Push(p) => {
+                        WrapperTransition::Push(p) => {
                             remaining_opens[p] -= 1;
                             stack.push(p);
-                            undo.push(Transition::Push(p));
                         }
-                        Transition::SkipOpaque(d) => {
+                        WrapperTransition::SkipOpaque(d) => {
                             remaining_opaque[d] -= 1;
-                            undo.push(Transition::SkipOpaque(d));
                         }
                     }
+                    undo.push(tr);
+                    chosen.push(tr);
                     pos += 1;
                     continue;
                 }
@@ -1920,8 +2676,9 @@ fn validate_wrapper_nesting(
 
                 let mut solved = false;
                 for tr in transitions {
+                    chosen.push(tr);
                     match tr {
-                        Transition::Pop(top) => {
+                        WrapperTransition::Pop(top) => {
                             stack.pop();
                             matched_counts[top] += 1;
                             if self.solve(
@@ -1930,6 +2687,7 @@ fn validate_wrapper_nesting(
                                 remaining_opens,
                                 matched_counts,
                                 remaining_opaque,
+                                chosen,
                             ) {
                                 solved = true;
                                 break;
@@ -1937,7 +2695,7 @@ fn validate_wrapper_nesting(
                             matched_counts[top] -= 1;
                             stack.push(top);
                         }
-                        Transition::Push(p) => {
+                        WrapperTransition::Push(p) => {
                             remaining_opens[p] -= 1;
                             stack.push(p);
                             if self.solve(
@@ -1946,6 +2704,7 @@ fn validate_wrapper_nesting(
                                 remaining_opens,
                                 matched_counts,
                                 remaining_opaque,
+                                chosen,
                             ) {
                                 solved = true;
                                 break;
@@ -1953,7 +2712,7 @@ fn validate_wrapper_nesting(
                             stack.pop();
                             remaining_opens[p] += 1;
                         }
-                        Transition::SkipOpaque(d) => {
+                        WrapperTransition::SkipOpaque(d) => {
                             remaining_opaque[d] -= 1;
                             if self.solve(
                                 pos + 1,
@@ -1961,6 +2720,7 @@ fn validate_wrapper_nesting(
                                 remaining_opens,
                                 matched_counts,
                                 remaining_opaque,
+                                chosen,
                             ) {
                                 solved = true;
                                 break;
@@ -1968,6 +2728,7 @@ fn validate_wrapper_nesting(
                             remaining_opaque[d] += 1;
                         }
                     }
+                    chosen.pop();
                 }
 
                 if !solved {
@@ -1978,16 +2739,17 @@ fn validate_wrapper_nesting(
 
             if !result {
                 for tr in undo.into_iter().rev() {
+                    chosen.pop();
                     match tr {
-                        Transition::Pop(top) => {
+                        WrapperTransition::Pop(top) => {
                             matched_counts[top] -= 1;
                             stack.push(top);
                         }
-                        Transition::Push(p) => {
+                        WrapperTransition::Push(p) => {
                             stack.pop();
                             remaining_opens[p] += 1;
                         }
-                        Transition::SkipOpaque(d) => {
+                        WrapperTransition::SkipOpaque(d) => {
                             remaining_opaque[d] += 1;
                         }
                     }
@@ -2013,6 +2775,7 @@ fn validate_wrapper_nesting(
     let mut matched_counts = vec![0usize; distinct_pairs.len()];
     let mut remaining_opaque: Vec<usize> =
         wrapper_delims.iter().map(|s| s.opaque_expected).collect();
+    let mut chosen = Vec::with_capacity(events.len());
 
     if ctx.solve(
         0,
@@ -2020,8 +2783,9 @@ fn validate_wrapper_nesting(
         &mut remaining_opens,
         &mut matched_counts,
         &mut remaining_opaque,
+        &mut chosen,
     ) {
-        Ok(())
+        Ok(chosen)
     } else {
         Err(ctx
             .best_error
