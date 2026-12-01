@@ -4,7 +4,7 @@ use clap::Args;
 use tokio_util::sync::CancellationToken;
 
 use crate::cli::{Cli, CommandOutput};
-use crate::config::AppConfig;
+use crate::config::{AppConfig, ReasoningEffort};
 use crate::db::Database;
 use crate::error::AttResult;
 use crate::kernel::TranslateOptions;
@@ -14,6 +14,10 @@ pub struct TranslateArgs {
     /// att.toml 中的 LLM 配置档 ID
     #[arg(long)]
     pub profile: Option<String>,
+
+    /// 覆盖本次翻译的思考强度（优先级高于 [translation].reasoning_effort 与配置档默认值）
+    #[arg(long, value_enum)]
+    pub reasoning_effort: Option<ReasoningEffort>,
 
     /// terms.json 路径
     #[arg(long)]
@@ -45,11 +49,15 @@ pub async fn run(
     args: &TranslateArgs,
     cancel: CancellationToken,
 ) -> AttResult<CommandOutput> {
+    if cli.config.is_some() {
+        let _ = AppConfig::load(cli.config.as_deref(), true)?;
+    }
     let mut db = Database::open_existing(&cli.db)?;
     let (cfg, _) = AppConfig::load(cli.config.as_deref(), true)?;
 
     let opts = TranslateOptions {
         profile_name: args.profile.clone(),
+        reasoning_effort: args.reasoning_effort,
         terms_path: args.terms.clone(),
         cards_path: args.cards.clone(),
         retry_rejected: args.retry_rejected,

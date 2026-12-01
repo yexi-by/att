@@ -8,7 +8,7 @@ use serde_json::json;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, ReasoningEffort};
 use crate::db::Database;
 use crate::db::repo::UnitTranslationOutcome;
 use crate::error::{AttError, AttResult};
@@ -23,6 +23,7 @@ use crate::llm::prompt::{
 #[derive(Debug, Clone, Default)]
 pub struct TranslateOptions {
     pub profile_name: Option<String>,
+    pub reasoning_effort: Option<ReasoningEffort>,
     pub terms_path: Option<PathBuf>,
     pub cards_path: Option<PathBuf>,
     pub retry_rejected: bool,
@@ -51,8 +52,9 @@ pub async fn run_translate(
     options: &TranslateOptions,
     cancel: CancellationToken,
 ) -> AttResult<TranslateReport> {
-    let (profile_name, profile) = cfg.profile(options.profile_name.as_deref())?;
-    let client = LlmClient::new(&profile_name, profile)?;
+    let (profile_name, profile) =
+        cfg.resolve_translation_profile(options.profile_name.as_deref(), options.reasoning_effort)?;
+    let client = LlmClient::new(&profile_name, &profile)?;
     run_translate_with_client(db, cfg, options, client, cancel).await
 }
 

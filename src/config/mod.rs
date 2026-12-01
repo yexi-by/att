@@ -1,11 +1,44 @@
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use secrecy::{ExposeSecret, SecretString};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{AttError, AttResult};
+
+/// 原生思考强度档位（按底层协议自动映射为 `reasoning_effort` 或 `reasoning.effort`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+#[value(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    None,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+}
+
+impl ReasoningEffort {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+        }
+    }
+}
+
+impl fmt::Display for ReasoningEffort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,6 +60,8 @@ pub struct MineConfig {
     pub default_profile: Option<String>,
     #[serde(default = "default_mine_chunk_chars")]
     pub target_chunk_characters: usize,
+    #[serde(default)]
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 impl Default for MineConfig {
@@ -34,6 +69,7 @@ impl Default for MineConfig {
         Self {
             default_profile: None,
             target_chunk_characters: default_mine_chunk_chars(),
+            reasoning_effort: None,
         }
     }
 }
@@ -53,6 +89,8 @@ pub struct TranslationConfig {
     pub sliding_window_groups: usize,
     #[serde(default = "default_tier1_max_retries")]
     pub tier1_max_retries: usize,
+    #[serde(default)]
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 impl Default for TranslationConfig {
@@ -62,6 +100,7 @@ impl Default for TranslationConfig {
             target_task_user_message_characters: default_target_task_chars(),
             sliding_window_groups: default_sliding_window_groups(),
             tier1_max_retries: default_tier1_max_retries(),
+            reasoning_effort: None,
         }
     }
 }
@@ -118,6 +157,8 @@ pub struct LlmProfileConfig {
     pub model: String,
     #[serde(default)]
     pub structured_outputs: StructuredOutputsMode,
+    #[serde(default)]
+    pub reasoning_effort: Option<ReasoningEffort>,
     #[serde(default = "default_max_concurrent")]
     pub max_concurrent_requests: usize,
     #[serde(default = "default_rpm_limit")]
@@ -135,6 +176,15 @@ pub struct LlmProfileConfig {
 }
 
 impl LlmProfileConfig {
+    /// 返回应用指定思考强度覆写后的配置副本（若 `override_effort` 为 `None` 则保留自身配置）。
+    pub fn with_reasoning_effort(&self, override_effort: Option<ReasoningEffort>) -> Self {
+        let mut cloned = self.clone();
+        if override_effort.is_some() {
+            cloned.reasoning_effort = override_effort;
+        }
+        cloned
+    }
+
     pub fn resolve_api_key(&self) -> AttResult<SecretString> {
         if let Some(env_name) = &self.api_key_env
             && let Ok(val) = std::env::var(env_name)
@@ -347,6 +397,17 @@ impl AppConfig {
         Ok((id.to_string(), profile))
     }
 
+    /// 解析翻译任务生效的配置档副本：思考强度按 `CLI > [translation] > profile` 覆盖。
+    pub fn resolve_translation_profile(
+        &self,
+        requested: Option<&str>,
+        cli_effort: Option<ReasoningEffort>,
+    ) -> AttResult<(String, LlmProfileConfig)> {
+        let (id, base) = self.profile(requested)?;
+        let effective = cli_effort.or(self.translation.reasoning_effort);
+        Ok((id, base.with_reasoning_effort(effective)))
+    }
+
     pub fn mine_profile(&self, requested: Option<&str>) -> AttResult<(String, &LlmProfileConfig)> {
         let id = requested
             .or(self.mine.default_profile.as_deref())
@@ -358,6 +419,17 @@ impl AppConfig {
             )
         })?;
         Ok((id.to_string(), profile))
+    }
+
+    /// 解析术语/角色挖掘任务生效的配置档副本：思考强度按 `CLI > [mine] > profile` 覆盖。
+    pub fn resolve_mine_profile(
+        &self,
+        requested: Option<&str>,
+        cli_effort: Option<ReasoningEffort>,
+    ) -> AttResult<(String, LlmProfileConfig)> {
+        let (id, base) = self.mine_profile(requested)?;
+        let effective = cli_effort.or(self.mine.reasoning_effort);
+        Ok((id, base.with_reasoning_effort(effective)))
     }
 }
 

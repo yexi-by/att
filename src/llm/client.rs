@@ -435,6 +435,34 @@ impl LlmClient {
             }
         }
 
+        if let Some(effort) = self.profile.reasoning_effort {
+            match self.profile.protocol {
+                LlmProtocol::ChatCompletions => {
+                    if !self.profile.parameters.contains_key("reasoning_effort") {
+                        obj.insert(
+                            "reasoning_effort".to_string(),
+                            Value::String(effort.as_str().to_string()),
+                        );
+                    }
+                }
+                LlmProtocol::Responses => {
+                    if !self.profile.parameters.contains_key("reasoning") {
+                        obj.insert(
+                            "reasoning".to_string(),
+                            json!({ "effort": effort.as_str() }),
+                        );
+                    } else if let Some(Value::Object(map)) = obj.get_mut("reasoning")
+                        && !map.contains_key("effort")
+                    {
+                        map.insert(
+                            "effort".to_string(),
+                            Value::String(effort.as_str().to_string()),
+                        );
+                    }
+                }
+            }
+        }
+
         obj.insert(
             "model".to_string(),
             Value::String(self.profile.model.clone()),
@@ -654,10 +682,15 @@ impl LlmClient {
 
 pub fn resolve_endpoint_url(base_url: &str, protocol: LlmProtocol) -> String {
     let trimmed = base_url.trim_end_matches('/');
+    let needs_v1 = url::Url::parse(base_url)
+        .map(|u| u.path().is_empty() || u.path() == "/")
+        .unwrap_or(false);
     match protocol {
         LlmProtocol::ChatCompletions => {
             if trimmed.ends_with("/chat/completions") {
                 trimmed.to_string()
+            } else if needs_v1 {
+                format!("{trimmed}/v1/chat/completions")
             } else {
                 format!("{trimmed}/chat/completions")
             }
@@ -665,6 +698,8 @@ pub fn resolve_endpoint_url(base_url: &str, protocol: LlmProtocol) -> String {
         LlmProtocol::Responses => {
             if trimmed.ends_with("/responses") {
                 trimmed.to_string()
+            } else if needs_v1 {
+                format!("{trimmed}/v1/responses")
             } else {
                 format!("{trimmed}/responses")
             }
@@ -870,8 +905,23 @@ mod tests {
     #[test]
     fn resolves_endpoint_urls_cleanly() {
         assert_eq!(
+            resolve_endpoint_url("http://192.168.31.158:8317", LlmProtocol::ChatCompletions),
+            "http://192.168.31.158:8317/v1/chat/completions"
+        );
+        assert_eq!(
+            resolve_endpoint_url("http://192.168.31.158:8317/", LlmProtocol::Responses),
+            "http://192.168.31.158:8317/v1/responses"
+        );
+        assert_eq!(
             resolve_endpoint_url("https://api.example.com/v1/", LlmProtocol::ChatCompletions),
             "https://api.example.com/v1/chat/completions"
+        );
+        assert_eq!(
+            resolve_endpoint_url(
+                "https://opencode.ai/zen/go/v1",
+                LlmProtocol::ChatCompletions
+            ),
+            "https://opencode.ai/zen/go/v1/chat/completions"
         );
         assert_eq!(
             resolve_endpoint_url(
@@ -884,5 +934,115 @@ mod tests {
             resolve_endpoint_url("https://api.example.com/v1", LlmProtocol::Responses),
             "https://api.example.com/v1/responses"
         );
+    }
+
+    #[test]
+    fn maps_native_reasoning_effort_by_protocol_without_clobbering_parameters() {
+        use crate::config::ReasoningEffort;
+        use std::collections::BTreeMap;
+
+        let base_profile =
+            |protocol: LlmProtocol,
+             effort: Option<ReasoningEffort>,
+             params: BTreeMap<String, Value>| LlmProfileConfig {
+                protocol,
+                url: "http://127.0.0.1:8317".to_string(),
+                api_key_env: None,
+                api_key: Some("k".into()),
+                model: "gemini-4-neon-xhigh".to_string(),
+                structured_outputs: StructuredOutputsMode::Strict,
+                reasoning_effort: effort,
+                max_concurrent_requests: 4,
+                rpm_limit: 500,
+                max_transport_retries: 1,
+                request_timeout_ms: 5000,
+                proxy: None,
+                extra_headers: BTreeMap::new(),
+                parameters: params,
+            };
+
+        // 1. chat_completions -> 顶层 reasoning_effort
+        let chat_client = LlmClient::new(
+            "cpa",
+            &base_profile(
+                LlmProtocol::ChatCompletions,
+                Some(ReasoningEffort::Low),
+                BTreeMap::new(),
+            ),
+        )
+        .unwrap();
+        let chat_payload = chat_client.build_request_payload(
+            "sys",
+            "ck",
+            "user",
+            SchemaMode::StrictJsonSchema,
+            "s",
+            &json!({}),
+        );
+        assert_eq!(chat_payload["reasoning_effort"], "low");
+        assert!(chat_payload.get("reasoning").is_none());
+
+        // 2. responses -> 嵌套 reasoning.effort（同时保留显式 parameters.reasoning 中的其他键）
+        let mut resp_params = BTreeMap::new();
+        resp_params.insert("reasoning".to_string(), json!({ "summary": "auto" }));
+        let resp_client = LlmClient::new(
+            "cpa",
+            &base_profile(
+                LlmProtocol::Responses,
+                Some(ReasoningEffort::Medium),
+                resp_params,
+            ),
+        )
+        .unwrap();
+        let resp_payload = resp_client.build_request_payload(
+            "sys",
+            "ck",
+            "user",
+            SchemaMode::StrictJsonSchema,
+            "s",
+            &json!({}),
+        );
+        assert_eq!(resp_payload["reasoning"]["effort"], "medium");
+        assert_eq!(resp_payload["reasoning"]["summary"], "auto");
+        assert!(resp_payload.get("reasoning_effort").is_none());
+
+        // 3. 显式 parameters.reasoning_effort 优先于原生字段
+        let mut override_params = BTreeMap::new();
+        override_params.insert("reasoning_effort".to_string(), json!("high"));
+        let override_client = LlmClient::new(
+            "cpa",
+            &base_profile(
+                LlmProtocol::ChatCompletions,
+                Some(ReasoningEffort::Low),
+                override_params,
+            ),
+        )
+        .unwrap();
+        let override_payload = override_client.build_request_payload(
+            "sys",
+            "ck",
+            "user",
+            SchemaMode::StrictJsonSchema,
+            "s",
+            &json!({}),
+        );
+        assert_eq!(override_payload["reasoning_effort"], "high");
+
+        // 4. reasoning_effort 为 None 时完全省略
+        let default_client = LlmClient::new(
+            "cpa",
+            &base_profile(LlmProtocol::ChatCompletions, None, BTreeMap::new()),
+        )
+        .unwrap();
+        let default_payload = default_client.build_request_payload(
+            "sys",
+            "ck",
+            "user",
+            SchemaMode::StrictJsonSchema,
+            "s",
+            &json!({}),
+        );
+        assert!(default_payload.get("reasoning_effort").is_none());
+        assert!(default_payload.get("reasoning").is_none());
     }
 }

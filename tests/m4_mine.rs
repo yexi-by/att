@@ -88,6 +88,7 @@ fn make_config(
             api_key: Some(SecretString::from("test-key".to_string())),
             model: "mock-fast-model".to_string(),
             structured_outputs: mode,
+            reasoning_effort: None,
             max_concurrent_requests: 4,
             rpm_limit: 10_000,
             max_transport_retries: 2,
@@ -102,6 +103,7 @@ fn make_config(
         mine: MineConfig {
             default_profile: Some("fast".to_string()),
             target_chunk_characters: chunk_chars,
+            reasoning_effort: None,
         },
         write_back: WriteBackConfig::default(),
         llm: LlmConfig { profiles },
@@ -252,6 +254,7 @@ async fn mine_jsonl_anti_hallucination_cross_chunk_merge_and_resume() {
     let out_dir = tmp.path().join("mine-out");
     let opts = MineOptions {
         profile_name: None,
+        reasoning_effort: None,
         out_dir: Some(out_dir.clone()),
         scopes: Vec::new(),
         chunk_chars: None,

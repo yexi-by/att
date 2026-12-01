@@ -7,6 +7,11 @@
 # 默认使用的 LLM Profile 名称（对应 [llm.profiles.<ID>]）
 default_profile = "primary"
 
+# 可选：翻译任务的思考强度（"none" | "minimal" | "low" | "medium" | "high" | "xhigh"）
+# 优先级：CLI --reasoning-effort > [translation] > [llm.profiles.<ID>] > 省略（服务端默认）
+# 按协议自动映射：chat_completions -> reasoning_effort，responses -> reasoning.effort
+# reasoning_effort = "low"
+
 # TaskBlock 装箱目标字符数（按静态 masked_source 累加，不跨 Scope 或拆散完整 Group）
 target_task_user_message_characters = 16000
 
@@ -18,8 +23,11 @@ tier1_max_retries = 1
 
 [mine]
 # 可选：`att mine` 默认使用的 LLM Profile（省略时回退到 [translation].default_profile）
-# 推荐配置便宜快速的模型（如配合下方 [llm.profiles.fast]）用于全库并发挖掘术语与角色卡
-# default_profile = "fast"
+# 与翻译共用同一连接时可直接复用同一个 Profile，再通过下方 reasoning_effort 分别控制思考强度
+# default_profile = "primary"
+
+# 可选：术语与角色挖掘任务的思考强度（与 [translation].reasoning_effort 独立生效）
+# reasoning_effort = "medium"
 
 # `att mine` 按同 Scope 完整 Group 装箱的目标字符数（默认 24000）
 target_chunk_characters = 24000
@@ -35,7 +43,7 @@ complete_continuation_whitespace = true
 # 接口协议："chat_completions" 或 "responses"
 protocol = "chat_completions"
 
-# OpenAI 兼容服务基础地址或完整端点
+# OpenAI 兼容服务基础地址或完整端点（仅填主机端口如 http://127.0.0.1:8317 时自动补全 /v1）
 url = "https://api.example.com/v1"
 
 # 优先从指定环境变量读取 API 密钥；也可使用 api_key 直接填写（切勿提交真实密钥）
@@ -47,6 +55,9 @@ model = "gpt-4o-mini"
 
 # 结构化输出模式："strict"（原生 JSON Schema）或 "repair_fallback"（兼容降级修复）
 structured_outputs = "strict"
+
+# 可选：该配置档的默认思考强度（省略则沿用服务端默认；可被 [translation] / [mine] 或 CLI 覆写）
+# reasoning_effort = "low"
 
 # 并发请求数上限、每分钟请求数（RPM）限速、传输层重试次数与单次请求总超时（毫秒）
 max_concurrent_requests = 16
@@ -61,9 +72,9 @@ request_timeout_ms = 120000
 # [llm.profiles.primary.extra_headers]
 # x-session-id = "att-project"
 
-# 可选模型附加请求参数（透传至底层请求体）
+# 可选模型附加请求参数（透传至底层请求体；优先级高于原生 reasoning_effort 自动映射）
 # [llm.profiles.primary.parameters]
-# reasoning_effort = "medium"
+# thinking = { type = "disabled" }
 
 # 可选：为 `att mine` 单独配置便宜快速的挖掘模型 Profile
 # [llm.profiles.fast]

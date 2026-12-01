@@ -5,7 +5,7 @@ use serde::Serialize;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::LlmProfileConfig;
+use crate::config::{LlmProfileConfig, ReasoningEffort};
 use crate::error::{AttError, AttResult};
 use crate::llm::client::LlmClient;
 
@@ -14,6 +14,8 @@ pub struct LlmCheckReport {
     pub profile: String,
     pub protocol: String,
     pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
     pub ok: bool,
     pub detail: String,
 }
@@ -30,18 +32,26 @@ pub async fn check_llm_capability(
     };
 
     match client.probe_capability(&cancel).await? {
-        Ok(out) => Ok(LlmCheckReport {
-            profile: profile_name.to_string(),
-            protocol: protocol_str.to_string(),
-            model: profile.model.clone(),
-            ok: true,
-            detail: format!(
-                "endpoint `{}` returned valid structured JSON (think={} chars, items={})",
-                client.endpoint_url(),
-                out.response.think.chars().count(),
-                out.response.items.len()
-            ),
-        }),
+        Ok(out) => {
+            let effort_note = profile
+                .reasoning_effort
+                .map(|e| format!(", reasoning_effort={e}"))
+                .unwrap_or_default();
+            Ok(LlmCheckReport {
+                profile: profile_name.to_string(),
+                protocol: protocol_str.to_string(),
+                model: profile.model.clone(),
+                reasoning_effort: profile.reasoning_effort,
+                ok: true,
+                detail: format!(
+                    "endpoint `{}` returned valid structured JSON (think={} chars, items={}{})",
+                    client.endpoint_url(),
+                    out.response.think.chars().count(),
+                    out.response.items.len(),
+                    effort_note,
+                ),
+            })
+        }
         Err(failure) => Err(AttError::fatal_with_details(
             "llm_capability_check_failed",
             format!(

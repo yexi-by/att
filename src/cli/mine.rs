@@ -4,7 +4,7 @@ use clap::Args;
 use tokio_util::sync::CancellationToken;
 
 use crate::cli::{Cli, CommandOutput};
-use crate::config::AppConfig;
+use crate::config::{AppConfig, ReasoningEffort};
 use crate::db::Database;
 use crate::error::AttResult;
 use crate::kernel::MineOptions;
@@ -14,6 +14,10 @@ pub struct MineArgs {
     /// att.toml 中的 LLM 配置档 ID（默认读取 [mine].default_profile，未设则回落至 [translation].default_profile）
     #[arg(long)]
     pub profile: Option<String>,
+
+    /// 覆盖本次挖掘的思考强度（优先级高于 [mine].reasoning_effort 与配置档默认值）
+    #[arg(long, value_enum)]
+    pub reasoning_effort: Option<ReasoningEffort>,
 
     /// 输出目录（写入 terms.candidates.json 与 characters.candidates.json）
     #[arg(long)]
@@ -49,6 +53,7 @@ pub async fn run(
 
     let opts = MineOptions {
         profile_name: args.profile.clone(),
+        reasoning_effort: args.reasoning_effort,
         out_dir: args.out.clone(),
         scopes: args.scope.clone(),
         chunk_chars: args.chunk_chars,

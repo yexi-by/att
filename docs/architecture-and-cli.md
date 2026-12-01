@@ -86,13 +86,13 @@ Project (1)
 
 配置发现优先级：`--config <PATH>` > `./att.toml` > `~/.config/att/att.toml` > `<att 可执行文件同目录>/att.toml`。所有配置结构体均拒绝未声明字段（参见 [`att.example.toml`](../att.example.toml)）：
 
-- `[translation]`：`default_profile`（默认 `"primary"`）、`target_task_user_message_characters`（默认 `16000`，须 `> 0`）、`sliding_window_groups`（默认 `3`）、`tier1_max_retries`（默认 `1`）。
-- `[mine]`（可选）：`default_profile`（省略时回退到 `[translation].default_profile`）、`target_chunk_characters`（默认 `24000`，须 `> 0`）。
+- `[translation]`：`default_profile`（默认 `"primary"`）、`reasoning_effort`（可选：`none` / `minimal` / `low` / `medium` / `high` / `xhigh`）、`target_task_user_message_characters`（默认 `16000`，须 `> 0`）、`sliding_window_groups`（默认 `3`）、`tier1_max_retries`（默认 `1`）。
+- `[mine]`（可选）：`default_profile`（省略时回退到 `[translation].default_profile`）、`reasoning_effort`（可选，独立覆盖 `att mine` 思考强度）、`target_chunk_characters`（默认 `24000`，须 `> 0`）。
 - `[write_back]`：`repair_punctuation`（默认 `true`）、`complete_continuation_whitespace`（默认 `true`）。
 - `[llm.profiles.<ID>]`：
-  - 必填：`protocol`（`"chat_completions"` 或 `"responses"`）、`url`、模型 `model`。
+  - 必填：`protocol`（`"chat_completions"` 或 `"responses"`）、`url`（仅含主机端口如 `http://127.0.0.1:8317` 时自动补全 `/v1`，已有路径或完整端点原样保留）、模型 `model`。
   - 认证：`api_key_env`（优先环境变量）或 `api_key`。
-  - 可选：`structured_outputs`（`"strict"` | `"repair_fallback"`，默认 `"strict"`）、`max_concurrent_requests`（默认 `16`）、`rpm_limit`（默认 `500`）、`max_transport_retries`（默认 `5`）、`request_timeout_ms`（默认 `120000`）、`proxy`（字符串 URL）、`extra_headers`（键值表）、`parameters`（附加 JSON 参数表）。
+  - 可选：`structured_outputs`（`"strict"` | `"repair_fallback"`，默认 `"strict"`）、`reasoning_effort`（原生思考强度，按协议自动映射：`chat_completions` → 顶层 `reasoning_effort`，`responses` → `reasoning.effort`；优先级 `CLI --reasoning-effort > 任务表 > Profile > 省略`；显式 `parameters` 优先）、`max_concurrent_requests`（默认 `16`）、`rpm_limit`（默认 `500`）、`max_transport_retries`（默认 `5`）、`request_timeout_ms`（默认 `120000`）、`proxy`（字符串 URL）、`extra_headers`（键值表）、`parameters`（附加 JSON 参数表）。
 
 ## 5. CLI 命令树、JSON 信封与退出码
 
@@ -102,12 +102,12 @@ Project (1)
 |---|---|---|
 | `att init` | `--name <NAME> --adapter <rpg_maker\|jsonl> [--flavor <mv\|mz>] --source-lang <BCP47> --target-lang <BCP47> --source <DIR>` | 初始化 6 表 `att.db` 并冻结项目元数据 |
 | `att extract` | `[--rules <FILE>] [--dialogue-rules <FILE>] [--placeholders <FILE>] [--reset-changed-patched]` | 提取 IR、执行占位符保护与语言准入判定 |
-| `att mine` | `[--profile <ID>] [--out <DIR>] [--scope <KEY...>] [--chunk-chars <N>] [--limit <N>] [--reset]` | 全引擎并发 LLM 挖掘术语与角色卡候选、Aho-Corasick 反幻觉频次校验、`mine_state` 断点续跑并写出 `terms.candidates.json` 与 `characters.candidates.json` |
-| `att translate` | `[--profile <ID>] [--terms <FILE>] [--cards <FILE>] [--retry-rejected] [--overwrite-patched] [--limit <N>] [--fail-on-rejected]` | 装箱 TaskBlock、Prompt Caching、并发请求与三级自愈 |
+| `att mine` | `[--profile <ID>] [--reasoning-effort <LEVEL>] [--out <DIR>] [--scope <KEY...>] [--chunk-chars <N>] [--limit <N>] [--reset]` | 全引擎并发 LLM 挖掘术语与角色卡候选、Aho-Corasick 反幻觉频次校验、`mine_state` 断点续跑并写出 `terms.candidates.json` 与 `characters.candidates.json` |
+| `att translate` | `[--profile <ID>] [--reasoning-effort <LEVEL>] [--terms <FILE>] [--cards <FILE>] [--retry-rejected] [--overwrite-patched] [--limit <N>] [--fail-on-rejected]` | 装箱 TaskBlock、Prompt Caching、并发请求与三级自愈 |
 | `att query` | `[--status <STATUS...>] [--scope <KEY>] [--kind <KIND>] [--unit-id <ID...>] [--search <SUBSTR>] [--flag <FLAG>] [--before <N>] [--after <N>] [--limit <N>] [--offset <N>]` | 检索状态与诊断，返回同 Scope 内前后各 `N` 条只读上下文（跨 Scope 自动截断） |
 | `att patch` | `[--unit-id <ID> --text <STR> [--expected-source-hash <SHA256>]] [--input <FILE\|->] [--dry-run]` | 单条或批量 JSON/JSONL 原子修补（`BEGIN IMMEDIATE`，校验乐观锁与保护段还原） |
 | `att write-back` | `--out <TARGET_DIR> [--layout-rules <FILE>] [--no-symbol-repair] [--no-continuation-indent]` | 执行 `symbol_repair`、`text_layout` 并输出到隔离目标目录 |
-| `att status` | `[--check-llm]` | 汇总 6 表计数、Review 分布与运行记录；`--check-llm` 探测模型端点与结构化输出 |
+| `att status` | `[--check-llm] [--profile <ID>] [--reasoning-effort <LEVEL>]` | 汇总 6 表计数、Review 分布与运行记录；`--check-llm` 支持未初始化 DB 时直接探测指定配置档端点与结构化输出 |
 
 ### 5.1 `--json` 全局输出信封
 

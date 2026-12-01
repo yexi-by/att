@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::adapter::atomic_write_bytes;
-use crate::config::AppConfig;
+use crate::config::{AppConfig, ReasoningEffort};
 use crate::db::Database;
 use crate::error::{AttError, AttResult};
 use crate::ir::{
@@ -26,6 +26,7 @@ const MAX_SAMPLE_UNIT_IDS: usize = 5;
 #[derive(Debug, Clone, Default)]
 pub struct MineOptions {
     pub profile_name: Option<String>,
+    pub reasoning_effort: Option<ReasoningEffort>,
     pub out_dir: Option<PathBuf>,
     pub scopes: Vec<String>,
     pub chunk_chars: Option<usize>,
@@ -245,8 +246,9 @@ pub async fn run_mine(
     options: &MineOptions,
     cancel: CancellationToken,
 ) -> AttResult<MineReport> {
-    let (profile_name, profile) = cfg.mine_profile(options.profile_name.as_deref())?;
-    let client = LlmClient::new(&profile_name, profile)?;
+    let (profile_name, profile) =
+        cfg.resolve_mine_profile(options.profile_name.as_deref(), options.reasoning_effort)?;
+    let client = LlmClient::new(&profile_name, &profile)?;
     run_mine_with_client(db, cfg, options, client, cancel).await
 }
 
