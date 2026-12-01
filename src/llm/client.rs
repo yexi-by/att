@@ -60,6 +60,7 @@ enum SchemaMode {
 
 pub struct LlmClient {
     profile_name: String,
+    model: String,
     profile: LlmProfileConfig,
     endpoint_url: String,
     http: reqwest::Client,
@@ -74,6 +75,7 @@ pub struct LlmClient {
 impl LlmClient {
     pub fn new(profile_name: impl Into<String>, profile: &LlmProfileConfig) -> AttResult<Self> {
         let profile_name = profile_name.into();
+        let model = profile.resolved_model(&profile_name)?.to_string();
         let api_key = profile.resolve_api_key()?;
         let endpoint_url = resolve_endpoint_url(&profile.url, profile.protocol);
 
@@ -147,6 +149,7 @@ impl LlmClient {
 
         Ok(Self {
             profile_name,
+            model,
             profile: profile.clone(),
             endpoint_url,
             http,
@@ -173,7 +176,7 @@ impl LlmClient {
     }
 
     pub fn model(&self) -> &str {
-        &self.profile.model
+        &self.model
     }
 
     pub fn endpoint_url(&self) -> &str {
@@ -463,10 +466,7 @@ impl LlmClient {
             }
         }
 
-        obj.insert(
-            "model".to_string(),
-            Value::String(self.profile.model.clone()),
-        );
+        obj.insert("model".to_string(), Value::String(self.model.clone()));
 
         match self.profile.protocol {
             LlmProtocol::ChatCompletions => {
@@ -949,7 +949,7 @@ mod tests {
                 url: "http://127.0.0.1:8317".to_string(),
                 api_key_env: None,
                 api_key: Some("k".into()),
-                model: "gemini-4-neon-xhigh".to_string(),
+                model: Some("gemini-4-neon-xhigh".to_string()),
                 structured_outputs: StructuredOutputsMode::Strict,
                 reasoning_effort: effort,
                 max_concurrent_requests: 4,

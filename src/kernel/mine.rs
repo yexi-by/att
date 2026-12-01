@@ -26,6 +26,7 @@ const MAX_SAMPLE_UNIT_IDS: usize = 5;
 #[derive(Debug, Clone, Default)]
 pub struct MineOptions {
     pub profile_name: Option<String>,
+    pub model: Option<String>,
     pub reasoning_effort: Option<ReasoningEffort>,
     pub out_dir: Option<PathBuf>,
     pub scopes: Vec<String>,
@@ -246,8 +247,11 @@ pub async fn run_mine(
     options: &MineOptions,
     cancel: CancellationToken,
 ) -> AttResult<MineReport> {
-    let (profile_name, profile) =
-        cfg.resolve_mine_profile(options.profile_name.as_deref(), options.reasoning_effort)?;
+    let (profile_name, profile) = cfg.resolve_mine_profile(
+        options.profile_name.as_deref(),
+        options.model.as_deref(),
+        options.reasoning_effort,
+    )?;
     let client = LlmClient::new(&profile_name, &profile)?;
     run_mine_with_client(db, cfg, options, client, cancel).await
 }
@@ -270,6 +274,7 @@ pub async fn run_mine_with_client(
 
     let project = db.get_project()?;
     let (profile_name, profile) = cfg.mine_profile(options.profile_name.as_deref())?;
+    let active_model = client.model().to_string();
     let target_chunk_chars = options
         .chunk_chars
         .unwrap_or(cfg.mine.target_chunk_characters);
@@ -289,7 +294,7 @@ pub async fn run_mine_with_client(
         project.project_id,
         RunCommand::Mine,
         Some(&profile_name),
-        Some(&profile.model),
+        Some(&active_model),
     )?;
 
     let mut chunks_reused = 0usize;
@@ -481,7 +486,7 @@ pub async fn run_mine_with_client(
     Ok(MineReport {
         run_id,
         profile: profile_name,
-        model: profile.model.clone(),
+        model: active_model,
         status,
         chunks_total,
         chunks_reused,

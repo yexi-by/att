@@ -7,8 +7,11 @@
 # 默认使用的 LLM Profile 名称（对应 [llm.profiles.<ID>]）
 default_profile = "primary"
 
+# 可选：翻译任务使用的模型 ID（同一服务地址共用多个模型时可直接在此指定，无需复制 Profile）
+# 使用默认 Profile 时优先级：CLI --model > [translation].model > [llm.profiles.<ID>].model
+model = "gpt-4o-mini"
+
 # 可选：翻译任务的思考强度（"none" | "minimal" | "low" | "medium" | "high" | "xhigh"）
-# 优先级：CLI --reasoning-effort > [translation] > [llm.profiles.<ID>] > 省略（服务端默认）
 # 按协议自动映射：chat_completions -> reasoning_effort，responses -> reasoning.effort
 # reasoning_effort = "low"
 
@@ -23,8 +26,11 @@ tier1_max_retries = 1
 
 [mine]
 # 可选：`att mine` 默认使用的 LLM Profile（省略时回退到 [translation].default_profile）
-# 与翻译共用同一连接时可直接复用同一个 Profile，再通过下方 reasoning_effort 分别控制思考强度
+# 与翻译共用同一连接时可直接复用同一个 Profile，再通过下方 model / reasoning_effort 分别控制
 # default_profile = "primary"
+
+# 可选：术语与角色挖掘任务使用的模型 ID（省略时回退至对应 Profile 模型或同档 [translation].model）
+# model = "gpt-4o-mini"
 
 # 可选：术语与角色挖掘任务的思考强度（与 [translation].reasoning_effort 独立生效）
 # reasoning_effort = "medium"
@@ -50,8 +56,9 @@ url = "https://api.example.com/v1"
 api_key_env = "ATT_LLM_API_KEY"
 # api_key = "replace-with-api-key"
 
-# 目标模型 ID
-model = "gpt-4o-mini"
+# 可选：该配置档的默认模型 ID（纯聚合中转站可省略并改由 [translation]/[mine].model 指定；
+# 独立备用站可在此绑定默认模型，--profile <ID> 切换时自动生效且不串台）
+# model = "gpt-4o-mini"
 
 # 结构化输出模式："strict"（原生 JSON Schema）或 "repair_fallback"（兼容降级修复）
 structured_outputs = "strict"

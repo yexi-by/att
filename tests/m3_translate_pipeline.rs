@@ -36,7 +36,7 @@ fn make_profile(url: &str, max_conc: usize) -> LlmProfileConfig {
         url: url.to_string(),
         api_key_env: None,
         api_key: Some("mock-key".into()),
-        model: "mock-gpt".to_string(),
+        model: Some("mock-gpt".to_string()),
         structured_outputs: StructuredOutputsMode::Strict,
         reasoning_effort: None,
         max_concurrent_requests: max_conc,

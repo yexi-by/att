@@ -40,7 +40,7 @@ pub async fn check_llm_capability(
             Ok(LlmCheckReport {
                 profile: profile_name.to_string(),
                 protocol: protocol_str.to_string(),
-                model: profile.model.clone(),
+                model: client.model().to_string(),
                 reasoning_effort: profile.reasoning_effort,
                 ok: true,
                 detail: format!(
@@ -61,7 +61,7 @@ pub async fn check_llm_capability(
             json!({
                 "profile": profile_name,
                 "protocol": protocol_str,
-                "model": profile.model,
+                "model": client.model(),
                 "error_code": failure.error_code,
                 "raw_excerpt": failure.raw_excerpt,
             }),

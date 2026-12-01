@@ -15,6 +15,10 @@ pub struct MineArgs {
     #[arg(long)]
     pub profile: Option<String>,
 
+    /// 覆盖本次挖掘使用的模型 ID（优先级高于 [mine].model 与配置档默认模型）
+    #[arg(long)]
+    pub model: Option<String>,
+
     /// 覆盖本次挖掘的思考强度（优先级高于 [mine].reasoning_effort 与配置档默认值）
     #[arg(long, value_enum)]
     pub reasoning_effort: Option<ReasoningEffort>,
@@ -53,6 +57,7 @@ pub async fn run(
 
     let opts = MineOptions {
         profile_name: args.profile.clone(),
+        model: args.model.clone(),
         reasoning_effort: args.reasoning_effort,
         out_dir: args.out.clone(),
         scopes: args.scope.clone(),

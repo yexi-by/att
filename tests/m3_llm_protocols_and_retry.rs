@@ -37,7 +37,7 @@ fn make_profile(url: &str, protocol: LlmProtocol, mode: StructuredOutputsMode) -
         url: url.to_string(),
         api_key_env: None,
         api_key: Some("mock-secret-key".into()),
-        model: "mock-gpt".to_string(),
+        model: Some("mock-gpt".to_string()),
         structured_outputs: mode,
         reasoning_effort: None,
         max_concurrent_requests: 4,
@@ -869,17 +869,25 @@ async fn native_reasoning_effort_overrides_bare_url_v1_and_status_check_llm_with
             r#"
 [translation]
 default_profile = "cpa"
+model = "gemini-4-neon-xhigh"
 reasoning_effort = "low"
 
 [mine]
 default_profile = "cpa"
+model = "gemini-4-flash"
 reasoning_effort = "medium"
 
 [llm.profiles.cpa]
 protocol = "chat_completions"
 url = "{bare_host_url}"
 api_key = "test-key"
-model = "gemini-4-neon-xhigh"
+structured_outputs = "strict"
+
+[llm.profiles.opencode]
+protocol = "chat_completions"
+url = "{bare_host_url}"
+api_key = "test-key"
+model = "deepseek-v4.1-flash"
 structured_outputs = "strict"
 
 [llm.profiles.resp_prof]
@@ -889,6 +897,11 @@ api_key = "test-key"
 model = "mock-responses"
 structured_outputs = "strict"
 reasoning_effort = "high"
+
+[llm.profiles.bare_no_model]
+protocol = "chat_completions"
+url = "{bare_host_url}"
+api_key = "test-key"
 "#
         ),
     )
@@ -896,7 +909,7 @@ reasoning_effort = "high"
 
     let nonexistent_db = tmp.path().join("never_init.db");
 
-    // 1. 未初始化 DB 时，`status --check-llm` 直接免库探测默认翻译档（reasoning_effort = low）
+    // 1. 未初始化 DB 时，`status --check-llm` 免库探测默认翻译档（共享 cpa 无 model，取 [translation].model + low）
     let probe_default = Command::new(att_bin())
         .args([
             "--db",
@@ -921,9 +934,36 @@ reasoning_effort = "high"
     assert_eq!(env1["ok"], true);
     assert_eq!(env1["data"]["db_initialized"], false);
     assert_eq!(env1["data"]["llm_check"]["profile"], "cpa");
+    assert_eq!(env1["data"]["llm_check"]["model"], "gemini-4-neon-xhigh");
     assert_eq!(env1["data"]["llm_check"]["reasoning_effort"], "low");
 
-    // 2. 免库探测指定 --profile resp_prof 并用 CLI --reasoning-effort medium 覆盖 Profile 默认 high
+    // 2. 切往备用服务商 --profile opencode：防串台，走 opencode 自带 model 且不带 cpa 的 reasoning_effort
+    let probe_opencode = Command::new(att_bin())
+        .args([
+            "--db",
+            nonexistent_db.to_str().unwrap(),
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--json",
+            "status",
+            "--check-llm",
+            "--profile",
+            "opencode",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(probe_opencode.status.code(), Some(0));
+    let env_op: Value =
+        serde_json::from_str(String::from_utf8(probe_opencode.stdout).unwrap().trim()).unwrap();
+    assert_eq!(env_op["data"]["llm_check"]["profile"], "opencode");
+    assert_eq!(env_op["data"]["llm_check"]["model"], "deepseek-v4.1-flash");
+    assert!(
+        env_op["data"]["llm_check"]
+            .get("reasoning_effort")
+            .is_none()
+    );
+
+    // 3. 免库探测指定 --profile resp_prof 并用 CLI --reasoning-effort medium 覆盖 Profile 默认 high
     let probe_resp = Command::new(att_bin())
         .args([
             "--db",
@@ -944,10 +984,35 @@ reasoning_effort = "high"
     let env2: Value =
         serde_json::from_str(String::from_utf8(probe_resp.stdout).unwrap().trim()).unwrap();
     assert_eq!(env2["data"]["llm_check"]["profile"], "resp_prof");
+    assert_eq!(env2["data"]["llm_check"]["model"], "mock-responses");
     assert_eq!(env2["data"]["llm_check"]["reasoning_effort"], "medium");
 
-    // 3. 同一 cpa 配置档运行 att mine 时自动生效 [mine].reasoning_effort = "medium"，
-    //    传 --reasoning-effort xhigh 时由 CLI 覆盖
+    // 4. 切往无模型的非默认档且不传 --model -> 明确报 missing_model（退出码 1）
+    let probe_missing_model = Command::new(att_bin())
+        .args([
+            "--db",
+            nonexistent_db.to_str().unwrap(),
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--json",
+            "status",
+            "--check-llm",
+            "--profile",
+            "bare_no_model",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(probe_missing_model.status.code(), Some(1));
+    let env_missing: Value = serde_json::from_str(
+        String::from_utf8(probe_missing_model.stdout)
+            .unwrap()
+            .trim(),
+    )
+    .unwrap();
+    assert_eq!(env_missing["error"]["code"], "missing_model");
+
+    // 5. 同一 cpa 配置档运行 att mine 时自动生效 [mine].model = "gemini-4-flash" 与 medium，
+    //    传 --model custom-miner --reasoning-effort xhigh 时由 CLI 覆盖
     let (db_path, _) = seed_two_units_db(&tmp);
     let mine_default = Command::new(att_bin())
         .args([
@@ -961,6 +1026,9 @@ reasoning_effort = "high"
         .output()
         .unwrap();
     assert_eq!(mine_default.status.code(), Some(0));
+    let mine_env1: Value =
+        serde_json::from_str(String::from_utf8(mine_default.stdout).unwrap().trim()).unwrap();
+    assert_eq!(mine_env1["data"]["model"], "gemini-4-flash");
 
     let mine_override = Command::new(att_bin())
         .args([
@@ -971,21 +1039,33 @@ reasoning_effort = "high"
             "--json",
             "mine",
             "--reset",
+            "--model",
+            "custom-miner",
             "--reasoning-effort",
             "xhigh",
         ])
         .output()
         .unwrap();
     assert_eq!(mine_override.status.code(), Some(0));
+    let mine_env2: Value =
+        serde_json::from_str(String::from_utf8(mine_override.stdout).unwrap().trim()).unwrap();
+    assert_eq!(mine_env2["data"]["model"], "custom-miner");
 
     let recorded = server.recorded_requests();
-    assert_eq!(recorded.len(), 4);
+    assert_eq!(recorded.len(), 5);
     assert_eq!(recorded[0].path, "/v1/chat/completions");
+    assert_eq!(recorded[0].body_json["model"], "gemini-4-neon-xhigh");
     assert_eq!(recorded[0].body_json["reasoning_effort"], "low");
-    assert_eq!(recorded[1].path, "/v1/responses");
-    assert_eq!(recorded[1].body_json["reasoning"]["effort"], "medium");
-    assert_eq!(recorded[2].path, "/v1/chat/completions");
-    assert_eq!(recorded[2].body_json["reasoning_effort"], "medium");
+    assert_eq!(recorded[1].path, "/v1/chat/completions");
+    assert_eq!(recorded[1].body_json["model"], "deepseek-v4.1-flash");
+    assert!(recorded[1].body_json.get("reasoning_effort").is_none());
+    assert_eq!(recorded[2].path, "/v1/responses");
+    assert_eq!(recorded[2].body_json["model"], "mock-responses");
+    assert_eq!(recorded[2].body_json["reasoning"]["effort"], "medium");
     assert_eq!(recorded[3].path, "/v1/chat/completions");
-    assert_eq!(recorded[3].body_json["reasoning_effort"], "xhigh");
+    assert_eq!(recorded[3].body_json["model"], "gemini-4-flash");
+    assert_eq!(recorded[3].body_json["reasoning_effort"], "medium");
+    assert_eq!(recorded[4].path, "/v1/chat/completions");
+    assert_eq!(recorded[4].body_json["model"], "custom-miner");
+    assert_eq!(recorded[4].body_json["reasoning_effort"], "xhigh");
 }

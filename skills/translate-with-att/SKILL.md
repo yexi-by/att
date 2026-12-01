@@ -73,7 +73,7 @@ description: 使用 ATT 2.0（att）完成 RPG Maker MV/MZ 原生项目与外部
 无论 `rpg_maker` 还是任意 `jsonl` 外部引擎，入库后均统一执行 `att mine` 并发挖掘术语与角色画像：
 
 ```powershell
-att mine [--profile <ID>] [--reasoning-effort <LEVEL>] --out .\mine [--scope <KEY...>] [--chunk-chars 24000] [--limit <N>] [--reset] --json
+att mine [--profile <ID>] [--model <MODEL>] [--reasoning-effort <LEVEL>] --out .\mine [--scope <KEY...>] [--chunk-chars 24000] [--limit <N>] [--reset] --json
 ```
 
 - `att mine` 按同 Scope 完整 Group 自动装箱并发调用 LLM，在 `resources(resource_kind = 'mine_state')` 持久化分块断点缓存（中断后重跑自动复用已完成块），并用 Aho-Corasick 对全库原文做精确频次与 Scope 覆盖校验、自动剔除幻觉词、跨块归并角色画像，最终原子写出 `.\mine\terms.candidates.json` 与 `.\mine\characters.candidates.json`。
@@ -84,7 +84,7 @@ att mine [--profile <ID>] [--reasoning-effort <LEVEL>] --out .\mine [--scope <KE
 ## Phase 3: 内核翻译与三级自愈（`att translate`）
 
 ```powershell
-att translate [--profile <ID>] [--reasoning-effort <LEVEL>] [--terms terms.json] [--cards character-cards.json] [--retry-rejected] [--overwrite-patched] [--limit <N>] [--fail-on-rejected] --json
+att translate [--profile <ID>] [--model <MODEL>] [--reasoning-effort <LEVEL>] [--terms terms.json] [--cards character-cards.json] [--retry-rejected] [--overwrite-patched] [--limit <N>] [--fail-on-rejected] --json
 ```
 
 - 内核按 `(scope_ordinal, group_ordinal, unit_ordinal)` 以完整 Group 在同 Scope 内装箱 TaskBlock，注入同 Scope 前块末尾 `sliding_window_groups`（跨 Scope 自动清空），并按固定字典序序列化静态前缀以最大化 Prompt Caching 命中率。

@@ -58,6 +58,8 @@ pub struct AppConfig {
 pub struct MineConfig {
     #[serde(default)]
     pub default_profile: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
     #[serde(default = "default_mine_chunk_chars")]
     pub target_chunk_characters: usize,
     #[serde(default)]
@@ -68,6 +70,7 @@ impl Default for MineConfig {
     fn default() -> Self {
         Self {
             default_profile: None,
+            model: None,
             target_chunk_characters: default_mine_chunk_chars(),
             reasoning_effort: None,
         }
@@ -83,6 +86,8 @@ fn default_mine_chunk_chars() -> usize {
 pub struct TranslationConfig {
     #[serde(default = "default_profile_name")]
     pub default_profile: String,
+    #[serde(default)]
+    pub model: Option<String>,
     #[serde(default = "default_target_task_chars")]
     pub target_task_user_message_characters: usize,
     #[serde(default = "default_sliding_window_groups")]
@@ -97,6 +102,7 @@ impl Default for TranslationConfig {
     fn default() -> Self {
         Self {
             default_profile: default_profile_name(),
+            model: None,
             target_task_user_message_characters: default_target_task_chars(),
             sliding_window_groups: default_sliding_window_groups(),
             tier1_max_retries: default_tier1_max_retries(),
@@ -154,7 +160,8 @@ pub struct LlmProfileConfig {
     pub api_key_env: Option<String>,
     #[serde(default)]
     pub api_key: Option<SecretString>,
-    pub model: String,
+    #[serde(default)]
+    pub model: Option<String>,
     #[serde(default)]
     pub structured_outputs: StructuredOutputsMode,
     #[serde(default)]
@@ -176,6 +183,45 @@ pub struct LlmProfileConfig {
 }
 
 impl LlmProfileConfig {
+    /// 获取当前配置档解析后的有效模型 ID，未配置或空白时返回明确错误。
+    pub fn resolved_model(&self, profile_name: &str) -> AttResult<&str> {
+        self.model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .ok_or_else(|| {
+                AttError::fatal(
+                    "missing_model",
+                    format!(
+                        "LLM profile `{profile_name}` has no `model` configured; set `model` in `[translation]`/`[mine]`, `[llm.profiles.{profile_name}]`, or pass `--model`"
+                    ),
+                )
+            })
+    }
+
+    /// 返回应用指定模型与思考强度覆写后的配置副本。
+    pub fn with_overrides(
+        &self,
+        override_model: Option<&str>,
+        override_effort: Option<ReasoningEffort>,
+    ) -> AttResult<Self> {
+        let mut cloned = self.clone();
+        if let Some(m) = override_model {
+            let trimmed = m.trim();
+            if trimmed.is_empty() {
+                return Err(AttError::validation(
+                    "invalid_argument",
+                    "`--model` cannot be empty",
+                ));
+            }
+            cloned.model = Some(trimmed.to_string());
+        }
+        if override_effort.is_some() {
+            cloned.reasoning_effort = override_effort;
+        }
+        Ok(cloned)
+    }
+
     /// 返回应用指定思考强度覆写后的配置副本（若 `override_effort` 为 `None` 则保留自身配置）。
     pub fn with_reasoning_effort(&self, override_effort: Option<ReasoningEffort>) -> Self {
         let mut cloned = self.clone();
@@ -296,10 +342,26 @@ impl AppConfig {
                 "`translation.target_task_user_message_characters` must be > 0",
             ));
         }
+        if let Some(model) = &self.translation.model
+            && model.trim().is_empty()
+        {
+            return Err(AttError::fatal(
+                "invalid_config",
+                "`translation.model` cannot be empty",
+            ));
+        }
         if self.mine.target_chunk_characters == 0 {
             return Err(AttError::fatal(
                 "invalid_config",
                 "`mine.target_chunk_characters` must be > 0",
+            ));
+        }
+        if let Some(model) = &self.mine.model
+            && model.trim().is_empty()
+        {
+            return Err(AttError::fatal(
+                "invalid_config",
+                "`mine.model` cannot be empty",
             ));
         }
         for (id, profile) in &self.llm.profiles {
@@ -309,7 +371,9 @@ impl AppConfig {
                     "LLM profile id cannot be empty",
                 ));
             }
-            if profile.model.trim().is_empty() {
+            if let Some(model) = &profile.model
+                && model.trim().is_empty()
+            {
                 return Err(AttError::fatal(
                     "invalid_config",
                     format!("LLM profile `{id}` has empty `model`"),
@@ -397,15 +461,31 @@ impl AppConfig {
         Ok((id.to_string(), profile))
     }
 
-    /// 解析翻译任务生效的配置档副本：思考强度按 `CLI > [translation] > profile` 覆盖。
+    /// 解析翻译任务生效的配置档副本：
+    /// - 使用默认配置档时，`model` 与 `reasoning_effort` 按 `CLI > [translation] > profile` 生效；
+    /// - 显式切往其他 `--profile` 时，仅应用 `CLI > 目标 profile`，避免默认任务的模型名或思考强度串台。
     pub fn resolve_translation_profile(
         &self,
         requested: Option<&str>,
+        cli_model: Option<&str>,
         cli_effort: Option<ReasoningEffort>,
     ) -> AttResult<(String, LlmProfileConfig)> {
         let (id, base) = self.profile(requested)?;
-        let effective = cli_effort.or(self.translation.reasoning_effort);
-        Ok((id, base.with_reasoning_effort(effective)))
+        let is_default_profile =
+            requested.is_none() || requested == Some(self.translation.default_profile.as_str());
+        let effective_model = if is_default_profile {
+            cli_model.or(self.translation.model.as_deref())
+        } else {
+            cli_model
+        };
+        let effective_effort = if is_default_profile {
+            cli_effort.or(self.translation.reasoning_effort)
+        } else {
+            cli_effort
+        };
+        let resolved = base.with_overrides(effective_model, effective_effort)?;
+        let _ = resolved.resolved_model(&id)?;
+        Ok((id, resolved))
     }
 
     pub fn mine_profile(&self, requested: Option<&str>) -> AttResult<(String, &LlmProfileConfig)> {
@@ -421,15 +501,45 @@ impl AppConfig {
         Ok((id.to_string(), profile))
     }
 
-    /// 解析术语/角色挖掘任务生效的配置档副本：思考强度按 `CLI > [mine] > profile` 覆盖。
+    /// 解析术语/角色挖掘任务生效的配置档副本：
+    /// - 使用默认挖掘配置档时，`model` 按 `CLI > [mine] > profile > (同默认档时回落 [translation].model)`，
+    ///   `reasoning_effort` 按 `CLI > [mine] > profile`；
+    /// - 显式切往其他 `--profile` 时，仅应用 `CLI > 目标 profile`，避免跨服务商串台。
     pub fn resolve_mine_profile(
         &self,
         requested: Option<&str>,
+        cli_model: Option<&str>,
         cli_effort: Option<ReasoningEffort>,
     ) -> AttResult<(String, LlmProfileConfig)> {
+        let mine_default_id = self
+            .mine
+            .default_profile
+            .as_deref()
+            .unwrap_or(&self.translation.default_profile);
         let (id, base) = self.mine_profile(requested)?;
-        let effective = cli_effort.or(self.mine.reasoning_effort);
-        Ok((id, base.with_reasoning_effort(effective)))
+        let is_default_profile = requested.is_none() || requested == Some(mine_default_id);
+        let effective_model = if is_default_profile {
+            cli_model
+                .or(self.mine.model.as_deref())
+                .or(base.model.as_deref())
+                .or_else(|| {
+                    if id == self.translation.default_profile {
+                        self.translation.model.as_deref()
+                    } else {
+                        None
+                    }
+                })
+        } else {
+            cli_model
+        };
+        let effective_effort = if is_default_profile {
+            cli_effort.or(self.mine.reasoning_effort)
+        } else {
+            cli_effort
+        };
+        let resolved = base.with_overrides(effective_model, effective_effort)?;
+        let _ = resolved.resolved_model(&id)?;
+        Ok((id, resolved))
     }
 }
 

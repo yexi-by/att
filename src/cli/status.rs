@@ -16,6 +16,10 @@ pub struct StatusArgs {
     #[arg(long, requires = "check_llm")]
     pub profile: Option<String>,
 
+    /// 配合 --check-llm 覆盖本次探测使用的模型 ID
+    #[arg(long, requires = "check_llm")]
+    pub model: Option<String>,
+
     /// 配合 --check-llm 覆盖本次探测使用的思考强度
     #[arg(long, value_enum, requires = "check_llm")]
     pub reasoning_effort: Option<ReasoningEffort>,
@@ -24,12 +28,11 @@ pub struct StatusArgs {
 pub async fn run(cli: &Cli, args: &StatusArgs) -> AttResult<CommandOutput> {
     if args.check_llm {
         let (cfg, _) = AppConfig::load(cli.config.as_deref(), true)?;
-        let (profile_name, resolved_profile) = if let Some(requested) = args.profile.as_deref() {
-            let (name, base) = cfg.profile(Some(requested))?;
-            (name, base.with_reasoning_effort(args.reasoning_effort))
-        } else {
-            cfg.resolve_translation_profile(None, args.reasoning_effort)?
-        };
+        let (profile_name, resolved_profile) = cfg.resolve_translation_profile(
+            args.profile.as_deref(),
+            args.model.as_deref(),
+            args.reasoning_effort,
+        )?;
         let llm_report = crate::llm::check_llm_capability(&profile_name, &resolved_profile).await?;
         let effort_tag = llm_report
             .reasoning_effort

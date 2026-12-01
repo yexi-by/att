@@ -23,6 +23,7 @@ use crate::llm::prompt::{
 #[derive(Debug, Clone, Default)]
 pub struct TranslateOptions {
     pub profile_name: Option<String>,
+    pub model: Option<String>,
     pub reasoning_effort: Option<ReasoningEffort>,
     pub terms_path: Option<PathBuf>,
     pub cards_path: Option<PathBuf>,
@@ -52,8 +53,11 @@ pub async fn run_translate(
     options: &TranslateOptions,
     cancel: CancellationToken,
 ) -> AttResult<TranslateReport> {
-    let (profile_name, profile) =
-        cfg.resolve_translation_profile(options.profile_name.as_deref(), options.reasoning_effort)?;
+    let (profile_name, profile) = cfg.resolve_translation_profile(
+        options.profile_name.as_deref(),
+        options.model.as_deref(),
+        options.reasoning_effort,
+    )?;
     let client = LlmClient::new(&profile_name, &profile)?;
     run_translate_with_client(db, cfg, options, client, cancel).await
 }
@@ -67,6 +71,7 @@ pub async fn run_translate_with_client(
 ) -> AttResult<TranslateReport> {
     let project = Arc::new(db.get_project()?);
     let (profile_name, profile) = cfg.profile(options.profile_name.as_deref())?;
+    let active_model = client.model().to_string();
 
     let (terms, cards) = load_or_update_translation_resources(
         db,
@@ -100,7 +105,7 @@ pub async fn run_translate_with_client(
         project.project_id,
         RunCommand::Translate,
         Some(&profile_name),
-        Some(&profile.model),
+        Some(&active_model),
     )?;
 
     if blocks.is_empty() {
@@ -117,7 +122,7 @@ pub async fn run_translate_with_client(
         let report = TranslateReport {
             run_id,
             profile: profile_name,
-            model: profile.model.clone(),
+            model: active_model,
             status: RunStatus::Completed,
             blocks_total: 0,
             blocks_completed: 0,
@@ -360,7 +365,7 @@ pub async fn run_translate_with_client(
     let report = TranslateReport {
         run_id,
         profile: profile_name,
-        model: profile.model.clone(),
+        model: active_model,
         status: final_run_status,
         blocks_total,
         blocks_completed,
