@@ -1,6 +1,6 @@
 # RealLive 原生文字与姓名回填
 
-适用于 `Seen.txt`、SEEN 脚本与 `Gameexe.ini` 形式的 RealLive 游戏通过外部无状态脚本转换为 ATT 2.0 `jsonl` 适配器的场景。
+适用于 `Seen.txt`、SEEN 脚本与 `Gameexe.ini` 形式的 RealLive 游戏通过转换脚本接入 ATT 2.0 `jsonl` 适配器的场景。
 
 ## 1. 姓名控制与 `#NAMAE` 配置
 

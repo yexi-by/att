@@ -56,8 +56,8 @@ url = "https://api.example.com/v1"
 api_key_env = "ATT_LLM_API_KEY"
 # api_key = "replace-with-api-key"
 
-# 可选：该配置档的默认模型 ID（纯聚合中转站可省略并改由 [translation]/[mine].model 指定；
-# 独立备用站可在此绑定默认模型，--profile <ID> 切换时自动生效且不串台）
+# 可选：该配置档的默认模型 ID（多个任务共用同一中转服务时可省略，改由 [translation]/[mine].model 指定；
+# 显式传入 --profile <ID> 切换到其他配置档时，优先使用目标配置档自身的 model 与 reasoning_effort）
 # model = "gpt-4o-mini"
 
 # 结构化输出模式："strict"（原生 JSON Schema）或 "repair_fallback"（兼容降级修复）

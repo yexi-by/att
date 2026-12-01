@@ -1,29 +1,29 @@
 # ATT 2.0 架构与 CLI 契约
 
-本文档定义 ATT 2.0 的 5 阶段工作流、单一内核 IR、6 表 SQLite 数据库 Schema、8 个 CLI 子命令、`att.toml` 配置格式及 `query`/`patch` 事务契约。
+本文档定义 ATT 2.0 的 5 阶段工作流、中间表示（IR）、6 表 SQLite 数据库 Schema、8 个 CLI 子命令、`att.toml` 配置格式及 `query`/`patch` 事务契约。
 
-## 1. 5 阶段极简工作流
+## 1. 5 阶段工作流
 
 ```text
 Phase 1: 初始化与提取       att init -> att extract（rules / dialogue-rules / placeholders）
                            （RPG Maker 可先用 scripts/inspect_rpg_maker.py 侦察插件与自定义 JSON；
-                             外部引擎由无状态脚本转换并通过 scripts/jsonl_tool.py validate 校验）
+                             外部引擎由转换脚本导出并通过 scripts/jsonl_tool.py validate 校验）
    │
    ▼
-Phase 2: 术语与角色挖掘     att mine --out .\mine（全引擎并发 LLM 挖掘 + Aho-Corasick 反幻觉频次校验）
-                           -> 人工/Agent 审校定稿 terms.json 与 character-cards.json
+Phase 2: 术语与角色挖掘     att mine --out .\mine（并发 LLM 挖掘 + 原文频次校验过滤幻觉词）
+                           -> 审校定稿 terms.json 与 character-cards.json
    │
    ▼
-Phase 3: 内核翻译与自愈     att translate（Structured Outputs + Prompt Caching + 滑窗 + Tier 1–3）
+Phase 3: 批量翻译与自愈     att translate（Structured Outputs + Prompt Caching + 滑窗 + Tier 1–3）
    │
    ▼
 Phase 4: 核查与定点修补     att query（--status rejected / --flag ... --before/--after）-> att patch
    │
    ▼
-Phase 5: 排版写回与验收     att write-back --out <TARGET_DIR> -> Python 无状态字体与运行观察
+Phase 5: 排版写回与验收     att write-back --out <TARGET_DIR> -> 字体替换与运行检查
 ```
 
-## 2. 单一内核 IR（`Scope -> Group -> Unit`）
+## 2. 统一 IR（`Scope -> Group -> Unit`）
 
 所有格式适配器（`rpg_maker` 与 `jsonl`）在提取后均将游戏资产规范化为三层中间表示（IR）：
 
@@ -57,14 +57,14 @@ Project (1)
 | `rpgm_rule` | `rpg_maker` | `rule_index`, `source_type`, `file`, `path`, `decode_json`, `match_span`, `literal_prefix`, `literal_suffix` | 按 `path`（及可选 JSON 解码）写回，保留前后 `literal` |
 | `jsonl` | `jsonl` | `file`, `line`, `group_id`, `unit_id` | 按原行序流式写回 JSONL 并保留扩展字段 |
 
-## 3. 唯一 6 表 SQLite 存储与状态机
+## 3. 6 表 SQLite 存储与状态机
 
-项目数据库默认位于 `.att/att.db`（或通过 `--db <PATH>` 指定），初始化时强制启用：
+项目数据库默认位于 `.att/att.db`（或通过 `--db <PATH>` 指定），初始化时启用：
 
 - `PRAGMA user_version = 2;`
 - `PRAGMA foreign_keys = ON;`
 - `PRAGMA journal_mode = WAL;`
-- 严格仅包含 6 张用户表：`projects`、`scopes`、`groups`、`units`、`resources`、`translation_runs`（不使用 `AUTOINCREMENT`，无任何额外系统表）。
+- 仅包含 6 张用户表：`projects`、`scopes`、`groups`、`units`、`resources`、`translation_runs`（不使用 `AUTOINCREMENT`，无额外辅助表）。
 
 ### 3.1 `units.status` 状态机
 
@@ -92,7 +92,7 @@ Project (1)
 - `[llm.profiles.<ID>]`：
   - 必填：`protocol`（`"chat_completions"` 或 `"responses"`）、`url`（仅含主机端口如 `http://127.0.0.1:8317` 时自动补全 `/v1`，已有路径或完整端点原样保留）。
   - 认证：`api_key_env`（优先环境变量）或 `api_key`。
-  - 可选：`model`（默认模型 ID；中转站共用连接可省略并由 `[translation]`/`[mine].model` 或 CLI `--model` 指定；显式 `--profile <其他档>` 切档时优先使用目标档自带 `model`/`reasoning_effort` 防止串台）、`structured_outputs`（`"strict"` | `"repair_fallback"`，默认 `"strict"`）、`reasoning_effort`（原生思考强度，按协议自动映射：`chat_completions` → 顶层 `reasoning_effort`，`responses` → `reasoning.effort`；显式 `parameters` 优先）、`max_concurrent_requests`（默认 `16`）、`rpm_limit`（默认 `500`）、`max_transport_retries`（默认 `5`）、`request_timeout_ms`（默认 `120000`）、`proxy`（字符串 URL）、`extra_headers`（键值表）、`parameters`（附加 JSON 参数表）。
+  - 可选：`model`（默认模型 ID；共用中转连接时可省略并由 `[translation]`/`[mine].model` 或 CLI `--model` 指定；显式传入 `--profile <其他档>` 切换时优先使用目标配置档自带的 `model`/`reasoning_effort`）、`structured_outputs`（`"strict"` | `"repair_fallback"`，默认 `"strict"`）、`reasoning_effort`（思考强度，按协议自动映射：`chat_completions` → 顶层 `reasoning_effort`，`responses` → `reasoning.effort`；显式 `parameters` 优先）、`max_concurrent_requests`（默认 `16`）、`rpm_limit`（默认 `500`）、`max_transport_retries`（默认 `5`）、`request_timeout_ms`（默认 `120000`）、`proxy`（字符串 URL）、`extra_headers`（键值表）、`parameters`（附加 JSON 参数表）。
 
 ## 5. CLI 命令树、JSON 信封与退出码
 
@@ -139,4 +139,4 @@ Project (1)
 - **`att patch`**：
   - 接收**还原后的最终目标文本**（直接书写 `\V[12]`、`<msg>...</msg>` 或字面量 `⟪`/`⟫`，不可使用临时 `⟪v1⟫` 等短占位符）。
   - 批量模式支持 JSON 数组或 JSONL 每行对象：`{"unit_id": 1042, "translated_text": "...", "expected_source_hash": "<64-hex>", "clear_review_flags": true}`。
-  - 任意一条存在 `unit_id` 缺失、`expected_source_hash` 不匹配或破坏 `"opaque"` 多重集 / `"wrapper"` 良构嵌套时，整批事务立即回滚并返回退出码 `2`。
+  - 任意一条存在 `unit_id` 缺失、`expected_source_hash` 不匹配，或破坏 `"opaque"` 多重集 / `"wrapper"` 成对嵌套时，整批事务立即回滚并返回退出码 `2`。

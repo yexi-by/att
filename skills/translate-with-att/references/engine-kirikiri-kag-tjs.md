@@ -1,6 +1,6 @@
-# Kirikiri / KAG / TJS 显示消费者与补丁加载经验
+# Kirikiri / KAG / TJS 文本提取与补丁经验
 
-适用于 Kirikiri 系游戏通过外部无状态脚本将 KAG 场景（`.ks`）、TJS 脚本（`.tjs`）或自定义文本窗口接入 ATT 2.0 `jsonl` 适配器的任务。
+适用于 Kirikiri 系游戏通过转换脚本将 KAG 场景（`.ks`）、TJS 脚本（`.tjs`）或自定义文本窗口接入 ATT 2.0 `jsonl` 适配器的任务。
 
 ## 1. 来源映射与语法解析
 

@@ -364,17 +364,17 @@ impl LlmClient {
         &self,
         cancel: &CancellationToken,
     ) -> AttResult<Result<LlmCallOutput, LlmSemanticFailure>> {
-        let standard_sys = "You are a health check probe. Reply strictly with valid JSON matching {\"think\":\"ok\",\"items\":[]}.";
+        let standard_sys = "你是连通性探针。请严格返回合法 JSON：{\"think\":\"ok\",\"items\":[]}。";
         let schema = att_translation_batch_schema();
         let schema_json = serde_json::to_string(&schema)?;
-        let prompt_only_sys = format!("{standard_sys}\n\n## Output JSON Schema\n{schema_json}");
+        let prompt_only_sys = format!("{standard_sys}\n\n## 输出 JSON Schema\n{schema_json}");
         let prefix = StaticPromptPrefix {
             standard_prefix: standard_sys.to_string(),
             standard_cache_key: compute_prompt_cache_key(0, standard_sys),
             prompt_only_prefix: prompt_only_sys.clone(),
             prompt_only_cache_key: compute_prompt_cache_key(0, &prompt_only_sys),
         };
-        let user_msg = "Reply with {\"think\":\"ok\",\"items\":[]}.";
+        let user_msg = "请返回 {\"think\":\"ok\",\"items\":[]}。";
         match self
             .send_structured_json::<LlmBatchResponse>(
                 &prefix,

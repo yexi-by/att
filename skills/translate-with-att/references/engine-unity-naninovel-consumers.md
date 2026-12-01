@@ -1,8 +1,8 @@
-# Unity / Naninovel 的显示消费者与漏翻返修
+# Unity / Naninovel 文本来源与漏翻返修
 
-适用于 Unity 游戏（含使用 Naninovel 框架的项目）通过外部无状态脚本接入 ATT 2.0 `jsonl` 适配器的场景。
+适用于 Unity 游戏（含使用 Naninovel 框架的项目）通过转换脚本接入 ATT 2.0 `jsonl` 适配器的场景。
 
-## 1. 定位多源显示消费者
+## 1. 定位多源文本入口
 
 同一 Unity 游戏常混合使用 Naninovel 脚本（`.nani`）、`TextAsset`、`MonoBehaviour` 序列化字段、UI Toolkit `VisualTreeAsset`、TextMeshPro（TMP）、图片纹理和托管程序集（`Assembly-CSharp.dll`）硬编码字符串：
 

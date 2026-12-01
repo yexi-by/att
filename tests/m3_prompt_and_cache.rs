@@ -280,11 +280,11 @@ fn static_prefix_canonical_byte_order_cache_key_and_allowed_terms() {
     // 校验确定的段落顺序：System -> 角色卡（按 id 排序）-> 术语表（按 source 排序）
     let card_hdr = p1
         .standard_prefix
-        .find("## Character Cards (JSON)")
+        .find("## 角色卡（JSON）")
         .expect("cards header");
     let term_hdr = p1
         .standard_prefix
-        .find("## Terminology Glossary (JSON)")
+        .find("## 术语表（JSON）")
         .expect("terms header");
     assert!(card_hdr < term_hdr);
     let alice_pos = p1.standard_prefix.find("\"id\":\"alice\"").unwrap();

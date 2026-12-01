@@ -1,6 +1,6 @@
 # RPG Maker MV / MZ 提取与写回规格
 
-`rpg_maker` 适配器原生支持 RPG Maker MV（`engine_flavor = "mv"`）与 MZ（`engine_flavor = "mz"`），负责在**只读源游戏目录**与 ATT 2.0 单一内核 IR（`Scope -> Group -> Unit`）之间执行确定性提取与隔离写回。
+`rpg_maker` 适配器原生支持 RPG Maker MV（`engine_flavor = "mv"`）与 MZ（`engine_flavor = "mz"`），在**只读源游戏目录**与 ATT 2.0 IR（`Scope -> Group -> Unit`）之间执行确定性提取与隔离写回。
 
 ## 1. 目录探测与引擎差异
 
@@ -63,7 +63,7 @@ uv run python scripts/inspect_rpg_maker.py --game-dir D:\games\my-game --flavor 
 | 指令 `code` | 结构、提取语义与写回行为 |
 |---|---|
 | `101` + 连续 `401*` | **对话块**（`kind = "dialogue"`）：<br>- **MZ**：读取 `101.parameters[4]`；JSON 缺失或 JS falsy 值（`null`、`false`、`0`、`""`）及纯空白字符串视为无说话人；真值非字符串报校验错误；非空字符串建立 `role = "speaker"` Unit。<br>- **MV**：不读取 `101.parameters[4]`，而是当传入 `--dialogue-rules <mv-dialogue.toml>` 时按正则从首条 `401.parameters[0]` 投影 `speaker` 与 `body`。<br>- 连续 `401.parameters[0]` 合并为一个 `role = "body"` Unit（`\n` 分隔原始行）；写回时按 `text_layout` 后的行数组整表重建 `401` 指令（复制母指令 `indent` 与未知字段）。孤立 `401` 报结构错误（退出码 `2`）。 |
-| `102` + 同缩进 `402` + `404` | **选项组**（`kind = "choice"`）：<br>- `102.parameters[0]` 为选项字符串数组，全部空白则跳过整体；只要存在非空项，即为各选项建立 `role = "choice"` Unit（含空白占位槽）。<br>- **严禁修改 `402`**：引擎运行时仅比对 `402.parameters[0]` 的整数选项下标，`402` 其余编辑器冗余字段不要求与 `102` 文案同步。`404` 结束该块。 |
+| `102` + 同缩进 `402` + `404` | **选项组**（`kind = "choice"`）：<br>- `102.parameters[0]` 为选项字符串数组，全部空白则跳过整体；只要存在非空项，即为各选项建立 `role = "choice"` Unit（含空白占位槽）。<br>- **不修改 `402`**：引擎运行时仅比对 `402.parameters[0]` 的整数选项下标，`402` 其余编辑器冗余字段不要求与 `102` 文案同步。`404` 结束该块。 |
 | `105` + 连续 `405*` | **滚动文本块**（`kind = "scrolling"`、`role = "body"`）：每条 `405.parameters[0]` 为一行正文；写回时整表重建 `405` 行。孤立 `405` 报结构错误（退出码 `2`）。 |
 | `320` / `324` / `325` | 分别提取 `parameters[1]` 作为角色新 `name` / `nickname` / `profile`（`role` 对应 `name` / `nickname` / `profile`）。 |
 
@@ -73,7 +73,7 @@ uv run python scripts/inspect_rpg_maker.py --game-dir D:\games\my-game --flavor 
 att extract [--rules extract-rules.toml] [--dialogue-rules mv-dialogue.toml] [--placeholders placeholders.toml] [--reset-changed-patched] --json
 ```
 
-- **单轨扩展与冲突防护**：内置提取与 `extract-rules.toml`（`file` / `plugin` / `code`+`parameter`）在同一提取事务内联合运行，结果统一拉平为 `Scope -> Group -> Unit`。若内置路径与自定义规则命中同一物理 JSON 值或其祖先/后代路径，立即拒绝并退出码 `2`。
+- **内置提取与规则冲突检查**：内置提取与 `extract-rules.toml`（`file` / `plugin` / `code`+`parameter`）在同一提取事务内联合运行，结果统一归入 `Scope -> Group -> Unit`。若内置路径与自定义规则命中同一 JSON 值或其祖先/后代路径，直接拒绝并返回退出码 `2`。
 - **事务原子性与参数复用**：`--rules`、`--placeholders` 解析校验通过后原子写入数据库 `resources` 表（`--dialogue-rules` 写入 `projects.adapter_config_json`）；后续省略参数时自动复用已保存快照。
 - **幂等重提取与 `patched` 保护**：
   - `source_hash` 未变：保留已有 `translated_text`、`status`、`review_flags_json` 与 `error_json`，并使用两阶段正偏移（`+1_000_000_000`）安全更新序号。

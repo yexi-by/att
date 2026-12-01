@@ -73,23 +73,23 @@ pattern = '\A【(?<speaker>[^】]+)】\z'
 
 自定义占位符规则的公共字段契约见[翻译与排版内核](../../docs/translation-kernel.md#22-placeholderstoml-v2-契约)，示例见 [`examples/placeholders.toml`](examples/placeholders.toml)。
 
-### 4.1 RPG Maker 内置控制符与消费者矩阵
+### 4.1 RPG Maker 内置控制符与解析模式
 
-对于 RPG Maker 标准字段及命中标准事件参数的提取项，内核自动按引擎（`mv` / `mz`）与字段消费者类型保护以下内建控制符：
+对于 RPG Maker 标准字段及命中标准事件参数的提取项，内核自动按引擎（`mv` / `mz`）与字段解析模式保护以下内建控制符：
 
-| 语法族 | MV | MZ | 消费者条件与说明 |
+| 语法族 | MV | MZ | 适用模式与说明 |
 |---|:---:|:---:|---|
 | `%[0-9]+` | 有 | 有 | `String.prototype.format` 参数槽（按对应字段的 `format_arity` 校验合法下标，允许译文调整参数顺序） |
-| `\\`、`\V[n]`、`\N[n]`、`\P[n]`、`\G`、`\C[n]`、`\I[n]`、`\{`、`\}` | 有 | 有 | 扩展文字消费者（`extended_text` / `message_text`） |
+| `\\`、`\V[n]`、`\N[n]`、`\P[n]`、`\G`、`\C[n]`、`\I[n]`、`\{`、`\}` | 有 | 有 | 扩展文字模式（`extended_text` / `message_text`） |
 | `\PX[n]`、`\PY[n]`、`\FS[n]` | 无 | 有 | MZ 专用扩展文字控制符 |
 | `\$`、`\.`、`\|`、`\!`、`\>`、`\<`、`\^`、`\f`（`U+000C`） | 有 | 有 | `message_text` 对话框控制符 |
 
 - **反斜杠与 ESC（`U+001B`）成对转义**：按从左到右扫描，每对 `\\` / `\`+`\x1b` / `\x1b`+`\` / `\x1b\x1b` 保护为字面引导符，剩余单个引导符解析后续控制命令。
 - **内联姓名控制码**：`\N<...>`、`\N1<...>`、`\NC<...>` 属于特定对话插件语法而非引擎通用内置；若通过 MV `--dialogue-rules` 投影则作为 `speaker` 独立提取，若保留在正文中则通过 `placeholders.toml` 的 `(?<text>...)` 规则保护外壳（如 `pattern = '\\N<(?<text>[^>]*)>'` -> `⟪w1⟫...⟪/w1⟫`）。
 
-### 4.2 标准数据库消费者Profile 与 `format_arity` 参数位数表
+### 4.2 标准数据库解析模式与 `format_arity` 参数位数表
 
-| 来源 | MV 消费者与 `format_arity` | MZ 消费者与 `format_arity` |
+| 来源 | MV 解析模式与 `format_arity` | MZ 解析模式与 `format_arity` |
 |---|---|---|
 | `Actors/Enemies/Skills/Items/Weapons/Armors.json` 的 `name` | `message_text` | `message_text` |
 | `Actors.profile`、`Skills/Items/Weapons/Armors.description` | `extended_text` | `extended_text` |

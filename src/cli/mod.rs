@@ -29,11 +29,7 @@ pub const KNOWN_COMMANDS: [&str; 8] = [
 ];
 
 #[derive(Debug, Parser)]
-#[command(
-    name = "att",
-    version,
-    about = "ATT 2.0：单 IR 游戏本地化引擎与批处理状态机"
-)]
+#[command(name = "att", version, about = "ATT 2.0 游戏本地化命令行工具")]
 pub struct Cli {
     /// 项目 SQLite 数据库路径
     #[arg(long, global = true, default_value = ".att/att.db")]

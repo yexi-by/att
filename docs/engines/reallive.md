@@ -1,6 +1,6 @@
-# RealLive 客观技术参考
+# RealLive 技术参考
 
-适用于 `Seen.txt`、SEEN 脚本与 `Gameexe.ini` 形式的 RealLive 游戏通过外部无状态脚本转换为 ATT 2.0 [`jsonl`](../jsonl.md) 的场景。
+适用于 `Seen.txt`、SEEN 脚本与 `Gameexe.ini` 形式的 RealLive 游戏通过转换脚本导出为 ATT 2.0 [`jsonl`](../jsonl.md) 的场景。
 
 ## 1. 姓名控制与 `#NAMAE` 配置
 

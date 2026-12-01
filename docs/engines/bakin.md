@@ -1,11 +1,11 @@
-# RPG Developer Bakin 客观技术参考
+# RPG Developer Bakin 技术参考
 
-适用于 RPG Developer Bakin 项目通过外部无状态脚本转换为 ATT 2.0 [`jsonl`](../jsonl.md) 并执行原生资源写回的场景。
+适用于 RPG Developer Bakin 项目通过转换脚本导出为 ATT 2.0 [`jsonl`](../jsonl.md) 并执行原生资源写回的场景。
 
 ## 1. 容器解析与无损往返
 
 - **先验证无修改往返**：针对 `data.rbpack`、`BKNPAK` 容器或 `.rbr` 目录记录，先在未修改材料上验证 parser/writer 往返一致，再进入批量翻译。
-- **按显示调用筛选字段**：扫描底层 `ReadString` 会同时命中资源路径、内部键和编辑器描述。需按实际显示消费者筛选对白、选项、数据库说明、布局菜单、地点名、系统词汇与标题。
+- **按显示调用筛选字段**：扫描底层 `ReadString` 会同时命中资源路径、内部键和编辑器描述。需按实际画面读取方筛选对白、选项、数据库说明、布局菜单、地点名、系统词汇与标题。
 - **关联初始化后再保存**：原生对象的读取与树关联可能是分离的两步。例如 `commonEventListInfo.load` 暂存子文件夹，需调用 `initialize(catalog)` / `initCommonEventListInfo(catalog)` 恢复目录树关联后再 `save`，否则直接 `load → save` 会丢失子文件夹数据（参见 [CommonEventListInfo](https://rpgbakin.com/csreference/doc/en/class_yukar_1_1_common_1_1_rom_1_1_game_settings_1_1_common_event_list_info.html)）。局部转换脚本无法完整重建关联时，保留对应子块的原始字节。
 - **保留未消费字节与资源表结构**：`Map` 等记录若在 reader 返回后仍有尾部字节，或存在非目标子块，写回时原样保留。重建容器时核对资源表的名称、顺序、长度、偏移和压缩标志。
 

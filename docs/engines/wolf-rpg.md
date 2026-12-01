@@ -1,6 +1,6 @@
-# WOLF RPG Editor 客观技术参考
+# WOLF RPG Editor 技术参考
 
-适用于 WOLF RPG Editor 游戏通过外部无状态脚本将数据库（`DataBase` / `CDataBase` / `SysDataBase`）、公共事件（`CommonEvent.dat`）与地图事件（`.mps`）转换为 ATT 2.0 [`jsonl`](../jsonl.md)，以及排查 NPC 分支漏翻、姓名残留或数据库查找报错的场景。
+适用于 WOLF RPG Editor 游戏通过转换脚本将数据库（`DataBase` / `CDataBase` / `SysDataBase`）、公共事件（`CommonEvent.dat`）与地图事件（`.mps`）导出为 ATT 2.0 [`jsonl`](../jsonl.md)，以及排查 NPC 分支漏翻、姓名残留或数据库查找报错的场景。
 
 ## 1. 条件对话字段与单元格内嵌脚本
 

@@ -36,7 +36,7 @@ impl BlockValidationFailure {
     pub fn format_diagnostic(&self) -> String {
         match self {
             Self::LlmSemantic(f) => format!(
-                "Previous output failed with `{}`: {}. Output strictly valid JSON matching {{\"think\": str, \"items\": [{{\"unit_id\": int, \"translation\": str}}]}}.",
+                "上次输出解析失败（`{}`: {}）。请严格输出合法 JSON：{{\"think\": \"<str>\", \"items\": [{{\"unit_id\": <int>, \"translation\": \"<str>\"}}]}}。",
                 f.error_code, f.message
             ),
             Self::UnitIdMismatch {
@@ -47,30 +47,28 @@ impl BlockValidationFailure {
             } => {
                 let mut parts = Vec::new();
                 if !missing_ids.is_empty() {
-                    parts.push(format!("missing required unit_id(s): {missing_ids:?}"));
+                    parts.push(format!("缺少目标 unit_id: {missing_ids:?}"));
                 }
                 if !extra_ids.is_empty() {
                     parts.push(format!(
-                        "unexpected unit_id(s) not in target_groups (do not translate context units): {extra_ids:?}"
+                        "包含非目标 unit_id（只读上下文不可输出译文）: {extra_ids:?}"
                     ));
                 }
                 if !duplicate_ids.is_empty() {
-                    parts.push(format!("duplicate unit_id(s) in items: {duplicate_ids:?}"));
+                    parts.push(format!("重复出现 unit_id: {duplicate_ids:?}"));
                 }
                 format!(
-                    "Previous items coverage error: {}. Return each target unit_id exactly once.",
-                    parts.join("; ")
+                    "上次输出的 items 条目覆盖有误：{}。请对每个目标 unit_id 各输出一次译文。",
+                    parts.join("；")
                 )
             }
             Self::PlaceholderFailure { failures, .. } => {
-                let mut lines = vec![
-                    "Previous translation violated protected placeholder constraints:".to_string(),
-                ];
+                let mut lines = vec!["上次译文的占位符或包装标签校验未通过：".to_string()];
                 for (uid, mm) in failures {
                     lines.push(format!("- unit_id {uid}: {}", mm.message));
                 }
                 lines.push(
-                    "Preserve all opaque ⟪...⟫ tokens with exact counts and keep ⟪wN⟫...⟪/wN⟫ pairs strictly well-nested."
+                    "请等量保留所有不透明 ⟪...⟫ 占位符，并确保 ⟪wN⟫...⟪/wN⟫ 成对闭合、正确嵌套。"
                         .to_string(),
                 );
                 lines.join("\n")

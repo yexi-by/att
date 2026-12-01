@@ -1,4 +1,4 @@
-"""ATT 2.0 JSONL 文件的无状态校验器与脚手架生成器。"""
+"""校验 ATT 2.0 输入或输出 JSONL 文件并生成示例脚手架。"""
 
 from __future__ import annotations
 
@@ -294,7 +294,7 @@ def validate_jsonl_text(
     input_label: str,
     mode: ValidationMode = "input",
 ) -> ValidationReport:
-    """按 ATT 2.0 规范 §4.3 与 IR 约束校验原始 JSONL 文本。"""
+    """按 ATT 2.0 JSONL 契约与 IR 约束校验原始 JSONL 文本。"""
 
     issues: list[ValidationIssue] = []
     if text.startswith("\ufeff"):
@@ -555,7 +555,7 @@ def validate_jsonl_file(path: Path, *, mode: ValidationMode = "input") -> Valida
 
 
 def build_scaffold_records(*, scope: str, kind: str) -> list[JsonDict]:
-    """为指定 kind 生成符合规范 §4.3 的输入 JSONL group 对象列表。"""
+    """为指定 kind 生成符合 ATT 2.0 契约的输入 JSONL group 对象列表。"""
 
     if not scope.strip():
         raise CliError(
@@ -744,13 +744,13 @@ def _detect_command_from_argv(argv: Sequence[str]) -> str:
 def _build_parser() -> _JsonAwareArgumentParser:
     parser = _JsonAwareArgumentParser(
         prog="jsonl_tool.py",
-        description="无状态 ATT 2.0 JSONL 协议校验器与脚手架生成器。",
+        description="ATT 2.0 JSONL 契约校验与脚手架生成脚本。",
     )
     subparsers = parser.add_subparsers(dest="command", required=True, parser_class=_JsonAwareArgumentParser)
 
     validate_parser = subparsers.add_parser(
         "validate",
-        help="按 ATT 2.0 规范 §4.3 校验 JSONL 文件",
+        help="校验 ATT 2.0 输入或输出 JSONL 文件",
     )
     validate_parser.add_argument("--input", required=True, help="待校验的 JSONL 文件路径")
     validate_parser.add_argument(

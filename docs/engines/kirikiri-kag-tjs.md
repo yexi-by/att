@@ -1,6 +1,6 @@
-# Kirikiri / KAG / TJS 客观技术参考
+# Kirikiri / KAG / TJS 技术参考
 
-适用于 Kirikiri 系游戏通过外部无状态脚本将 KAG 场景（`.ks`）、TJS 脚本（`.tjs`）或自定义文本窗口转换为 ATT 2.0 [`jsonl`](../jsonl.md) 的场景。
+适用于 Kirikiri 系游戏通过转换脚本将 KAG 场景（`.ks`）、TJS 脚本（`.tjs`）或自定义文本窗口导出为 ATT 2.0 [`jsonl`](../jsonl.md) 的场景。
 
 ## 1. 来源映射与语法解析
 

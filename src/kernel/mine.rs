@@ -610,7 +610,7 @@ fn build_mine_static_prefix(
         .replace("{{source_language}}", source_lang)
         .replace("{{target_language}}", target_lang);
     let schema_json = serde_json::to_string(&att_mine_batch_schema())?;
-    let prompt_only_prefix = format!("{standard_prefix}\n\n## Output JSON Schema\n{schema_json}");
+    let prompt_only_prefix = format!("{standard_prefix}\n\n## 输出 JSON Schema\n{schema_json}");
     Ok(StaticPromptPrefix {
         standard_cache_key: compute_prompt_cache_key(project_id, &standard_prefix),
         standard_prefix,
@@ -652,14 +652,17 @@ fn build_mine_user_message(
         "scope_title": scope_title,
         "groups": payload_groups,
     });
-    let body = serde_json::to_string(&payload)?;
-    if let Some(diag) = diagnostic {
-        Ok(format!(
-            "上一次返回未通过结构化校验，请严格按 JSON Schema 重新输出完整结果。\n错误详情：{diag}\n\n{body}"
-        ))
-    } else {
-        Ok(body)
+    let mut body = serde_json::to_string(&payload)?;
+    if let Some(diag) = diagnostic
+        && !diag.trim().is_empty()
+    {
+        body.push_str("\n\n## 诊断反馈（请修正）\n");
+        body.push_str(&format!(
+            "上次输出未通过结构化校验（{}）。请按 JSON Schema 重新输出完整结果。",
+            diag.trim()
+        ));
     }
+    Ok(body)
 }
 
 async fn spawn_mine_chunk(

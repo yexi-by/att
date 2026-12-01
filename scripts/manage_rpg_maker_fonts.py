@@ -1,4 +1,4 @@
-"""RPG Maker MV/MZ 无状态字体检查、替换与防漂移还原工具。"""
+"""RPG Maker MV/MZ 字体检查、替换与备份还原脚本。"""
 
 from __future__ import annotations
 

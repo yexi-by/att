@@ -1,4 +1,4 @@
 interface:
-  display_name: "ATT 2.0 游戏本地化"
-  short_description: "使用 ATT 2.0 完成 5 阶段游戏提取、翻译、修补、排版写回与字体运行验收"
-  default_prompt: "使用 $translate-with-att，按 init/extract -> mine -> translate -> query/patch -> write-back/字体与运行验收 5 阶段闭环完成游戏本地化，保持原版只读并输出隔离译本与实机检查清单。"
+  display_name: "ATT 2.0 游戏汉化"
+  short_description: "使用 ATT 2.0 完成提取、术语角色挖掘、翻译、核查修补、写回与运行验收"
+  default_prompt: "使用 $translate-with-att，按 init/extract -> mine -> translate -> query/patch -> write-back 与字体/启动验收 5 阶段流程完成游戏汉化，保持原版只读并交付隔离汉化副本。"

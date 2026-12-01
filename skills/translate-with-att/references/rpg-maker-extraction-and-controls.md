@@ -1,6 +1,6 @@
 # RPG Maker MV / MZ 提取边界与控制符参考
 
-本参考汇总 RPG Maker MV / MZ 的客观目录结构、14 个标准数据库、`MapNNN.json`、事件指令矩阵及内置控制符参数规范。
+本参考汇总 RPG Maker MV / MZ 的目录结构、14 个标准数据库、`MapNNN.json`、事件指令及内置控制符规范。
 
 ## 1. 目录探测与引擎特征
 
@@ -35,7 +35,7 @@
 | 指令 `code` | 结构与处理 |
 |---|---|
 | `101` + 连续 `401*` | 对话块（`kind = "dialogue"`）。MZ 读取 `101.parameters[4]`（JS falsy `null`/`false`/`0`/`""`/纯空白视为无 Speaker；真值非字符串报错）；MV 不读取 `parameters[4]`，而是通过 `mv-dialogue.toml` 从首条 `401` 正则投影 `speaker`。`401` 合并为 `body`，写回时整表重建 `401` 行（复制母指令 `indent` 与未知字段）。孤立 `401` 返回校验错误。 |
-| `102` + 同缩进 `402` + `404` | 选项组（`kind = "choice"`）。仅提取与写回 `102.parameters[0]` 非全空选项数组；**严禁**修改 `402`（引擎比对 `402.parameters[0]` 整数索引）。 |
+| `102` + 同缩进 `402` + `404` | 选项组（`kind = "choice"`）。仅提取与写回 `102.parameters[0]` 非全空选项数组；不修改 `402`（引擎运行时仅比对 `402.parameters[0]` 整数索引）。 |
 | `105` + 连续 `405*` | 滚动文本块（`kind = "scrolling"`、`role = "body"`）；写回重建 `405` 行。孤立 `405` 报错。 |
 | `320` / `324` / `325` | 分别提取 `parameters[1]` 作为角色 `name` / `nickname` / `profile`。 |
 
@@ -43,7 +43,7 @@
 
 ### 4.1 引擎内置控制符
 
-| 语法族 | MV | MZ | 消费者Profile |
+| 语法族 | MV | MZ | 解析模式 |
 |---|:---:|:---:|---|
 | `%[0-9]+` | 有 | 有 | `String.prototype.format`（依据字段 `format_arity` 校验参数下标范围） |
 | `\\`、`\V[n]`、`\N[n]`、`\P[n]`、`\G`、`\C[n]`、`\I[n]`、`\{`、`\}` | 有 | 有 | `extended_text` / `message_text` |
@@ -53,7 +53,7 @@
 - 反斜杠与 `U+001B` 按从左到右成对转义为字面引导符，剩余单个引导符触发控制符解析。
 - `\N<...>`、`\N1<...>` 等内联姓名框属插件语法，使用 `mv-dialogue.toml` 投影或 `placeholders.toml` 含 `(?<text>...)` 规则包装保护。
 
-### 4.2 标准字段消费者与格式参数位数
+### 4.2 标准字段解析模式与格式参数位数
 
 - **`Skills.json` `message1`/`message2`**：`extended_text`，MV `format_arity = 1`，MZ `format_arity = 2`。
 - **`States.json` `message1`..`4`**：`message1`/`message4` 为 `message_text`，`message2`/`message3` 为 `extended_text`；MV 无 `format_arity`，MZ `format_arity = 1`。

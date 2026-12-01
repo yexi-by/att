@@ -28,8 +28,8 @@ ATT 2.0 所有翻译请求统一采用结构化 JSON 响应契约：
 
 - **不透明段（`opaque`）**：记录 `{"kind": "opaque", "token": "⟪v1⟫", "original": "\\V[12]", "start_byte": 4, "end_byte": 10}`；源文残余裸 `⟪`/`⟫` 自动编译为 `⟪lbr⟫`/`⟪rbr⟫`，确保 `masked_source` 不含未转义的 `⟪`/`⟫`。
 - **包装标签（`wrapper`）**：规则含 `(?<text>...)` 时，捕获前字节为 `open_original`，捕获后字节为 `close_original`，内部文本正常翻译（内部仍可提取内置占位符），渲染为 `⟪w1⟫<text>⟪/w1⟫`。
-- **LLM 返回校验**：全部不透明占位符 token 多重集必须与 `masked_source` 严格相等（允许因语序调整调换顺序），每个 Wrapper 的 `⟪wN⟫` 与 `⟪/wN⟫` 各出现 1 次且栈嵌套良构，禁止伪造 `⟪...⟫` 或孤立 `⟪`/`⟫`。
-- **`att patch` 校验**：人工补丁直接提交还原文本（无 `⟪...⟫`），内核按 `protected_spans_json` 检查所有 `opaque` 原文多重集与 `wrapper` 原壳良构配对。
+- **LLM 返回校验**：全部不透明占位符 token 多重集必须与 `masked_source` 相等（允许因语序调整调换顺序），每个 Wrapper 的 `⟪wN⟫` 与 `⟪/wN⟫` 各出现 1 次且成对闭合、正确嵌套，不得伪造 `⟪...⟫` 或孤立 `⟪`/`⟫`。
+- **`att patch` 校验**：补丁直接提交还原文本（无 `⟪...⟫`），内核按 `protected_spans_json` 检查所有 `opaque` 原文多重集与 `wrapper` 原壳成对嵌套。
 
 ### 2.2 `placeholders.toml` v2 契约
 
@@ -49,14 +49,14 @@ ATT 2.0 所有翻译请求统一采用结构化 JSON 响应契约：
 
 ## 3. TaskBlock 装箱、滑窗与 Prompt Caching
 
-1. **TaskBlock 装箱**：按 `(scope_ordinal, group_ordinal, unit_ordinal)` 读取同一 Scope 内含 `pending` Unit 的完整 Group，累加 `masked_source` 字符数直至 `target_task_user_message_characters`（默认 `16000`）。完整 Group 不可拆散，严禁跨 Scope 装箱；组内已为 `translated`/`patched`/`skipped` 的兄弟 Unit 作为无 `unit_id` 只读上下文发送。
-2. **跨块滑动上文**：同 Scope 内后续块携带前一块末尾 `sliding_window_groups`（默认 `3` 个）完整 Group 到 `previous_context`（无 `unit_id`）；切换 Scope 时立即归零。
-3. **全引擎语义挖掘（`att mine`）与角色卡/术语表（`version: 1`）**：
-   - `att mine` 面向已提取入库的所有引擎（`rpg_maker` 与 `jsonl`），在同 Scope 内按 `mine.target_chunk_characters`（默认 `24000`）装箱完整 Group，并发调用 LLM（使用 [`prompts/mine.md`](../prompts/mine.md) 与结构化输出 Schema `att_mine_batch`，支持 Tier 1 诊断重试与 Tier 2 二分拆块），在 SQLite `resources(resource_kind = 'mine_state')` 持久化分块断点缓存；汇总阶段用 Aho-Corasick 自动机对全库原文执行精确重叠子串计数以剔除模型幻觉，并按角色 ID / 重叠别名跨块归并角色画像，输出 `terms.candidates.json` 与 `characters.candidates.json` 供审校定稿。
+1. **TaskBlock 装箱**：按 `(scope_ordinal, group_ordinal, unit_ordinal)` 读取同一 Scope 内含 `pending` Unit 的完整 Group，累加 `masked_source` 字符数直至 `target_task_user_message_characters`（默认 `16000`）。完整 Group 不拆散、不跨 Scope 装箱；组内已为 `translated`/`patched`/`skipped` 的兄弟 Unit 作为无 `unit_id` 只读上下文发送。
+2. **跨块滑动上文**：同 Scope 内后续块携带前一块末尾 `sliding_window_groups`（默认 `3` 个）完整 Group 到 `previous_context`（无 `unit_id`）；切换 Scope 时归零。
+3. **术语与角色挖掘（`att mine`）及词表格式（`version: 1`）**：
+   - `att mine` 适用于已入库的 `rpg_maker` 与 `jsonl` 项目：在同 Scope 内按 `mine.target_chunk_characters`（默认 `24000`）装箱完整 Group 并发调用 LLM（使用 [`prompts/mine.md`](../prompts/mine.md) 与 Schema `att_mine_batch`，支持 Tier 1 诊断重试与 Tier 2 二分拆块），在 `resources(resource_kind = 'mine_state')` 保存分块断点；汇总时用 Aho-Corasick 在全库原文中统计精确重叠频次以剔除幻觉词，并按角色 ID 或重叠别名归并角色信息，输出 `terms.candidates.json` 与 `characters.candidates.json` 供审校定稿。
    - `character-cards.json`：`{"version": 1, "characters": [{"id", "source_names", "zh_name", ...}]}`（可选 `gender`、`first_person`、`speech_style`、`personality`、`relationships`、`nsfw_register_notes`）。
    - `terms.json`：`{"version": 1, "terms": [{"source", "target", "note"}]}`。
    - 示例见 [`terms.json`](rpg-maker/examples/terms.json) 与 [`character-cards.json`](rpg-maker/examples/character-cards.json)。
-4. **Prompt Caching 确定性静态前缀**：按固定顺序序列化 `System Prompt` → 按 `id` 升序的 `Character Cards JSON` → 按 `source` 升序的 `Terms JSON`；支持时传入 `prompt_cache_key = SHA256(project_id + static_prefix_bytes)`。
+4. **Prompt Caching 确定性静态前缀**：按固定顺序拼接系统提示词、按 `id` 升序的角色卡 JSON 与按 `source` 升序的术语表 JSON，并生成稳定的 `prompt_cache_key`。
 
 ## 4. 传输层重试与 Tier 1–3 语义自愈
 
@@ -90,7 +90,7 @@ ATT 2.0 所有翻译请求统一采用结构化 JSON 响应契约：
 
 ### 6.1 `layout-rules.toml` v2 契约
 
-严格 UTF-8 TOML，拒绝未知键与空文件；必须声明 `version = 2` 与 `rule` 数组（`rule = []` 清空）。正选择器组内 OR、跨字段 AND，再减去 `exclude_kinds` / `exclude_unit_ids`；每条非空规则必须至少命中 1 个 Unit，严禁多条规则重叠命中同一 Unit，且严禁命中 `role = 'speaker'` / `'choice'` 或 `rpgm_rule` 嵌套局部槽（否则返回退出码 `2`）：
+严格 UTF-8 TOML，拒绝未知键与空文件；必须声明 `version = 2` 与 `rule` 数组（`rule = []` 清空）。正选择器组内 OR、跨字段 AND，再减去 `exclude_kinds` / `exclude_unit_ids`；每条非空规则须至少命中 1 个 Unit，不可多条规则重叠命中同一 Unit，且不可命中 `role = 'speaker'` / `'choice'` 或 `rpgm_rule` 嵌套局部槽（违规返回退出码 `2`）：
 
 | 层级与字段 | 类型与必填性 | 说明 |
 |---|---|---|

@@ -489,14 +489,14 @@ pub fn build_static_prefix_string(
     out.push_str(thinking_norm.trim_end());
     out.push_str("\n\n");
     out.push_str(example_norm.trim_end());
-    out.push_str("\n\n## Character Cards (JSON)\n");
+    out.push_str("\n\n## 角色卡（JSON）\n");
     out.push_str(&cards_json);
-    out.push_str("\n\n## Terminology Glossary (JSON)\n");
+    out.push_str("\n\n## 术语表（JSON）\n");
     out.push_str(&terms_json);
 
     if include_fallback_schema_hint {
         let schema_json = serde_json::to_string(&att_translation_batch_schema())?;
-        out.push_str("\n\n## Output JSON Schema\n");
+        out.push_str("\n\n## 输出 JSON Schema\n");
         out.push_str(&schema_json);
     }
 
@@ -610,7 +610,7 @@ pub fn build_user_message(block: &TaskBlock, diagnostic: Option<&str>) -> AttRes
     if let Some(diag) = diagnostic
         && !diag.trim().is_empty()
     {
-        msg.push_str("\n\n## Diagnostic Feedback (Fix Required)\n");
+        msg.push_str("\n\n## 诊断反馈（请修正）\n");
         msg.push_str(diag.trim());
     }
     Ok(msg)

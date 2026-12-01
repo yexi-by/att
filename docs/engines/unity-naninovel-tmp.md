@@ -1,8 +1,8 @@
-# Unity / Naninovel / TextMeshPro 客观技术参考
+# Unity / Naninovel / TextMeshPro 技术参考
 
-适用于 Unity 游戏（含 Naninovel 框架与 TextMeshPro 字体渲染）通过外部无状态脚本接入 ATT 2.0 [`jsonl`](../jsonl.md) 的场景。
+适用于 Unity 游戏（含 Naninovel 框架与 TextMeshPro 字体渲染）通过转换脚本接入 ATT 2.0 [`jsonl`](../jsonl.md) 的场景。
 
-## 1. 定位多源显示消费者
+## 1. 定位多源文本入口
 
 同一 Unity 游戏常混合使用 Naninovel 脚本（`.nani`）、`TextAsset`、`MonoBehaviour` 序列化字段、UI Toolkit `VisualTreeAsset`、TextMeshPro（TMP）、图片纹理和托管程序集（`Assembly-CSharp.dll`）硬编码字符串：
 

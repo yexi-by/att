@@ -1,6 +1,6 @@
 # WOLF 条件对话、内部键与原生写回
 
-适用于 WOLF RPG Editor 游戏通过外部无状态脚本将数据库（`DataBase` / `CDataBase` / `SysDataBase`）、公共事件（`CommonEvent.dat`）与地图事件（`.mps`）接入 ATT 2.0 `jsonl` 适配器，以及排查 NPC 分支漏翻、姓名残留或数据库查找报错的场景。
+适用于 WOLF RPG Editor 游戏通过转换脚本将数据库（`DataBase` / `CDataBase` / `SysDataBase`）、公共事件（`CommonEvent.dat`）与地图事件（`.mps`）接入 ATT 2.0 `jsonl` 适配器，以及排查 NPC 分支漏翻、姓名残留或数据库查找报错的场景。
 
 ## 1. 条件对话字段与单元格内嵌脚本
 

@@ -238,10 +238,10 @@ async fn repair_fallback_repairs_fenced_malformed_json_and_downgrades_400_json_o
                 delay: Duration::ZERO,
             }
         } else {
-            // 降级后的请求省略 response_format，并在 system prompt 中追加 Output JSON Schema
+            // 降级后的请求省略 response_format，并在 system prompt 中追加输出 JSON Schema
             assert!(req.body_json.get("response_format").is_none());
             let sys = req.body_json["messages"][0]["content"].as_str().unwrap();
-            assert!(sys.contains("## Output JSON Schema"));
+            assert!(sys.contains("## 输出 JSON Schema"));
             // 返回带 Markdown 代码块围栏、尾逗号与单引号的畸形 JSON
             MockAction::chat_ok(
                 "```json\n{'think': 'repaired', 'items': [{'unit_id': 1, 'translation': '早安'}, {'unit_id': 2, 'translation': '晚安'},],}\n```",
@@ -545,7 +545,7 @@ async fn concurrent_repair_fallback_400_json_object_downgrades_cleanly() {
         );
         let sys = req.body_json["messages"][0]["content"].as_str().unwrap();
         assert!(
-            sys.contains("## Output JSON Schema"),
+            sys.contains("## 输出 JSON Schema"),
             "downgraded PromptOnly request must include schema hint"
         );
 
@@ -752,7 +752,7 @@ async fn repair_fallback_heals_literal_newline_and_rejects_empty_assistant_conte
     // 第二部分：空的 assistant `content: ""` 隔离为 Tier 3 `rejected`，且 CLI 退出码为 `0`
     let empty_server = MockLlmServer::start_with_handler(Arc::new(|req| {
         let user_msg = req.body_json["messages"][1]["content"].as_str().unwrap();
-        let json_part = user_msg.split("\n\n## Diagnostic Feedback").next().unwrap();
+        let json_part = user_msg.split("\n\n## 诊断反馈").next().unwrap();
         let payload: Value = serde_json::from_str(json_part).unwrap();
         let target_ids: Vec<i64> = payload["target_groups"][0]["units"]
             .as_array()

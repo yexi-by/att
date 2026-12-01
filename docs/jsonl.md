@@ -1,6 +1,6 @@
-# ATT 2.0 `jsonl` 薄适配器契约
+# ATT 2.0 `jsonl` 适配器契约
 
-除 RPG Maker MV / MZ 外的所有引擎（VX Ace、Ren'Py、Kirikiri、Bakin、WOLF、TyranoScript、Unity、RealLive、Escude 等）均由外部无状态转换脚本转换为本契约定义的 2.0 JSONL 输入，经 `att` 内核翻译与排版后，通过同一 JSONL 输出契约交由外部脚本回填封包。
+除 RPG Maker MV / MZ 外的其他引擎（VX Ace、Ren'Py、Kirikiri、Bakin、WOLF、TyranoScript、Unity、RealLive、Escude 等）通过外部转换脚本生成本契约定义的 2.0 JSONL 输入，经 `att` 翻译与排版后，按同一输出契约由外部脚本回填封包。
 
 ## 1. 输入 JSONL Schema（每行一个 Group）
 
@@ -46,7 +46,7 @@
   - `status`（`string`）：最终 Unit 状态（`pending` / `translated` / `patched` / `rejected` / `skipped`）。
   - `review_flags`（`array[string]`）：非阻断审校标记数组（如 `[]` 或 `["source_residual"]`）。
 
-## 3. 完整接入流程与无状态校验工具
+## 3. 接入流程与校验脚本
 
 1. **生成与校验输入 JSONL**：
    ```powershell

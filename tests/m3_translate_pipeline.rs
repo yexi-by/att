@@ -514,7 +514,7 @@ async fn tier1_to_tier2_to_tier3_rejected_and_fail_on_rejected_and_retry_rejecte
 
         // 解析负载 JSON（剥离可选的 Diagnostic Feedback 段落）
         let json_part = user_msg
-            .split("\n\n## Diagnostic Feedback")
+            .split("\n\n## 诊断反馈")
             .next()
             .unwrap();
         let payload: Value = serde_json::from_str(json_part).unwrap();
@@ -528,7 +528,7 @@ async fn tier1_to_tier2_to_tier3_rejected_and_fail_on_rejected_and_retry_rejecte
             }
         }
 
-        if user_msg.contains("## Diagnostic Feedback") {
+        if user_msg.contains("## 诊断反馈") {
             // Tier 1 诊断重试：仍破坏 unit 2 的占位符以触发 Tier 2
             return MockAction::chat_ok(
                 r#"{"think":"tier1","items":[{"unit_id":1,"translation":"好天气"},{"unit_id":2,"translation":"HP恢复"},{"unit_id":3,"translation":"谢谢"}]}"#,
@@ -911,7 +911,7 @@ model = "mock-gpt"
 
 fn extract_target_ids_from_chat_req(req: &mock_llm::RecordedRequest) -> Vec<i64> {
     let user_msg = req.body_json["messages"][1]["content"].as_str().unwrap();
-    let json_part = user_msg.split("\n\n## Diagnostic Feedback").next().unwrap();
+    let json_part = user_msg.split("\n\n## 诊断反馈").next().unwrap();
     let payload: Value = serde_json::from_str(json_part).unwrap();
     let mut ids = Vec::new();
     for g in payload["target_groups"].as_array().unwrap() {
@@ -1344,7 +1344,7 @@ async fn single_group_multi_unit_tier2_isolation_propagates_sibling_context() {
     let server = MockLlmServer::start_with_handler(Arc::new(move |req| {
         let user_msg = req.body_json["messages"][1]["content"].as_str().unwrap();
         let json_part = user_msg
-            .split("\n\n## Diagnostic Feedback")
+            .split("\n\n## 诊断反馈")
             .next()
             .unwrap();
         let payload: Value = serde_json::from_str(json_part).unwrap();

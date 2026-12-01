@@ -1,10 +1,10 @@
 # NW.js 运行观察与 RPG Maker 字体工具指南
 
-ATT 2.0 在 `scripts/` 提供两项基于 `uv` 与 Python 3.14+ 的无状态物理事务辅具，用于 `att write-back` 后的 RPG Maker 字体检查/安全替换与 NW.js 运行时验证。两项工具均不维护本地 SQLite 状态，也不读写 `.att/att.db`；统一退出码为 `0`（成功）、`1`（致命/IO/运行时错误）、`2`（CLI 或校验参数错误）、`130`（`SIGINT` 中断）。
+ATT 2.0 在 `scripts/` 提供两项基于 `uv` 与 Python 3.14+ 的辅助脚本，用于 `att write-back` 后的 RPG Maker 字体检查/替换与 NW.js 启动巡检。两项脚本均独立运行，不读写 `.att/att.db`；统一退出码为 `0`（成功）、`1`（致命/IO/运行时错误）、`2`（CLI 或校验参数错误）、`130`（`SIGINT` 中断）。
 
 两项工具均按 **游戏根目录 → 内容根目录（MV 的 `www/`）** 的顺序解析 `package.json` 中的 `main` 本地 HTML 入口；两处配置共存时优先采用游戏根目录入口，与启动 `Game.exe` 的行为一致。
 
-## 1. 无状态字体检查、替换与恢复（`manage_rpg_maker_fonts.py`）
+## 1. 字体检查、替换与恢复（`manage_rpg_maker_fonts.py`）
 
 随仓 [`assets/fonts/`](../../assets/fonts/) 提供三款未修改的 SIL Open Font License 1.1 中文字体，对应预设名与文件如下：
 
