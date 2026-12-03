@@ -1,0 +1,170 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "已完成开发验证的版本标签，例如 v2.0.0"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build and publish Windows x64 release
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+      PCRE2_SYS_STATIC: "1"
+      RUSTFLAGS: "-C target-feature=+crt-static"
+
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+
+      - name: Ensure Rust toolchain
+        shell: pwsh
+        run: |
+          rustup update stable --no-self-update
+          rustc --version
+          cargo --version
+
+      - name: Resolve release metadata
+        id: meta
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          $tag = $env:RELEASE_TAG.Trim()
+          if ($tag -cnotmatch '^v(?<version>\d+\.\d+\.\d+)$') {
+            throw "版本标签必须是 vMAJOR.MINOR.PATCH：$tag"
+          }
+          $version = $Matches['version']
+
+          $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) {
+            throw '无法读取 Cargo 发行版本。'
+          }
+          $packages = @($metadata.packages | Where-Object { $_.name -ceq 'att' })
+          if ($packages.Count -ne 1) {
+            throw 'Cargo metadata 必须恰好包含一个 att package。'
+          }
+          if ($packages[0].version -cne $version) {
+            throw "Cargo 版本与标签不一致：tag=$version cargo=$($packages[0].version)"
+          }
+
+          $pyproject = Get-Content -LiteralPath 'pyproject.toml' -Raw -Encoding UTF8
+          if ($pyproject -notmatch "(?m)^version\s*=\s*`"$([regex]::Escape($version))`"\s*$") {
+            throw "pyproject.toml 版本与标签不一致：tag=$version"
+          }
+
+          $manifest = Get-Content -LiteralPath 'att.exe.manifest' -Raw -Encoding UTF8
+          if ($manifest -notmatch "version=`"$([regex]::Escape($version))\.0`"") {
+            throw "att.exe.manifest 版本与标签不一致：tag=$version"
+          }
+
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "release_name=ATT $version" >> $env:GITHUB_OUTPUT
+
+      - name: Build Release executable
+        shell: pwsh
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc --bin att
+
+      - name: Package ZIP
+        id: package
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          if (Test-Path -LiteralPath 'dist') {
+            Remove-Item -LiteralPath 'dist' -Recurse -Force
+          }
+          if (Test-Path -LiteralPath 'release-artifacts') {
+            Remove-Item -LiteralPath 'release-artifacts' -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path 'dist', 'dist\scripts', 'release-artifacts' | Out-Null
+
+          Copy-Item -LiteralPath 'target\x86_64-pc-windows-msvc\release\att.exe' -Destination 'dist\att.exe'
+          foreach ($file in @('att.example.toml', 'README.md', 'LICENSE', 'pyproject.toml', 'uv.lock')) {
+            Copy-Item -LiteralPath $file -Destination (Join-Path 'dist' $file)
+          }
+          foreach ($dir in @('assets', 'docs', 'licenses', 'prompts', 'skills')) {
+            Copy-Item -LiteralPath $dir -Destination (Join-Path 'dist' $dir) -Recurse
+          }
+          foreach ($script in @(
+              'inspect_nwjs_runtime.py',
+              'inspect_rpg_maker.py',
+              'jsonl_tool.py',
+              'manage_rpg_maker_fonts.py'
+          )) {
+            Copy-Item -LiteralPath (Join-Path 'scripts' $script) -Destination (Join-Path 'dist\scripts' $script)
+          }
+
+          & .\scripts\verify-release-package.ps1 -DistDir dist
+          if ($LASTEXITCODE -ne 0) {
+            throw "发行包安全门禁未通过，退出码 $LASTEXITCODE"
+          }
+
+          $actualVersion = (& .\dist\att.exe --version | Out-String).Trim()
+          $expectedVersion = "att $env:RELEASE_VERSION"
+          if ($LASTEXITCODE -ne 0 -or $actualVersion -cne $expectedVersion) {
+            throw "att.exe 版本不符：expected=$expectedVersion actual=$actualVersion"
+          }
+
+          $archiveName = "att-v$env:RELEASE_VERSION-windows-x64.zip"
+          $archivePath = Join-Path $PWD "release-artifacts\$archiveName"
+          Push-Location 'dist'
+          try {
+            & 7z a -tzip $archivePath '.\*' -mm=Deflate -bd
+            if ($LASTEXITCODE -ne 0) {
+              throw "7-Zip 创建发行包失败，退出码 $LASTEXITCODE"
+            }
+          }
+          finally {
+            Pop-Location
+          }
+
+          $archiveSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $archivePath).Hash.ToLowerInvariant()
+          "$archiveSha *$archiveName" |
+            Set-Content -LiteralPath 'release-artifacts\SHA256SUMS.txt' -Encoding ascii
+          "archive_name=$archiveName" >> $env:GITHUB_OUTPUT
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_NAME: ${{ steps.meta.outputs.release_name }}
+          ARCHIVE_NAME: ${{ steps.package.outputs.archive_name }}
+        run: |
+          gh release view $env:RELEASE_TAG *> $null
+          if ($LASTEXITCODE -eq 0) {
+            throw "Release 已存在：$env:RELEASE_TAG"
+          }
+
+          gh release create $env:RELEASE_TAG `
+            "release-artifacts\$env:ARCHIVE_NAME" `
+            'release-artifacts\SHA256SUMS.txt' `
+            --verify-tag `
+            --title $env:RELEASE_NAME `
+            --notes-file '.github\RELEASE_NOTES.md' `
+            --draft
+          if ($LASTEXITCODE -ne 0) {
+            throw "上传 Release 草稿失败，保留已有附件供重试，退出码 $LASTEXITCODE"
+          }
+          gh release edit $env:RELEASE_TAG --draft=false --latest
+          if ($LASTEXITCODE -ne 0) {
+            throw "发布 Release 草稿失败，保留草稿供重试，退出码 $LASTEXITCODE"
+          }

@@ -1,5 +1,6 @@
 /target
 /dist
+/release-artifacts
 /.att
 /.venv
 /.pytest_cache
