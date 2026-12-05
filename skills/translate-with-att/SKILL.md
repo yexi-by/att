@@ -88,6 +88,8 @@ att translate [--profile <ID>] [--model <MODEL>] [--reasoning-effort <LEVEL>] [-
 
 `--terms` 与 `--cards` 首次传入后会存入项目库供后续复用；`--scope <SCOPE_KEY>` 可仅翻译或重翻指定 Scope（不存在时返回校验错误）。翻译中若遇到 JSON/占位符/内置控制符顺序与新增控制符/Wrapper 空壳/硬不变量（空译文、`\r`/`\0`/BOM、单行角色含 `\n`）或 `finish_reason` 截断失败，会自动按“整块诊断重试 → 二分并单条诊断重试 → 标记 `rejected` 并记录 `error_json`”降级处理，默认返回退出码 `0` 以便在 Phase 4 集中修补。默认不覆写运行期间已有的人工 `patched` 定稿（除非传 `--overwrite-patched`）。
 
+**上游审查空回**：上游模型因敏感内容审查空回、拒答或以 `content_filter` 等原因结束时，对应条目会落为 `rejected` 或带 `content_filtered` / `abnormal_finish_reason` 标记。这属于上游行为，不是 `att` 缺陷：不要中断任务、反复整批重跑或为此切换模型，先让全量翻译跑完，再在 Phase 4 集中人工补译。
+
 ---
 
 ## Phase 4: 核查与修补（`att query` → `att patch`）
@@ -99,7 +101,14 @@ att translate [--profile <ID>] [--model <MODEL>] [--reasoning-effort <LEVEL>] [-
    att query --flag terminology_mismatch --source-file data/Map001.json --role body --json
    ```
    按需核查全部审校标记：`source_residual`、`target_script_missing`、`unexpected_script`、`replacement_character`、`stale_patch_source_changed`、`terminology_mismatch`、`adjacent_overlap`、`content_filtered`、`abnormal_finish_reason`。
-2. **提交补丁与局部重翻闭环**：
+2. **人工补译上游空回条目**：汇总审查空回或拒答的条目，结合前后文、词表与角色卡逐条人工翻译，露骨内容照常直译，不删减或柔化：
+   ```powershell
+   att query --status rejected --before 2 --after 2 --all --json
+   att query --flag content_filtered --before 2 --after 2 --all --json
+   att query --flag abnormal_finish_reason --before 2 --after 2 --all --json
+   ```
+   译文写入 `patches.jsonl`（每行 `{"unit_id": <ID>, "translated_text": "...", "expected_source_hash": "<SHA256>"}`），按下方补丁流程先 `--dry-run` 再正式提交；写回前确认 `att query --status rejected --all --json` 结果为空。
+3. **提交补丁与局部重翻闭环**：
    - 补丁内容必须写**还原后的原始控制符与外壳**（如 `\V[12]`、`<msg>...</msg>`、字面 `⟪`/`⟫`），不可写 `⟪v1⟫` 等内部临时占位符；内核会强制校验保护段完整性与硬不变量，写入后默认按项目词表重算最新 `review_flags`（传 `--clear-review-flags` 可显式清空）。
    - 批量修补先用 `--dry-run` 预检；遇到 `expected_source_hash` 不匹配、保护控制符缺失或硬不变量违例时整批回滚并返回退出码 `2`：
      ```powershell
