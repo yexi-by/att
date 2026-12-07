@@ -34,6 +34,7 @@ description: 使用 ATT 2.0（att）完成 RPG Maker MV/MZ 原生项目与外部
 | Unity / Naninovel / TMP (`jsonl`) | [Unity / Naninovel 参考](references/engine-unity-naninovel-consumers.md) & [TMP 字体修复](references/engine-unity-tmp-font-fallback.md) | `[ManagedText]`、`.cctor` 缓存、`as` 显示名、`Player.log` 缺字、TypeTree 与 `m_FileID` |
 | RealLive (`jsonl`) | [RealLive 技术参考](references/engine-reallive-native-text.md) | 引号外 `【姓名键】`、`#NAMAE` 参数段与 SEEN 跳转偏移重算 |
 | Escude (`jsonl`) | [Escude 技术参考](references/engine-escude-native-text.md) | `ESC-ARC2` ANSI 二分查找排序与 Shift-JIS 自绘字库映射 |
+| LiveMaker (`jsonl`) | [LiveMaker 技术参考](references/engine-livemaker.md) | `pylivemaker` 往返与原地写回、CP932 重映射/GBK 选型、LM3 中文路径 `932 -> 0` 与 `.gal` 分块编解码 |
 
 ---
 

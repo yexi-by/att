@@ -19,3 +19,4 @@
 - [Unity / Naninovel / TextMeshPro](unity-naninovel-tmp.md)：`.nani`/UI Toolkit/`[ManagedText]` 与 `.cctor` 缓存、`as` 显示名与 ID、Addressables CRC、`Player.log` TMP 缺字、TypeTree 与 `m_FileID`
 - [RealLive](reallive.md)：`【姓名键】` 引号外控制段、`#NAMAE` 参数段、编码映射与 SEEN 跳转偏移重定位
 - [Escude](escude.md)：`ESC-ARC2` ANSI 二分查找排序一致、Shift-JIS 自绘字库格位映射与原生窗口接口
+- [LiveMaker](livemaker.md)：`vff`/`lv` 封包与 `pylivemaker` 边界、`TpWord` 原地写回、选项双处同步、CP932 重映射 + `.zh` PE 节 / 原生 GBK 路线、LM3 中文路径 `932 -> 0` 与 `.gal` 分块解码

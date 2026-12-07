@@ -1,6 +1,6 @@
 # ATT 2.0 `jsonl` 适配器契约
 
-除 RPG Maker MV / MZ 外的其他引擎（VX Ace、Ren'Py、Kirikiri、Bakin、WOLF、TyranoScript、Unity、RealLive、Escude 等）通过外部转换脚本生成本契约定义的 2.0 JSONL 输入，经 `att` 翻译与排版后，按同一输出契约由外部脚本回填封包。
+除 RPG Maker MV / MZ 外的其他引擎（VX Ace、Ren'Py、Kirikiri、Bakin、WOLF、TyranoScript、Unity、RealLive、Escude、LiveMaker 等）通过外部转换脚本生成本契约定义的 2.0 JSONL 输入，经 `att` 翻译与排版后，按同一输出契约由外部脚本回填封包。
 
 ## 1. 输入 JSONL Schema（每行一个 Group）
 
