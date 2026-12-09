@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
@@ -241,6 +242,73 @@ fn classify_finish_reason(finish_reason: Option<&str>) -> FinishReasonOutcome {
     FinishReasonOutcome::OtherAbnormal
 }
 
+/// 规范化工具调用参数中偶发的模型换行双转义（如 `\\n` / `\\r\\n`）。
+///
+/// 仅在保守前提全部成立时生效，避免误改原文自身含字面 `\n` 的条目或掩盖模型编造的未掩码控制符（如 `\n[2]`）：
+/// 1. 掩码后原文 `masked_source` 含真实换行 `\n` 且不含字面 `\n`；
+/// 2. 模型译文 `llm_output` 包含字面 `\n`；
+/// 3. 逐字节扫描：仅当连续反斜杠数量为奇数，且紧随其后的 `n`（或 `r\n`）不紧跟 `[`（规避 `\n[id]`）时，
+///    将末尾那一段 `\n` 或 `\r\n` 还原为真实换行 `\n`（保留前面成对的字面反斜杠）。
+fn normalize_double_escaped_newlines<'a>(
+    masked_source: &str,
+    llm_output: &'a str,
+) -> Cow<'a, str> {
+    if !masked_source.contains('\n')
+        || masked_source.contains("\\n")
+        || !llm_output.contains("\\n")
+    {
+        return Cow::Borrowed(llm_output);
+    }
+
+    let bytes = llm_output.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    let mut changed = false;
+
+    while i < len {
+        if bytes[i] == b'\\' {
+            let bs_start = i;
+            while i < len && bytes[i] == b'\\' {
+                i += 1;
+            }
+            let bs_count = i - bs_start;
+            if bs_count % 2 == 1 {
+                if i + 3 <= len
+                    && bytes[i] == b'r'
+                    && bytes[i + 1] == b'\\'
+                    && bytes[i + 2] == b'n'
+                    && bytes.get(i + 3) != Some(&b'[')
+                {
+                    out.push_str(&llm_output[bs_start..bs_start + bs_count - 1]);
+                    out.push('\n');
+                    i += 3;
+                    changed = true;
+                    continue;
+                }
+                if i < len && bytes[i] == b'n' && bytes.get(i + 1) != Some(&b'[') {
+                    out.push_str(&llm_output[bs_start..bs_start + bs_count - 1]);
+                    out.push('\n');
+                    i += 1;
+                    changed = true;
+                    continue;
+                }
+            }
+            out.push_str(&llm_output[bs_start..i]);
+        } else {
+            let next_bs = llm_output[i..].find('\\').map(|rel| i + rel).unwrap_or(len);
+            out.push_str(&llm_output[i..next_bs]);
+            i = next_bs;
+        }
+    }
+
+    if changed {
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(llm_output)
+    }
+}
+
 pub fn validate_batch_response(
     project: &StoredProject,
     allowed_terms: &[String],
@@ -318,6 +386,8 @@ pub fn validate_batch_response_with_finish_reason(
 
     for item in &response.items {
         let unit = expected_by_id[&item.unit_id];
+        let normalized_translation =
+            normalize_double_escaped_newlines(&unit.masked_source, &item.translation);
         match validate_and_restore_llm_text_for_unit(
             project.adapter,
             project.engine_flavor,
@@ -326,7 +396,7 @@ pub fn validate_batch_response_with_finish_reason(
             None,
             &unit.masked_source,
             &unit.protected_spans,
-            &item.translation,
+            normalized_translation.as_ref(),
         ) {
             Ok(restored) => restored_items.push((unit, restored)),
             Err(mismatch) => placeholder_failures.push((item.unit_id, mismatch)),
@@ -1445,5 +1515,81 @@ max_transport_retries = 0
             }
             other => panic!("expected Rejected, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn validate_batch_response_normalizes_double_escaped_newlines_conservatively() {
+        use crate::ir::ProtectedSpan;
+
+        let project = sample_project(AdapterKind::RpgMaker, Some(EngineFlavor::Mz));
+
+        // 1. 多行 RPG Maker 条目含受保护控制符 \n[1]（掩码为 ⟪n1⟫），模型把换行双转义为字面 \n 或 \r\n：
+        //    应还原为真实换行，同时完整还原 \n[1]，且不触发 unexpected_script。
+        let mut u_multiline = sample_unit(1, UnitRole::Body, "「\\n[1]さん\n\u{3000}おはよう\n\u{3000}元気？」");
+        u_multiline.masked_source = "「⟪n1⟫さん\n\u{3000}おはよう\n\u{3000}元気？」".to_string();
+        u_multiline.protected_spans = vec![ProtectedSpan::Opaque {
+            token: "⟪n1⟫".to_string(),
+            original: "\\n[1]".to_string(),
+            start_byte: "「".len(),
+            end_byte: "「".len() + "\\n[1]".len(),
+        }];
+
+        let resp_ok = LlmBatchResponse {
+            think: "ok".to_string(),
+            items: vec![LlmBatchItem {
+                unit_id: 1,
+                translation: "「⟪n1⟫先生\\n\u{3000}早上好\\r\\n\u{3000}精神吗？」".to_string(),
+            }],
+        };
+        let outcomes = validate_batch_response(&project, &[], &[&u_multiline], &resp_ok, "raw")
+            .expect("double-escaped newlines should be normalized");
+        match &outcomes[0] {
+            UnitTranslationOutcome::Translated {
+                translated_text,
+                review_flags,
+                ..
+            } => {
+                assert_eq!(translated_text, "「\\n[1]先生\n\u{3000}早上好\n\u{3000}精神吗？」");
+                assert!(
+                    review_flags.is_empty(),
+                    "normalized newline must not trigger unexpected_script: {review_flags:?}"
+                );
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+
+        // 2. 偶数个反斜杠（\\n）不误替换；单行原文不误替换；原文含字面 \n 不误替换。
+        assert_eq!(
+            normalize_double_escaped_newlines("行1\n行2", "甲\\\\n乙\\n丙").as_ref(),
+            "甲\\\\n乙\n丙"
+        );
+        assert_eq!(
+            normalize_double_escaped_newlines("単一行", "单行\\n测试").as_ref(),
+            "单行\\n测试"
+        );
+        assert_eq!(
+            normalize_double_escaped_newlines("説明\\n付き\n二行目", "说明\\n附带\\n第二行")
+                .as_ref(),
+            "说明\\n附带\\n第二行"
+        );
+
+        // 3. 模型在多行条目中凭空编造未掩码的 \n[2]：不应被误转成换行，仍须被内置控制符重扫拦截。
+        let u_plain_multi = sample_unit(2, UnitRole::Body, "こんにちは\n世界");
+        let resp_hallucinated = LlmBatchResponse {
+            think: "bad".to_string(),
+            items: vec![LlmBatchItem {
+                unit_id: 2,
+                translation: "你好\\n[2]\\n世界".to_string(),
+            }],
+        };
+        let err = validate_batch_response(
+            &project,
+            &[],
+            &[&u_plain_multi],
+            &resp_hallucinated,
+            "raw",
+        )
+        .expect_err("hallucinated \\n[2] must still be rejected");
+        assert!(matches!(err, BlockValidationFailure::PlaceholderFailure { .. }));
     }
 }

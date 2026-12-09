@@ -4,6 +4,7 @@
 
 - `previous_context` 以及 `target_groups` 中不带 `unit_id` 的条目仅作只读上下文，不放入 `items`。
 - `items` 必须且只能包含当前请求中全部带 `unit_id` 的条目，每个 `unit_id` 仅出现一次。
+- 调用 `submit_result` 提交多行译文时直接使用标准 JSON 换行，不要二次转义为双反斜杠换行。
 
 # 翻译要求
 
