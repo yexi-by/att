@@ -1,6 +1,6 @@
 [project]
 name = "att-scripts"
-version = "2.1.0"
+version = "2.1.1"
 description = "Stateless Python 3.14+ utility scripts for ATT 2.0"
 requires-python = ">=3.14"
 dependencies = []
