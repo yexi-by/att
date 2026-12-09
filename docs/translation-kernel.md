@@ -4,12 +4,12 @@
 
 ## 1. 原生 Structured Outputs、SSE 流式与降级修复
 
-ATT 2.0 所有翻译与挖掘请求统一采用结构化 JSON 响应契约：
+ATT 2.0 所有翻译、挖掘与连通性探测请求统一采用**通用工具通道结构化契约**（`read_batch` 工具输入 + `submit_result` 工具提交，零厂商特判）：
 
-- **`chat_completions`**：通过 `response_format: { "type": "json_schema", "json_schema": { "name": "att_translation_batch", "strict": true, "schema": ... } }` 约束返回 `{"think": "<str>", "items": [{"unit_id": <int>, "translation": "<str>"}]}`。
-- **`responses`**：将输入置于 `input`（`developer` + `user`），通过 `text.format` 发送同一严格 JSON Schema。
-- **`repair_fallback`**：当 Profile 设置 `structured_outputs = "repair_fallback"`（或端点返回 HTTP 400 拒绝 `json_object`）时，自动降级为 `json_object` 或静态前缀 Schema 提示，接收响应后移除 Markdown 代码围栏，经 `crates/att-json-repair` 保守修复后再做强类型反序列化校验。
-- **SSE 流式传输与平滑回退**：Profile 默认 `stream = true`（过滤并拦截 `parameters["stream"]` 防协议冲突），采用字节缓冲增量 UTF-8 解码，支持 Chat Completions SSE（`choices[0].delta.content`、`choices[0].finish_reason`、`[DONE]`）与 Responses API SSE（`response.output_text.delta`、`response.output_text.done`、`response.completed`、`response.incomplete` 及 `incomplete_details.reason`）。客户端发送 `"stream": true` 时若响应 `Content-Type` 为 `application/json` 等非 `text/event-stream`，则平滑回退普通 JSON 解析。
+- **`chat_completions`**：静态前缀置于 `system`，后接固定引导 `user` 消息、合成 `assistant.tool_calls`（调用 `read_batch`）及 `role: "tool"` 承载实际任务批次载荷；通过 `tools` 声明 `read_batch` 与 `submit_result`（`parameters` 为目标 JSON Schema，默认 `strict: true` 且不强锁 `tool_choice`）。若端点返回 HTTP 400 拒绝工具 `strict` 字段，客户端自动降级为标准工具 Schema 并立即重试。
+- **`responses`**：将静态前缀置于 `developer`，后接固定引导 `user`、`function_call`（`read_batch`）与 `function_call_output`（任务批次载荷），并在顶层 `tools` 声明扁平函数工具 `read_batch` 与 `submit_result`。
+- **响应提取与 `repair_fallback`**：流式与非流式均优先提取 `submit_result` 的工具调用参数（兼容 `finish_reason = "tool_calls"` 为正常结束），若模型直接以文本返回合规 JSON 则平滑兜底。当 Profile 设置 `structured_outputs = "repair_fallback"` 时，默认使用无 `strict` 的标准工具 Schema 并对响应启用 Markdown 围栏剥离与 `crates/att-json-repair` 保守修复；若老旧端点返回 HTTP 400 拒绝 `tools`，则自动降级为纯文本 `user` + 静态前缀 `## 输出 JSON Schema` 提示并当场重试。
+- **SSE 流式传输与平滑回退**：Profile 默认 `stream = true`（过滤并拦截 `parameters["stream"]`、`tools` 与 `tool_choice` 防协议冲突），采用字节缓冲增量 UTF-8 解码，支持 Chat Completions SSE（`choices[0].delta.tool_calls` / `delta.content`、`choices[0].finish_reason`、`[DONE]`）与 Responses API SSE（`response.output_item.added/done`、`response.function_call_arguments.delta/done`、`response.output_text.delta/done`、`response.completed`、`response.incomplete` 及 `incomplete_details.reason`）。客户端发送 `"stream": true` 时若响应 `Content-Type` 为 `application/json` 等非 `text/event-stream`，则平滑回退普通 JSON 解析。
 - **双超时模型**：`read_timeout_ms`（默认 `120000`）控制 SSE 帧间及正文读取的空闲读超时，防静默挂死；`request_timeout_ms`（默认 `600000`）控制单次请求总超时上限，避免长流式推理被提前切断。
 - **`finish_reason` 检出**：流式与非流式均提取 `finish_reason`（Responses 的 `incomplete` 规范化为 `incomplete:<reason>`）。截断类结束（`length`、`max_tokens`、`incomplete*`）导致 JSON 解析失败时在诊断中写明原因；即使 JSON 经补全解析成功也拒绝静默放行，视作可重试截断进入自愈（单条仍失败则以 `truncated_output` 落库 Tier 3）。内容审查类结束（`content_filter` 等）在译文结构合法时为本批产出单元附加 `content_filtered` 审校标记，其他异常结束原因附加 `abnormal_finish_reason`。
 

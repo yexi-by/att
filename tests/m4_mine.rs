@@ -150,19 +150,19 @@ async fn mine_jsonl_anti_hallucination_cross_chunk_merge_and_resume() {
     let counter_clone = Arc::clone(&call_counter);
     let server = MockLlmServer::start_with_handler(Arc::new(move |req| {
         counter_clone.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(req.body_json["tools"][0]["function"]["name"], "read_batch");
         assert_eq!(
-            req.body_json["response_format"]["json_schema"]["name"],
-            "att_mine_batch"
+            req.body_json["tools"][1]["function"]["name"],
+            "submit_result"
         );
+        assert_eq!(req.body_json["tools"][1]["function"]["strict"], true);
         assert_eq!(
-            req.body_json["response_format"]["json_schema"]["strict"],
-            true
+            req.body_json["messages"][2]["tool_calls"][0]["function"]["arguments"],
+            r#"{"task":"att_mine_batch"}"#
         );
-        let user_content = req.body_json["messages"][1]["content"]
-            .as_str()
-            .unwrap_or_default();
+        let user_content = req.batch_payload_text();
         if user_content.contains("ch01.ks") {
-            MockAction::chat_ok(
+            MockAction::chat_tool_ok(
                 &json!({
                     "terms": [
                         {
@@ -392,17 +392,15 @@ async fn mine_cli_responses_repair_fallback_tier2_split_and_bad_scope() {
 
     // 模拟：整块（2 个 group）首轮与 Tier 1 均返回畸形 JSON，触发 Tier 2 二分拆块后分别成功
     let server = MockLlmServer::start_with_handler(Arc::new(|req| {
-        let user = req.body_json["input"][1]["content"]
-            .as_str()
-            .unwrap_or_default();
+        let user = req.batch_payload_text();
         if user.contains("エクスカリバー") && user.contains("ガルム") {
-            MockAction::responses_ok("not valid json at all {{{")
+            MockAction::responses_tool_ok("not valid json at all {{{")
         } else if user.contains("エクスカリバー") {
             MockAction::responses_ok(
                 "```json\n{\"terms\":[{\"source\":\"エクスカリバー\",\"category\":\"item\",\"suggested_target\":\"圣剑 Excalibur\",\"note\":\"传说之剑\",}],\"characters\":[]}\n```",
             )
         } else {
-            MockAction::responses_ok(
+            MockAction::responses_tool_ok(
                 &json!({
                     "terms": [
                         {
@@ -523,11 +521,9 @@ async fn mine_works_identically_on_rpg_maker_mz_project() {
     fs::write(game_dir.join("js/plugins.js"), "var $plugins = [];\n").unwrap();
 
     let server = MockLlmServer::start_with_handler(Arc::new(|req| {
-        let user = req.body_json["messages"][1]["content"]
-            .as_str()
-            .unwrap_or_default();
+        let user = req.batch_payload_text();
         if user.contains("蒼穹の鍵") {
-            MockAction::chat_ok(
+            MockAction::chat_tool_ok(
                 &json!({
                     "terms": [
                         {
@@ -622,9 +618,7 @@ async fn mine_tier2_partial_split_failure_keeps_partial_results_warns_and_retrie
     let phase_cl = Arc::clone(&phase);
 
     let server = MockLlmServer::start_with_handler(Arc::new(move |req| {
-        let user = req.body_json["messages"][1]["content"]
-            .as_str()
-            .unwrap_or_default();
+        let user = req.batch_payload_text();
         if phase_cl.load(Ordering::SeqCst) == 0 {
             // 第一轮：整块失败 -> 二分后左半块成功（エクスカリバー），右半块始终失败（ガルム）
             if user.contains("エクスカリバー") && user.contains("ガルム") {

@@ -60,7 +60,7 @@ api_key_env = "ATT_LLM_API_KEY"
 # 显式传入 --profile <ID> 切换到其他配置档时，优先使用目标配置档自身的 model 与 reasoning_effort）
 # model = "gpt-4o-mini"
 
-# 结构化输出模式："strict"（原生 JSON Schema）或 "repair_fallback"（兼容降级修复）
+# 结构化输出模式："strict"（工具通道严格 Schema，遇 400 自动降级标准工具 Schema）或 "repair_fallback"（标准工具 Schema，遇 400 降级提示词并启用 JSON 修复）
 structured_outputs = "strict"
 
 # 可选：该配置档的默认思考强度（省略则沿用服务端默认；可被 [translation] / [mine] 或 CLI 覆写）

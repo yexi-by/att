@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -26,6 +27,11 @@ use crate::llm::prompt::{
 
 const DEFAULT_BASE_RETRY_DELAY_MS: u64 = 500;
 const MAX_ERROR_BODY_EXCERPT: usize = 512;
+pub const READ_BATCH_TOOL_NAME: &str = "read_batch";
+pub const SUBMIT_RESULT_TOOL_NAME: &str = "submit_result";
+const READ_BATCH_CALL_ID: &str = "call_read_batch_0";
+const TOOL_USER_TRIGGER_TEXT: &str =
+    "请读取当前任务批次数据，并调用 `submit_result` 工具提交结构化结果（不要直接输出纯文本）。";
 const PERMANENT_429_CODES: &[&str] = &[
     "insufficient_quota",
     "account_deactivated",
@@ -73,8 +79,8 @@ pub struct StructuredJsonOutput<T> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SchemaMode {
-    StrictJsonSchema,
-    JsonObject,
+    StrictTool,
+    StandardTool,
     PromptOnly,
 }
 
@@ -88,7 +94,8 @@ pub struct LlmClient {
     epoch: Instant,
     cooldown_until_ms: AtomicU64,
     jitter_state: AtomicU64,
-    fallback_stage: AtomicU8, // 0 = JsonObject，1 = PromptOnly（用于 RepairFallback 模式）
+    fallback_stage: AtomicU8, // 0 = StandardTool，1 = PromptOnly（用于 RepairFallback 模式）
+    tool_strict_disabled: AtomicBool,
     prompt_cache_key_disabled: AtomicBool,
     base_retry_delay_ms: u64,
 }
@@ -195,6 +202,7 @@ impl LlmClient {
             cooldown_until_ms: AtomicU64::new(0),
             jitter_state: AtomicU64::new(seed | 1),
             fallback_stage: AtomicU8::new(0),
+            tool_strict_disabled: AtomicBool::new(false),
             prompt_cache_key_disabled: AtomicBool::new(false),
             base_retry_delay_ms: DEFAULT_BASE_RETRY_DELAY_MS,
         })
@@ -283,6 +291,7 @@ impl LlmClient {
         cancel: &CancellationToken,
     ) -> AttResult<Result<StructuredJsonOutput<T>, LlmSemanticFailure>> {
         let mut downgraded_schema_this_call = false;
+        let mut downgraded_tool_strict_this_call = false;
         let mut downgraded_cache_key_this_call = false;
         let mut attempt: usize = 0;
         let read_timeout = Duration::from_millis(self.profile.read_timeout_ms.max(1));
@@ -450,17 +459,32 @@ impl LlmClient {
                     }
 
                     if status_code == 400
+                        && schema_mode == SchemaMode::StrictTool
+                        && !downgraded_tool_strict_this_call
+                        && is_tool_strict_unsupported_400(&err_body)
+                    {
+                        self.tool_strict_disabled.store(true, Ordering::Release);
+                        downgraded_tool_strict_this_call = true;
+                        tracing::warn!(
+                            profile = %self.profile_name,
+                            model = %self.model,
+                            "endpoint rejected tool `strict: true` with HTTP 400; retrying with standard tool schema"
+                        );
+                        continue;
+                    }
+
+                    if status_code == 400
                         && self.profile.structured_outputs == StructuredOutputsMode::RepairFallback
                         && !downgraded_schema_this_call
-                        && schema_mode == SchemaMode::JsonObject
-                        && is_json_object_unsupported_400(&err_body)
+                        && schema_mode == SchemaMode::StandardTool
+                        && is_tools_unsupported_400(&err_body)
                     {
                         self.fallback_stage.store(1, Ordering::Release);
                         downgraded_schema_this_call = true;
                         tracing::warn!(
                             profile = %self.profile_name,
                             model = %self.model,
-                            "endpoint rejected `json_object` with HTTP 400; downgrading to prompt-only schema mode and retrying immediately"
+                            "endpoint rejected tool-calling schema with HTTP 400; downgrading to prompt-only schema mode and retrying immediately"
                         );
                         continue;
                     }
@@ -595,7 +619,7 @@ impl LlmClient {
         &self,
         cancel: &CancellationToken,
     ) -> AttResult<Result<LlmCallOutput, LlmSemanticFailure>> {
-        let standard_sys = "你是连通性探针。请严格返回合法 JSON：{\"think\":\"ok\",\"items\":[]}。";
+        let standard_sys = "你是连通性探针。读取任务批次后，请调用 `submit_result` 工具提交 {\"think\":\"ok\",\"items\":[]}。";
         let schema = att_translation_batch_schema();
         let schema_json = serde_json::to_string(&schema)?;
         let prompt_only_sys = format!("{standard_sys}\n\n## 输出 JSON Schema\n{schema_json}");
@@ -605,7 +629,7 @@ impl LlmClient {
             prompt_only_prefix: prompt_only_sys.clone(),
             prompt_only_cache_key: compute_prompt_cache_key(0, &prompt_only_sys),
         };
-        let user_msg = "请返回 {\"think\":\"ok\",\"items\":[]}。";
+        let user_msg = r#"{"probe":true,"expected":{"think":"ok","items":[]}}"#;
         match self
             .send_structured_json_with_meta::<LlmBatchResponse>(
                 &prefix,
@@ -627,10 +651,16 @@ impl LlmClient {
 
     fn current_schema_mode(&self) -> SchemaMode {
         match self.profile.structured_outputs {
-            StructuredOutputsMode::Strict => SchemaMode::StrictJsonSchema,
+            StructuredOutputsMode::Strict => {
+                if self.tool_strict_disabled.load(Ordering::Acquire) {
+                    SchemaMode::StandardTool
+                } else {
+                    SchemaMode::StrictTool
+                }
+            }
             StructuredOutputsMode::RepairFallback => {
                 if self.fallback_stage.load(Ordering::Acquire) == 0 {
-                    SchemaMode::JsonObject
+                    SchemaMode::StandardTool
                 } else {
                     SchemaMode::PromptOnly
                 }
@@ -655,6 +685,8 @@ impl LlmClient {
                 "model"
                     | "messages"
                     | "input"
+                    | "tools"
+                    | "tool_choice"
                     | "response_format"
                     | "text"
                     | "stream"
@@ -717,69 +749,126 @@ impl LlmClient {
 
         obj.insert("model".to_string(), Value::String(self.model.clone()));
 
+        let read_batch_args = json!({ "task": schema_name }).to_string();
+        let read_batch_params = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["task"],
+            "properties": {
+                "task": { "type": "string" }
+            }
+        });
+        let submit_desc = format!("Submit the structured `{schema_name}` JSON result.");
+
         match self.profile.protocol {
-            LlmProtocol::ChatCompletions => {
-                obj.insert(
-                    "messages".to_string(),
-                    json!([
-                        { "role": "system", "content": static_prefix },
-                        { "role": "user", "content": user_message }
-                    ]),
-                );
-                match schema_mode {
-                    SchemaMode::StrictJsonSchema => {
-                        obj.insert(
-                            "response_format".to_string(),
-                            json!({
-                                "type": "json_schema",
-                                "json_schema": {
-                                    "name": schema_name,
-                                    "strict": true,
-                                    "schema": schema,
-                                }
-                            }),
-                        );
+            LlmProtocol::ChatCompletions => match schema_mode {
+                SchemaMode::StrictTool | SchemaMode::StandardTool => {
+                    let use_strict = schema_mode == SchemaMode::StrictTool;
+                    obj.insert(
+                        "messages".to_string(),
+                        json!([
+                            { "role": "system", "content": static_prefix },
+                            { "role": "user", "content": TOOL_USER_TRIGGER_TEXT },
+                            {
+                                "role": "assistant",
+                                "content": Value::Null,
+                                "tool_calls": [{
+                                    "id": READ_BATCH_CALL_ID,
+                                    "type": "function",
+                                    "function": {
+                                        "name": READ_BATCH_TOOL_NAME,
+                                        "arguments": read_batch_args,
+                                    }
+                                }]
+                            },
+                            {
+                                "role": "tool",
+                                "tool_call_id": READ_BATCH_CALL_ID,
+                                "content": user_message,
+                            }
+                        ]),
+                    );
+                    let mut read_fn = json!({
+                        "name": READ_BATCH_TOOL_NAME,
+                        "description": "Read the current localization task batch.",
+                        "parameters": read_batch_params,
+                    });
+                    let mut submit_fn = json!({
+                        "name": SUBMIT_RESULT_TOOL_NAME,
+                        "description": submit_desc,
+                        "parameters": schema,
+                    });
+                    if use_strict {
+                        read_fn["strict"] = Value::Bool(true);
+                        submit_fn["strict"] = Value::Bool(true);
                     }
-                    SchemaMode::JsonObject => {
-                        obj.insert(
-                            "response_format".to_string(),
-                            json!({ "type": "json_object" }),
-                        );
-                    }
-                    SchemaMode::PromptOnly => {}
+                    obj.insert(
+                        "tools".to_string(),
+                        json!([
+                            { "type": "function", "function": read_fn },
+                            { "type": "function", "function": submit_fn }
+                        ]),
+                    );
                 }
-            }
-            LlmProtocol::Responses => {
-                obj.insert(
-                    "input".to_string(),
-                    json!([
-                        { "role": "developer", "content": static_prefix },
-                        { "role": "user", "content": user_message }
-                    ]),
-                );
-                match schema_mode {
-                    SchemaMode::StrictJsonSchema => {
-                        obj.insert(
-                            "text".to_string(),
-                            json!({
-                                "format": {
-                                    "type": "json_schema",
-                                    "name": schema_name,
-                                    "strict": true,
-                                    "schema": schema,
-                                }
-                            }),
-                        );
-                    }
-                    SchemaMode::JsonObject => {
-                        obj.insert(
-                            "text".to_string(),
-                            json!({ "format": { "type": "json_object" } }),
-                        );
-                    }
-                    SchemaMode::PromptOnly => {}
+                SchemaMode::PromptOnly => {
+                    obj.insert(
+                        "messages".to_string(),
+                        json!([
+                            { "role": "system", "content": static_prefix },
+                            { "role": "user", "content": user_message }
+                        ]),
+                    );
                 }
-            }
+            },
+            LlmProtocol::Responses => match schema_mode {
+                SchemaMode::StrictTool | SchemaMode::StandardTool => {
+                    let use_strict = schema_mode == SchemaMode::StrictTool;
+                    obj.insert(
+                        "input".to_string(),
+                        json!([
+                            { "role": "developer", "content": static_prefix },
+                            { "role": "user", "content": TOOL_USER_TRIGGER_TEXT },
+                            {
+                                "type": "function_call",
+                                "call_id": READ_BATCH_CALL_ID,
+                                "name": READ_BATCH_TOOL_NAME,
+                                "arguments": read_batch_args,
+                            },
+                            {
+                                "type": "function_call_output",
+                                "call_id": READ_BATCH_CALL_ID,
+                                "output": user_message,
+                            }
+                        ]),
+                    );
+                    let mut read_tool = json!({
+                        "type": "function",
+                        "name": READ_BATCH_TOOL_NAME,
+                        "description": "Read the current localization task batch.",
+                        "parameters": read_batch_params,
+                    });
+                    let mut submit_tool = json!({
+                        "type": "function",
+                        "name": SUBMIT_RESULT_TOOL_NAME,
+                        "description": submit_desc,
+                        "parameters": schema,
+                    });
+                    if use_strict {
+                        read_tool["strict"] = Value::Bool(true);
+                        submit_tool["strict"] = Value::Bool(true);
+                    }
+                    obj.insert("tools".to_string(), json!([read_tool, submit_tool]));
+                }
+                SchemaMode::PromptOnly => {
+                    obj.insert(
+                        "input".to_string(),
+                        json!([
+                            { "role": "developer", "content": static_prefix },
+                            { "role": "user", "content": user_message }
+                        ]),
+                    );
+                }
+            },
         }
 
         Value::Object(obj)
@@ -1001,9 +1090,41 @@ fn is_event_stream_content_type(headers: &HeaderMap) -> bool {
         })
 }
 
-fn is_json_object_unsupported_400(body: &str) -> bool {
+fn is_tool_strict_unsupported_400(body: &str) -> bool {
     let lower = body.to_ascii_lowercase();
-    lower.contains("json_object")
+    if !lower.contains("strict") {
+        return false;
+    }
+    [
+        "unknown",
+        "unsupported",
+        "not support",
+        "unrecognized",
+        "extra",
+        "unexpected",
+        "not permitted",
+        "not allowed",
+        "invalid",
+        "forbidden",
+        "disallowed",
+        "additionalproperties",
+        "未知",
+        "不支持",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn is_tools_unsupported_400(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("tools")
+        || lower.contains("tool_call")
+        || lower.contains("function_call")
+        || lower.contains("function calling")
+        || lower.contains("role 'tool'")
+        || lower.contains("role \"tool\"")
+        || lower.contains("role: tool")
+        || lower.contains("json_object")
         || lower.contains("response_format")
         || lower.contains("text.format")
         || lower.contains("text_format")
@@ -1202,14 +1323,154 @@ async fn read_sse_assistant_text(
     Ok(SseReadOutcome::Completed(acc.finish()))
 }
 
+#[derive(Debug, Default, Clone)]
+struct ToolCallBuffer {
+    name: String,
+    arguments: String,
+    finalized: bool,
+}
+
+fn append_tool_name(buf: &mut String, name: &str) {
+    if !name.is_empty() && (buf.is_empty() || buf != name) {
+        buf.push_str(name);
+    }
+}
+
+fn append_tool_arguments(buf: &mut String, args: &Value) {
+    match args {
+        Value::String(s) => buf.push_str(s),
+        Value::Object(_) | Value::Array(_) => buf.push_str(&args.to_string()),
+        _ => {}
+    }
+}
+
+fn value_to_tool_arguments_string(args: &Value) -> Option<String> {
+    match args {
+        Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+        Value::Object(_) | Value::Array(_) => Some(args.to_string()),
+        _ => None,
+    }
+}
+
+fn select_tool_call_arguments(calls: &BTreeMap<usize, ToolCallBuffer>) -> Option<String> {
+    if let Some(call) = calls
+        .values()
+        .find(|c| c.name.trim() == SUBMIT_RESULT_TOOL_NAME && !c.arguments.trim().is_empty())
+    {
+        return Some(call.arguments.clone());
+    }
+    calls
+        .values()
+        .find(|c| c.name.trim() != READ_BATCH_TOOL_NAME && !c.arguments.trim().is_empty())
+        .map(|c| c.arguments.clone())
+}
+
+fn collect_chat_tool_calls(target: &mut BTreeMap<usize, ToolCallBuffer>, tool_calls: &[Value]) {
+    for (pos, tc) in tool_calls.iter().enumerate() {
+        let idx = tc
+            .get("index")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(pos);
+        let entry = target.entry(idx).or_default();
+        if let Some(func) = tc.get("function") {
+            if let Some(name) = func.get("name").and_then(Value::as_str) {
+                append_tool_name(&mut entry.name, name);
+            }
+            if let Some(args) = func.get("arguments") {
+                append_tool_arguments(&mut entry.arguments, args);
+            }
+        } else {
+            if let Some(name) = tc.get("name").and_then(Value::as_str) {
+                append_tool_name(&mut entry.name, name);
+            }
+            if let Some(args) = tc.get("arguments") {
+                append_tool_arguments(&mut entry.arguments, args);
+            }
+        }
+    }
+}
+
+struct ResponsesExtractedParts {
+    tool_args: Option<String>,
+    text: Option<String>,
+    refusal: Option<String>,
+}
+
+fn extract_responses_parts(envelope: &Value) -> ResponsesExtractedParts {
+    let mut calls: BTreeMap<usize, ToolCallBuffer> = BTreeMap::new();
+    let mut text_buf = String::new();
+    let mut refusal_buf = String::new();
+
+    if let Some(output_items) = envelope.get("output").and_then(Value::as_array) {
+        for (pos, item) in output_items.iter().enumerate() {
+            let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+            if item_type == "function_call" {
+                let entry = calls.entry(pos).or_default();
+                if let Some(name) = item.get("name").and_then(Value::as_str) {
+                    append_tool_name(&mut entry.name, name);
+                }
+                if let Some(args) = item.get("arguments") {
+                    append_tool_arguments(&mut entry.arguments, args);
+                }
+                continue;
+            }
+            if let Some(parts) = item.get("content").and_then(Value::as_array) {
+                for part in parts {
+                    let kind = part.get("type").and_then(Value::as_str).unwrap_or("");
+                    if matches!(kind, "output_text" | "text")
+                        && let Some(txt) = part.get("text").and_then(Value::as_str)
+                    {
+                        text_buf.push_str(txt);
+                    } else if kind == "refusal"
+                        && let Some(ref_txt) = part.get("refusal").and_then(Value::as_str)
+                    {
+                        refusal_buf.push_str(ref_txt);
+                    }
+                }
+            }
+        }
+    }
+
+    let tool_args = select_tool_call_arguments(&calls);
+    let text = if !text_buf.trim().is_empty() {
+        Some(text_buf)
+    } else {
+        envelope
+            .get("output_text")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+    };
+    let refusal = if !refusal_buf.trim().is_empty() {
+        Some(refusal_buf)
+    } else {
+        envelope
+            .get("refusal")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+    };
+
+    ResponsesExtractedParts {
+        tool_args,
+        text,
+        refusal,
+    }
+}
+
 struct SseStreamAccumulator {
     protocol: LlmProtocol,
     raw_buf: Vec<u8>,
     current_event: Option<String>,
     current_data: Vec<String>,
     saw_done: bool,
+    chat_tool_calls: BTreeMap<usize, ToolCallBuffer>,
     chat_content: String,
     chat_refusal: String,
+    resp_tool_calls: BTreeMap<usize, ToolCallBuffer>,
+    resp_item_id_to_index: BTreeMap<String, usize>,
+    resp_completed_tool_args: Option<String>,
     resp_delta_text: String,
     resp_done_text: String,
     resp_completed_text: Option<String>,
@@ -1230,8 +1491,12 @@ impl SseStreamAccumulator {
             current_event: None,
             current_data: Vec::new(),
             saw_done: false,
+            chat_tool_calls: BTreeMap::new(),
             chat_content: String::new(),
             chat_refusal: String::new(),
+            resp_tool_calls: BTreeMap::new(),
+            resp_item_id_to_index: BTreeMap::new(),
+            resp_completed_tool_args: None,
             resp_delta_text: String::new(),
             resp_done_text: String::new(),
             resp_completed_text: None,
@@ -1350,6 +1615,18 @@ impl SseStreamAccumulator {
         }
 
         if let Some(delta) = choice.get("delta") {
+            if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
+                collect_chat_tool_calls(&mut self.chat_tool_calls, tool_calls);
+            }
+            if let Some(legacy_fc) = delta.get("function_call") {
+                let entry = self.chat_tool_calls.entry(0).or_default();
+                if let Some(name) = legacy_fc.get("name").and_then(Value::as_str) {
+                    append_tool_name(&mut entry.name, name);
+                }
+                if let Some(args) = legacy_fc.get("arguments") {
+                    append_tool_arguments(&mut entry.arguments, args);
+                }
+            }
             match delta.get("content") {
                 Some(Value::String(s)) => self.chat_content.push_str(s),
                 Some(Value::Array(parts)) => {
@@ -1364,16 +1641,33 @@ impl SseStreamAccumulator {
             if let Some(refusal) = delta.get("refusal").and_then(Value::as_str) {
                 self.chat_refusal.push_str(refusal);
             }
-        } else if self.chat_content.is_empty()
-            && let Some(msg) = choice.get("message")
-        {
-            if let Some(s) = msg.get("content").and_then(Value::as_str) {
+        } else if let Some(msg) = choice.get("message") {
+            if self.chat_tool_calls.is_empty()
+                && let Some(tool_calls) = msg.get("tool_calls").and_then(Value::as_array)
+            {
+                collect_chat_tool_calls(&mut self.chat_tool_calls, tool_calls);
+            }
+            if self.chat_content.is_empty()
+                && let Some(s) = msg.get("content").and_then(Value::as_str)
+            {
                 self.chat_content.push_str(s);
             }
             if let Some(refusal) = msg.get("refusal").and_then(Value::as_str) {
                 self.chat_refusal.push_str(refusal);
             }
         }
+    }
+
+    fn resolve_responses_tool_index(&self, val: &Value) -> usize {
+        if let Some(idx) = val.get("output_index").and_then(Value::as_u64) {
+            return idx as usize;
+        }
+        if let Some(item_id) = val.get("item_id").and_then(Value::as_str)
+            && let Some(&idx) = self.resp_item_id_to_index.get(item_id)
+        {
+            return idx;
+        }
+        0
     }
 
     fn handle_responses_event(&mut self, event_name: Option<&str>, val: &Value) {
@@ -1384,6 +1678,54 @@ impl SseStreamAccumulator {
             .unwrap_or("");
 
         match ev_type {
+            "response.output_item.added" | "response.output_item.done" => {
+                if let Some(item) = val.get("item")
+                    && item.get("type").and_then(Value::as_str) == Some("function_call")
+                {
+                    let idx = val
+                        .get("output_index")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize)
+                        .unwrap_or_else(|| self.resp_tool_calls.len());
+                    if let Some(item_id) = item.get("id").and_then(Value::as_str) {
+                        self.resp_item_id_to_index.insert(item_id.to_string(), idx);
+                    }
+                    let entry = self.resp_tool_calls.entry(idx).or_default();
+                    if let Some(name) = item.get("name").and_then(Value::as_str) {
+                        append_tool_name(&mut entry.name, name);
+                    }
+                    if ev_type == "response.output_item.done"
+                        && let Some(args) =
+                            item.get("arguments").and_then(value_to_tool_arguments_string)
+                    {
+                        entry.arguments = args;
+                        entry.finalized = true;
+                    }
+                }
+            }
+            "response.function_call_arguments.delta" => {
+                let idx = self.resolve_responses_tool_index(val);
+                let entry = self.resp_tool_calls.entry(idx).or_default();
+                if !entry.finalized
+                    && let Some(delta) = val.get("delta")
+                {
+                    append_tool_arguments(&mut entry.arguments, delta);
+                }
+            }
+            "response.function_call_arguments.done" => {
+                let idx = self.resolve_responses_tool_index(val);
+                let entry = self.resp_tool_calls.entry(idx).or_default();
+                if let Some(name) = val.get("name").and_then(Value::as_str) {
+                    append_tool_name(&mut entry.name, name);
+                }
+                if let Some(args) = val
+                    .get("arguments")
+                    .and_then(value_to_tool_arguments_string)
+                {
+                    entry.arguments = args;
+                    entry.finalized = true;
+                }
+            }
             "response.output_text.delta" => {
                 if let Some(delta) = val.get("delta").and_then(Value::as_str) {
                     self.resp_delta_text.push_str(delta);
@@ -1409,27 +1751,29 @@ impl SseStreamAccumulator {
                 if let Some(fr) = extract_responses_finish_reason(resp_obj, false) {
                     self.finish_reason = Some(fr);
                 }
-                match extract_assistant_text(LlmProtocol::Responses, resp_obj) {
-                    Ok(ext) => {
-                        self.resp_completed_text = Some(ext.text);
-                        if self.finish_reason.is_none() {
-                            self.finish_reason = ext.finish_reason;
-                        }
-                    }
-                    Err(f)
-                        if f.error_code == "model_refusal" && self.resp_refusal_done.is_none() =>
-                    {
-                        self.resp_refusal_done = Some(f.raw_excerpt);
-                    }
-                    Err(_) => {}
+                let parts = extract_responses_parts(resp_obj);
+                if let Some(tool_args) = parts.tool_args {
+                    self.resp_completed_tool_args = Some(tool_args);
+                }
+                if let Some(text) = parts.text {
+                    self.resp_completed_text = Some(text);
+                }
+                if self.resp_refusal_done.is_none()
+                    && let Some(refusal) = parts.refusal
+                {
+                    self.resp_refusal_done = Some(refusal);
                 }
             }
             "response.incomplete" => {
                 let resp_obj = val.get("response").unwrap_or(val);
                 self.finish_reason = extract_responses_finish_reason(resp_obj, true)
                     .or_else(|| Some("incomplete".to_string()));
-                if let Ok(ext) = extract_assistant_text(LlmProtocol::Responses, resp_obj) {
-                    self.resp_completed_text = Some(ext.text);
+                let parts = extract_responses_parts(resp_obj);
+                if let Some(tool_args) = parts.tool_args {
+                    self.resp_completed_tool_args = Some(tool_args);
+                }
+                if let Some(text) = parts.text {
+                    self.resp_completed_text = Some(text);
                 }
             }
             "response.failed" | "error" => {
@@ -1466,6 +1810,12 @@ impl SseStreamAccumulator {
 
         match self.protocol {
             LlmProtocol::ChatCompletions => {
+                if let Some(tool_args) = select_tool_call_arguments(&self.chat_tool_calls) {
+                    return Ok(ExtractedAssistantText {
+                        text: tool_args,
+                        finish_reason: self.finish_reason,
+                    });
+                }
                 if !self.chat_content.trim().is_empty() {
                     return Ok(ExtractedAssistantText {
                         text: self.chat_content,
@@ -1503,13 +1853,17 @@ impl SseStreamAccumulator {
                 })
             }
             LlmProtocol::Responses => {
-                let text = if !self.resp_delta_text.trim().is_empty() {
-                    Some(self.resp_delta_text)
-                } else if !self.resp_done_text.trim().is_empty() {
-                    Some(self.resp_done_text)
-                } else {
-                    self.resp_completed_text.filter(|t| !t.trim().is_empty())
-                };
+                let text = select_tool_call_arguments(&self.resp_tool_calls)
+                    .or_else(|| self.resp_completed_tool_args.filter(|t| !t.trim().is_empty()))
+                    .or_else(|| {
+                        if !self.resp_delta_text.trim().is_empty() {
+                            Some(self.resp_delta_text)
+                        } else if !self.resp_done_text.trim().is_empty() {
+                            Some(self.resp_done_text)
+                        } else {
+                            self.resp_completed_text.filter(|t| !t.trim().is_empty())
+                        }
+                    });
                 if let Some(text) = text {
                     return Ok(ExtractedAssistantText {
                         text,
@@ -1629,6 +1983,25 @@ fn extract_assistant_text(
                         raw_excerpt: excerpt(),
                     })?;
 
+            let mut calls = BTreeMap::new();
+            if let Some(tool_calls) = msg.get("tool_calls").and_then(Value::as_array) {
+                collect_chat_tool_calls(&mut calls, tool_calls);
+            } else if let Some(legacy_fc) = msg.get("function_call") {
+                let entry = calls.entry(0).or_default();
+                if let Some(name) = legacy_fc.get("name").and_then(Value::as_str) {
+                    append_tool_name(&mut entry.name, name);
+                }
+                if let Some(args) = legacy_fc.get("arguments") {
+                    append_tool_arguments(&mut entry.arguments, args);
+                }
+            }
+            if let Some(tool_args) = select_tool_call_arguments(&calls) {
+                return Ok(ExtractedAssistantText {
+                    text: tool_args,
+                    finish_reason,
+                });
+            }
+
             let content_text = match msg.get("content") {
                 Some(Value::String(s)) => Some(s.clone()),
                 Some(Value::Array(parts)) => {
@@ -1678,56 +2051,24 @@ fn extract_assistant_text(
         }
         LlmProtocol::Responses => {
             let finish_reason = extract_responses_finish_reason(envelope, false);
-            if let Some(output_items) = envelope.get("output").and_then(Value::as_array) {
-                let mut text_buf = String::new();
-                let mut refusal_buf = String::new();
-                for item in output_items {
-                    if let Some(parts) = item.get("content").and_then(Value::as_array) {
-                        for part in parts {
-                            let kind = part.get("type").and_then(Value::as_str).unwrap_or("");
-                            if matches!(kind, "output_text" | "text")
-                                && let Some(txt) = part.get("text").and_then(Value::as_str)
-                            {
-                                text_buf.push_str(txt);
-                            } else if kind == "refusal"
-                                && let Some(ref_txt) = part.get("refusal").and_then(Value::as_str)
-                            {
-                                refusal_buf.push_str(ref_txt);
-                            }
-                        }
-                    }
-                }
-                if !text_buf.trim().is_empty() {
-                    return Ok(ExtractedAssistantText {
-                        text: text_buf,
-                        finish_reason,
-                    });
-                }
-                if !refusal_buf.trim().is_empty() {
-                    return Err(LlmSemanticFailure {
-                        error_code: "model_refusal",
-                        message: format!("model refused request: {refusal_buf}"),
-                        raw_excerpt: truncate_excerpt(&refusal_buf, MAX_ERROR_BODY_EXCERPT),
-                    });
-                }
-            }
-
-            if let Some(top_text) = envelope.get("output_text").and_then(Value::as_str)
-                && !top_text.trim().is_empty()
-            {
+            let parts = extract_responses_parts(envelope);
+            if let Some(tool_args) = parts.tool_args {
                 return Ok(ExtractedAssistantText {
-                    text: top_text.to_string(),
+                    text: tool_args,
                     finish_reason,
                 });
             }
-
-            if let Some(refusal) = envelope.get("refusal").and_then(Value::as_str)
-                && !refusal.trim().is_empty()
-            {
+            if let Some(text) = parts.text {
+                return Ok(ExtractedAssistantText {
+                    text,
+                    finish_reason,
+                });
+            }
+            if let Some(refusal) = parts.refusal {
                 return Err(LlmSemanticFailure {
                     error_code: "model_refusal",
                     message: format!("model refused request: {refusal}"),
-                    raw_excerpt: truncate_excerpt(refusal, MAX_ERROR_BODY_EXCERPT),
+                    raw_excerpt: truncate_excerpt(&refusal, MAX_ERROR_BODY_EXCERPT),
                 });
             }
 
@@ -1878,13 +2219,17 @@ mod tests {
             "sys",
             "ck",
             "user",
-            SchemaMode::StrictJsonSchema,
+            SchemaMode::StrictTool,
             "s",
             &json!({}),
         );
         assert_eq!(chat_payload["reasoning_effort"], "low");
         assert_eq!(chat_payload["stream"], true);
         assert!(chat_payload.get("reasoning").is_none());
+        assert_eq!(chat_payload["messages"][3]["role"], "tool");
+        assert_eq!(chat_payload["messages"][3]["content"], "user");
+        assert_eq!(chat_payload["tools"][1]["function"]["name"], SUBMIT_RESULT_TOOL_NAME);
+        assert_eq!(chat_payload["tools"][1]["function"]["strict"], true);
 
         // 2. responses -> 嵌套 reasoning.effort（同时保留显式 parameters.reasoning 中的其他键）
         let mut resp_params = BTreeMap::new();
@@ -1902,13 +2247,18 @@ mod tests {
             "sys",
             "ck",
             "user",
-            SchemaMode::StrictJsonSchema,
+            SchemaMode::StrictTool,
             "s",
             &json!({}),
         );
         assert_eq!(resp_payload["reasoning"]["effort"], "medium");
         assert_eq!(resp_payload["reasoning"]["summary"], "auto");
         assert!(resp_payload.get("reasoning_effort").is_none());
+        assert_eq!(resp_payload["input"][2]["type"], "function_call");
+        assert_eq!(resp_payload["input"][3]["type"], "function_call_output");
+        assert_eq!(resp_payload["input"][3]["output"], "user");
+        assert_eq!(resp_payload["tools"][1]["name"], SUBMIT_RESULT_TOOL_NAME);
+        assert_eq!(resp_payload["tools"][1]["strict"], true);
 
         // 3. 显式 parameters.reasoning_effort 优先于原生字段
         let mut override_params = BTreeMap::new();
@@ -1926,7 +2276,7 @@ mod tests {
             "sys",
             "ck",
             "user",
-            SchemaMode::StrictJsonSchema,
+            SchemaMode::StrictTool,
             "s",
             &json!({}),
         );
@@ -1942,7 +2292,7 @@ mod tests {
             "sys",
             "ck",
             "user",
-            SchemaMode::StrictJsonSchema,
+            SchemaMode::StrictTool,
             "s",
             &json!({}),
         );
@@ -1952,9 +2302,11 @@ mod tests {
 
     #[test]
     fn stream_and_prompt_cache_key_controls_and_parameter_filtering() {
-        // 1. parameters.stream 被过滤，由 profile.stream 统一控制
+        // 1. parameters.stream 与 tools/tool_choice 被过滤，由客户端统一控制
         let mut params = BTreeMap::new();
         params.insert("stream".to_string(), json!(true));
+        params.insert("tools".to_string(), json!([]));
+        params.insert("tool_choice".to_string(), json!("none"));
         let mut prof = test_profile(LlmProtocol::ChatCompletions, None, params);
         prof.stream = false;
         let client = LlmClient::new("p", &prof).unwrap();
@@ -1962,11 +2314,13 @@ mod tests {
             "sys",
             "ck123",
             "user",
-            SchemaMode::StrictJsonSchema,
+            SchemaMode::StrictTool,
             "s",
             &json!({}),
         );
         assert!(payload.get("stream").is_none());
+        assert!(payload.get("tool_choice").is_none());
+        assert_eq!(payload["tools"].as_array().unwrap().len(), 2);
         assert_eq!(payload["prompt_cache_key"], "ck123");
 
         // 2. send_prompt_cache_key = false 关闭注入
@@ -1977,7 +2331,7 @@ mod tests {
             "sys",
             "ck123",
             "user",
-            SchemaMode::StrictJsonSchema,
+            SchemaMode::StrictTool,
             "s",
             &json!({}),
         );
@@ -1993,7 +2347,7 @@ mod tests {
                 "sys",
                 "ck123",
                 "user",
-                SchemaMode::StrictJsonSchema,
+                SchemaMode::StrictTool,
                 "s",
                 &json!({}),
             );
@@ -2003,7 +2357,22 @@ mod tests {
 
     #[test]
     fn sse_accumulator_handles_split_utf8_chat_and_responses_events() {
-        // Chat Completions: 在中文字符 UTF-8 字节中间切分 chunk，并验证 finish_reason
+        // 1. Chat Completions tool_calls SSE：跨多字节 UTF-8 切片拼接 submit_result 参数，且优先于前导 content
+        let chat_tool_sse = concat!(
+            ": keep-alive\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"准备提交\",\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"submit_result\",\"arguments\":\"{\\\"think\\\":\\\"好\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"的\\\",\\\"items\\\":[]}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let mut acc_tool = SseStreamAccumulator::new(LlmProtocol::ChatCompletions);
+        for chunk in chat_tool_sse.as_bytes().chunks(3) {
+            acc_tool.push_bytes(chunk);
+        }
+        let ext_tool = acc_tool.finish().unwrap();
+        assert_eq!(ext_tool.text, r#"{"think":"好的","items":[]}"#);
+        assert_eq!(ext_tool.finish_reason.as_deref(), Some("tool_calls"));
+
+        // 2. Chat Completions content 兜底 SSE：在中文字符 UTF-8 字节中间切分 chunk
         let full_sse = concat!(
             ": keep-alive\n\n",
             "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"think\\\":\\\"好\"},\"finish_reason\":null}]}\n\n",
@@ -2012,7 +2381,6 @@ mod tests {
         );
         let raw = full_sse.as_bytes();
         let mut acc = SseStreamAccumulator::new(LlmProtocol::ChatCompletions);
-        // 故意按 3 字节极小切片喂入，制造大量多字节 UTF-8 跨 chunk 边界
         for chunk in raw.chunks(3) {
             acc.push_bytes(chunk);
         }
@@ -2020,7 +2388,28 @@ mod tests {
         assert_eq!(ext.text, r#"{"think":"好的","items":[]}"#);
         assert_eq!(ext.finish_reason.as_deref(), Some("stop"));
 
-        // Responses API: delta + done 不重复拼接，并捕获 incomplete_details.reason
+        // 3. Responses API function_call_arguments SSE：delta + done 不重复拼接
+        let resp_tool_sse = concat!(
+            "event: response.output_item.added\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"name\":\"submit_result\"}}\n\n",
+            "event: response.function_call_arguments.delta\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"item_id\":\"fc_1\",\"delta\":\"{\\\"think\\\":\\\"工具\"}\n\n",
+            "event: response.function_call_arguments.delta\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"item_id\":\"fc_1\",\"delta\":\"流\\\",\\\"items\\\":[]}\"}\n\n",
+            "event: response.function_call_arguments.done\n",
+            "data: {\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"item_id\":\"fc_1\",\"arguments\":\"{\\\"think\\\":\\\"工具流\\\",\\\"items\\\":[]}\"}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+        );
+        let mut acc_rt = SseStreamAccumulator::new(LlmProtocol::Responses);
+        for chunk in resp_tool_sse.as_bytes().chunks(5) {
+            acc_rt.push_bytes(chunk);
+        }
+        let ext_rt = acc_rt.finish().unwrap();
+        assert_eq!(ext_rt.text, r#"{"think":"工具流","items":[]}"#);
+        assert_eq!(ext_rt.finish_reason.as_deref(), Some("completed"));
+
+        // 4. Responses API output_text 兜底 SSE + incomplete_details.reason
         let resp_sse = concat!(
             "event: response.output_text.delta\n",
             "data: {\"type\":\"response.output_text.delta\",\"delta\":\"{\\\"think\\\":\\\"截断\"}\n\n",

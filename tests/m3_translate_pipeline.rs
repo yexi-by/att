@@ -244,7 +244,7 @@ fn taskblock_bin_packing_whole_group_oversized_and_scope_reset() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn translate_pipeline_sliding_window_cli_flags_and_review_flags() {
     let server = MockLlmServer::start_with_handler(Arc::new(|req| {
-        let user_raw = req.body_json["messages"][1]["content"].as_str().unwrap();
+        let user_raw = req.batch_payload_text();
         let payload: Value = serde_json::from_str(user_raw).unwrap();
         let mut items = Vec::new();
         for tg in payload["target_groups"].as_array().unwrap() {
@@ -423,12 +423,7 @@ max_concurrent_requests = 1
 
     let reqs = server.recorded_requests();
     assert_eq!(reqs.len(), 2);
-    let p0: Value = serde_json::from_str(
-        reqs[0].body_json["messages"][1]["content"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
+    let p0: Value = serde_json::from_str(reqs[0].batch_payload_text()).unwrap();
     // g0.speaker 是已 patched 的同组单元 -> 不带 unit_id，且携带 translated_text = "爱丽丝"
     assert!(p0["target_groups"][0]["units"][0].get("unit_id").is_none());
     assert_eq!(
@@ -438,12 +433,7 @@ max_concurrent_requests = 1
     assert_eq!(p0["target_groups"][0]["units"][1]["unit_id"], 2);
 
     // Block 1（`g1`）的 `previous_context` 应包含 Block 0（`g0`）及 unit 2 刚译出的译文
-    let p1: Value = serde_json::from_str(
-        reqs[1].body_json["messages"][1]["content"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
+    let p1: Value = serde_json::from_str(reqs[1].batch_payload_text()).unwrap();
     assert_eq!(p1["previous_context"].as_array().unwrap().len(), 1);
     assert_eq!(p1["previous_context"][0]["group_key"], "g0");
     assert!(
@@ -488,12 +478,7 @@ max_concurrent_requests = 1
 
     // 校验 Map002 请求的 previous_context 为空（切换 Scope 时重置）
     let reqs_all = server.recorded_requests();
-    let last_p: Value = serde_json::from_str(
-        reqs_all.last().unwrap().body_json["messages"][1]["content"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
+    let last_p: Value = serde_json::from_str(reqs_all.last().unwrap().batch_payload_text()).unwrap();
     assert_eq!(last_p["scope_key"], "rpgm:data/Map002.json");
     assert!(last_p["previous_context"].as_array().unwrap().is_empty());
 }
@@ -507,7 +492,7 @@ async fn tier1_to_tier2_to_tier3_rejected_and_fail_on_rejected_and_retry_rejecte
     let phase_cl = Arc::clone(&phase);
 
     let server = MockLlmServer::start_with_handler(Arc::new(move |req| {
-        let user_msg = req.body_json["messages"][1]["content"].as_str().unwrap();
+        let user_msg = req.batch_payload_text();
         let mode = phase_cl.load(Ordering::SeqCst);
 
         if mode == 1 {
@@ -681,7 +666,15 @@ structured_outputs = "strict"
         reqs[0].body_json["messages"][0],
         reqs[1].body_json["messages"][0]
     );
-    assert_eq!(reqs[1].body_json["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        reqs[0].body_json["messages"][1],
+        reqs[1].body_json["messages"][1]
+    );
+    assert_eq!(
+        reqs[0].body_json["messages"][2],
+        reqs[1].body_json["messages"][2]
+    );
+    assert_eq!(reqs[1].body_json["messages"].as_array().unwrap().len(), 4);
 
     // 检查数据库中 unit 2 的状态（`rejected`、`retry_count=1`、结构化 `error_json`）
     let db = Database::open_existing(&db_path).unwrap();
@@ -915,7 +908,7 @@ model = "mock-gpt"
 }
 
 fn extract_target_ids_from_chat_req(req: &mock_llm::RecordedRequest) -> Vec<i64> {
-    let user_msg = req.body_json["messages"][1]["content"].as_str().unwrap();
+    let user_msg = req.batch_payload_text();
     let json_part = user_msg.split("\n\n## 诊断反馈").next().unwrap();
     let payload: Value = serde_json::from_str(json_part).unwrap();
     let mut ids = Vec::new();
@@ -1173,12 +1166,7 @@ async fn tier2_binary_split_combines_prev_context_and_left_for_right_window() {
 
     let reqs = server.recorded_requests();
     assert_eq!(reqs.len(), 4);
-    let right_payload: Value = serde_json::from_str(
-        reqs[3].body_json["messages"][1]["content"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
+    let right_payload: Value = serde_json::from_str(reqs[3].batch_payload_text()).unwrap();
     let right_prev = right_payload["previous_context"].as_array().unwrap();
     assert_eq!(right_prev.len(), 2);
     assert_eq!(right_prev[0]["group_key"], "g0");
@@ -1190,7 +1178,7 @@ async fn tier2_binary_split_combines_prev_context_and_left_for_right_window() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_sliding_window_serializes_per_scope_while_running_cross_scope_concurrently() {
     let server = MockLlmServer::start_with_handler(Arc::new(|req| {
-        let user_raw = req.body_json["messages"][1]["content"].as_str().unwrap();
+        let user_raw = req.batch_payload_text();
         let payload: Value = serde_json::from_str(user_raw).unwrap();
         let mut items = Vec::new();
         for tg in payload["target_groups"].as_array().unwrap() {
@@ -1311,7 +1299,7 @@ async fn concurrent_sliding_window_serializes_per_scope_while_running_cross_scop
     let mut by_group: BTreeMap<String, Value> = BTreeMap::new();
     for req in reqs {
         let payload: Value =
-            serde_json::from_str(req.body_json["messages"][1]["content"].as_str().unwrap())
+            serde_json::from_str(req.batch_payload_text())
                 .unwrap();
         let gkey = payload["target_groups"][0]["group_key"]
             .as_str()
@@ -1347,7 +1335,7 @@ async fn single_group_multi_unit_tier2_isolation_propagates_sibling_context() {
     let seen_cl = Arc::clone(&seen_second_unit_sibling_context);
 
     let server = MockLlmServer::start_with_handler(Arc::new(move |req| {
-        let user_msg = req.body_json["messages"][1]["content"].as_str().unwrap();
+        let user_msg = req.batch_payload_text();
         let json_part = user_msg
             .split("\n\n## 诊断反馈")
             .next()
@@ -1474,7 +1462,7 @@ async fn single_group_multi_unit_tier2_isolation_propagates_sibling_context() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resume_and_retry_rejected_preserve_previous_context_and_remask_placeholders() {
     let server = MockLlmServer::start_with_handler(Arc::new(|req| {
-        let user_raw = req.body_json["messages"][1]["content"].as_str().unwrap();
+        let user_raw = req.batch_payload_text();
         let json_part = user_raw.split("\n\n## 诊断反馈").next().unwrap();
         let payload: Value = serde_json::from_str(json_part).unwrap();
         let mut items = Vec::new();
@@ -1628,12 +1616,7 @@ async fn resume_and_retry_rejected_preserve_previous_context_and_remask_placehol
     let reqs = server.recorded_requests();
     assert_eq!(reqs.len(), 3);
 
-    let p_g2: Value = serde_json::from_str(
-        reqs[1].body_json["messages"][1]["content"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
+    let p_g2: Value = serde_json::from_str(reqs[1].batch_payload_text()).unwrap();
     let g2_prev = p_g2["previous_context"].as_array().unwrap();
     assert_eq!(g2_prev.len(), 2);
     assert_eq!(g2_prev[0]["group_key"], "g0");
@@ -1641,12 +1624,7 @@ async fn resume_and_retry_rejected_preserve_previous_context_and_remask_placehol
     assert_eq!(g2_prev[0]["units"][0]["translated_text"], "你好⟪n1⟫！");
     assert_eq!(g2_prev[1]["group_key"], "g1");
 
-    let p_g3: Value = serde_json::from_str(
-        reqs[2].body_json["messages"][1]["content"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
+    let p_g3: Value = serde_json::from_str(reqs[2].batch_payload_text()).unwrap();
     let g3_prev = p_g3["previous_context"].as_array().unwrap();
     assert_eq!(g3_prev.len(), 1);
     assert_eq!(g3_prev[0]["group_key"], "g2");
@@ -1667,7 +1645,7 @@ async fn pure_database_scope_runs_concurrently_while_dialogue_scope_serializes()
         std::thread::sleep(Duration::from_millis(120));
         active_cl.fetch_sub(1, Ordering::SeqCst);
 
-        let user_raw = req.body_json["messages"][1]["content"].as_str().unwrap();
+        let user_raw = req.batch_payload_text();
         let payload: Value = serde_json::from_str(user_raw).unwrap();
         let mut items = Vec::new();
         for tg in payload["target_groups"].as_array().unwrap() {
@@ -1786,7 +1764,7 @@ async fn safe_exact_match_dedup_reuses_speakers_and_db_ui_without_reusing_dialog
     let sent_ids_cl = Arc::clone(&sent_ids);
 
     let server = MockLlmServer::start_with_handler(Arc::new(move |req| {
-        let user_raw = req.body_json["messages"][1]["content"].as_str().unwrap();
+        let user_raw = req.batch_payload_text();
         let payload: Value = serde_json::from_str(user_raw).unwrap();
         let mut items = Vec::new();
         for tg in payload["target_groups"].as_array().unwrap() {
@@ -2162,7 +2140,7 @@ async fn safe_exact_match_dedup_reuses_speakers_and_db_ui_without_reusing_dialog
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn translate_scope_filter_isolates_target_scope_and_rejects_unknown_scope() {
     let server = MockLlmServer::start_with_handler(Arc::new(|req| {
-        let user_raw = req.body_json["messages"][1]["content"].as_str().unwrap();
+        let user_raw = req.batch_payload_text();
         let payload: Value = serde_json::from_str(user_raw).unwrap();
         let mut items = Vec::new();
         for tg in payload["target_groups"].as_array().unwrap() {
@@ -2294,7 +2272,7 @@ async fn translate_scope_filter_isolates_target_scope_and_rejects_unknown_scope(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn translate_attaches_terminology_mismatch_and_adjacent_overlap_review_flags() {
     let server = MockLlmServer::start_with_handler(Arc::new(|req| {
-        let user_raw = req.body_json["messages"][1]["content"].as_str().unwrap();
+        let user_raw = req.batch_payload_text();
         let payload: Value = serde_json::from_str(user_raw).unwrap();
         let mut items = Vec::new();
         for tg in payload["target_groups"].as_array().unwrap() {

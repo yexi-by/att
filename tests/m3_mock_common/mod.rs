@@ -18,6 +18,28 @@ pub struct RecordedRequest {
     pub received_at: Instant,
 }
 
+impl RecordedRequest {
+    pub fn batch_payload_text(&self) -> &str {
+        if let Some(messages) = self.body_json.get("messages").and_then(Value::as_array)
+            && let Some(last) = messages.last()
+            && let Some(s) = last.get("content").and_then(Value::as_str)
+        {
+            return s;
+        }
+        if let Some(input) = self.body_json.get("input").and_then(Value::as_array)
+            && let Some(last) = input.last()
+        {
+            if let Some(s) = last.get("output").and_then(Value::as_str) {
+                return s;
+            }
+            if let Some(s) = last.get("content").and_then(Value::as_str) {
+                return s;
+            }
+        }
+        ""
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum MockAction {
     Json {
@@ -71,6 +93,34 @@ impl MockAction {
         }
     }
 
+    pub fn chat_tool_ok(arguments: &str) -> Self {
+        Self::Json {
+            status: 200,
+            headers: Vec::new(),
+            body: serde_json::json!({
+                "id": "chatcmpl-tool-mock",
+                "object": "chat.completion",
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [{
+                            "id": "call_submit_0",
+                            "type": "function",
+                            "function": {
+                                "name": "submit_result",
+                                "arguments": arguments
+                            }
+                        }]
+                    },
+                    "finish_reason": "tool_calls"
+                }]
+            }),
+            delay: Duration::ZERO,
+        }
+    }
+
     pub fn chat_refusal(refusal: &str) -> Self {
         Self::Json {
             status: 200,
@@ -106,6 +156,25 @@ impl MockAction {
                         "type": "output_text",
                         "text": output_text
                     }]
+                }]
+            }),
+            delay: Duration::ZERO,
+        }
+    }
+
+    pub fn responses_tool_ok(arguments: &str) -> Self {
+        Self::Json {
+            status: 200,
+            headers: Vec::new(),
+            body: serde_json::json!({
+                "id": "resp-tool-mock",
+                "object": "response",
+                "status": "completed",
+                "output": [{
+                    "type": "function_call",
+                    "call_id": "call_submit_0",
+                    "name": "submit_result",
+                    "arguments": arguments
                 }]
             }),
             delay: Duration::ZERO,

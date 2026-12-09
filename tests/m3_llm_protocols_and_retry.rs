@@ -116,8 +116,8 @@ fn seed_two_units_db(dir: &TempDir) -> (std::path::PathBuf, Vec<i64>) {
 
 #[tokio::test]
 async fn chat_completions_and_responses_strict_contracts() {
-    // 1. Chat Completions strict 模式
-    let chat_server = MockLlmServer::start_scripted(vec![MockAction::chat_ok(
+    // 1. Chat Completions strict 模式（通用工具通道 read_batch -> submit_result）
+    let chat_server = MockLlmServer::start_scripted(vec![MockAction::chat_tool_ok(
         r#"{"think":"ok","items":[{"unit_id":1,"translation":"早上好"},{"unit_id":2,"translation":"再见"}]}"#,
     )])
     .await;
@@ -168,21 +168,33 @@ async fn chat_completions_and_responses_strict_contracts() {
     assert_eq!(body["model"], "mock-gpt");
     assert_eq!(body["temperature"], 0.2);
     assert!(body["prompt_cache_key"].as_str().unwrap().len() == 64);
+    assert_eq!(body["messages"].as_array().unwrap().len(), 4);
     assert_eq!(body["messages"][0]["role"], "system");
     assert_eq!(body["messages"][1]["role"], "user");
-    assert_eq!(body["response_format"]["type"], "json_schema");
+    assert_eq!(body["messages"][2]["role"], "assistant");
     assert_eq!(
-        body["response_format"]["json_schema"]["name"],
-        "att_translation_batch"
+        body["messages"][2]["tool_calls"][0]["function"]["name"],
+        "read_batch"
     );
-    assert_eq!(body["response_format"]["json_schema"]["strict"], true);
     assert_eq!(
-        body["response_format"]["json_schema"]["schema"]["additionalProperties"],
+        body["messages"][2]["tool_calls"][0]["function"]["arguments"],
+        r#"{"task":"att_translation_batch"}"#
+    );
+    assert_eq!(body["messages"][3]["role"], "tool");
+    assert!(body["messages"][3]["content"].as_str().unwrap().contains("おはよう"));
+    assert!(body.get("response_format").is_none());
+    assert!(body.get("tool_choice").is_none());
+    assert_eq!(body["tools"][0]["function"]["name"], "read_batch");
+    assert_eq!(body["tools"][0]["function"]["strict"], true);
+    assert_eq!(body["tools"][1]["function"]["name"], "submit_result");
+    assert_eq!(body["tools"][1]["function"]["strict"], true);
+    assert_eq!(
+        body["tools"][1]["function"]["parameters"]["additionalProperties"],
         false
     );
 
-    // 2. Responses API strict 模式
-    let resp_server = MockLlmServer::start_scripted(vec![MockAction::responses_ok(
+    // 2. Responses API strict 模式（function_call + function_call_output 与 flat tools）
+    let resp_server = MockLlmServer::start_scripted(vec![MockAction::responses_tool_ok(
         r#"{"think":"ok","items":[{"unit_id":1,"translation":"早上好"},{"unit_id":2,"translation":"再见"}]}"#,
     )])
     .await;
@@ -218,11 +230,80 @@ async fn chat_completions_and_responses_strict_contracts() {
     assert_eq!(resp_reqs.len(), 1);
     assert_eq!(resp_reqs[0].path, "/v1/responses");
     let rbody = &resp_reqs[0].body_json;
+    assert_eq!(rbody["input"].as_array().unwrap().len(), 4);
     assert_eq!(rbody["input"][0]["role"], "developer");
     assert_eq!(rbody["input"][1]["role"], "user");
-    assert_eq!(rbody["text"]["format"]["type"], "json_schema");
-    assert_eq!(rbody["text"]["format"]["name"], "att_translation_batch");
-    assert_eq!(rbody["text"]["format"]["strict"], true);
+    assert_eq!(rbody["input"][2]["type"], "function_call");
+    assert_eq!(rbody["input"][2]["name"], "read_batch");
+    assert_eq!(rbody["input"][3]["type"], "function_call_output");
+    assert!(rbody["input"][3]["output"].as_str().unwrap().contains("おはよう"));
+    assert!(rbody.get("text").is_none());
+    assert!(rbody.get("tool_choice").is_none());
+    assert_eq!(rbody["tools"][0]["name"], "read_batch");
+    assert_eq!(rbody["tools"][0]["strict"], true);
+    assert_eq!(rbody["tools"][1]["name"], "submit_result");
+    assert_eq!(rbody["tools"][1]["strict"], true);
+    assert_eq!(rbody["tools"][1]["parameters"]["additionalProperties"], false);
+}
+
+#[tokio::test]
+async fn strict_tool_400_auto_downgrades_to_standard_tool_schema() {
+    let counter = Arc::new(AtomicUsize::new(0));
+    let counter_cl = Arc::clone(&counter);
+
+    let server = MockLlmServer::start_with_handler(Arc::new(move |req| {
+        let idx = counter_cl.fetch_add(1, Ordering::SeqCst);
+        if idx == 0 {
+            assert_eq!(req.body_json["tools"][1]["function"]["strict"], true);
+            MockAction::Json {
+                status: 400,
+                headers: Vec::new(),
+                body: json!({"error": {"message": "Unknown field 'strict' in tool function definition"}}),
+                delay: Duration::ZERO,
+            }
+        } else {
+            assert!(req.body_json["tools"][1]["function"].get("strict").is_none());
+            assert_eq!(req.body_json["messages"][3]["role"], "tool");
+            MockAction::chat_tool_ok(r#"{"think":"std-tool","items":[]}"#)
+        }
+    }))
+    .await;
+
+    let prof = make_profile(
+        &server.base_url,
+        LlmProtocol::ChatCompletions,
+        StructuredOutputsMode::Strict,
+    );
+    let client = LlmClient::new("primary", &prof)
+        .unwrap()
+        .with_base_retry_delay_ms(5);
+
+    let r1 = client
+        .translate_block(
+            &dummy_prefix(),
+            &dummy_block(),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .expect("must recover after disabling tool strict");
+    assert_eq!(r1.response.think, "std-tool");
+    assert_eq!(r1.finish_reason.as_deref(), Some("tool_calls"));
+
+    // 第二次请求直接不再携带 strict: true
+    let r2 = client
+        .translate_block(
+            &dummy_prefix(),
+            &dummy_block(),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .expect("subsequent call uses standard tool schema directly");
+    assert_eq!(r2.response.think, "std-tool");
+    assert_eq!(server.recorded_requests().len(), 3);
 }
 
 #[tokio::test]
@@ -233,17 +314,20 @@ async fn repair_fallback_repairs_fenced_malformed_json_and_downgrades_400_json_o
     let server = MockLlmServer::start_with_handler(Arc::new(move |req| {
         let idx = counter_cl.fetch_add(1, Ordering::SeqCst);
         if idx == 0 {
-            // 首次请求使用 json_object，服务端返回 400 拒绝
-            assert_eq!(req.body_json["response_format"]["type"], "json_object");
+            // RepairFallback 首次请求使用标准工具通道（无 strict），模拟老端点返回 400 拒绝 tools
+            assert!(req.body_json.get("tools").is_some());
+            assert!(req.body_json["tools"][1]["function"].get("strict").is_none());
             MockAction::Json {
                 status: 400,
                 headers: Vec::new(),
-                body: json!({"error": {"message": "response_format type json_object is unsupported"}}),
+                body: json!({"error": {"message": "tools parameter is unsupported by this model"}}),
                 delay: Duration::ZERO,
             }
         } else {
-            // 降级后的请求省略 response_format，并在 system prompt 中追加输出 JSON Schema
+            // 降级后的请求省略 tools，直接发送 user 消息并在 system prompt 中追加输出 JSON Schema
+            assert!(req.body_json.get("tools").is_none());
             assert!(req.body_json.get("response_format").is_none());
+            assert_eq!(req.body_json["messages"].as_array().unwrap().len(), 2);
             let sys = req.body_json["messages"][0]["content"].as_str().unwrap();
             assert!(sys.contains("## 输出 JSON Schema"));
             // 返回带 Markdown 代码块围栏、尾逗号与单引号的畸形 JSON
@@ -523,26 +607,24 @@ async fn concurrent_repair_fallback_400_json_object_downgrades_cleanly() {
     let prompt_only_ok_cl = Arc::clone(&prompt_only_ok_count);
 
     let server = MockLlmServer::start_with_handler(Arc::new(move |req| {
-        let rf_type = req
-            .body_json
-            .get("response_format")
-            .and_then(|rf| rf.get("type"))
-            .and_then(Value::as_str);
-
-        if rf_type == Some("json_object") {
+        if req.body_json.get("tools").is_some() {
             json_object_400_cl.fetch_add(1, Ordering::SeqCst);
             return MockAction::Json {
                 status: 400,
                 headers: Vec::new(),
                 body: json!({
                     "error": {
-                        "message": "response_format json_object unsupported"
+                        "message": "tools parameter unsupported"
                     }
                 }),
                 delay: Duration::from_millis(80),
             };
         }
 
+        assert!(
+            req.body_json.get("tools").is_none(),
+            "downgraded request must omit tools"
+        );
         assert!(
             req.body_json.get("response_format").is_none(),
             "downgraded request must omit response_format"
@@ -553,7 +635,7 @@ async fn concurrent_repair_fallback_400_json_object_downgrades_cleanly() {
             "downgraded PromptOnly request must include schema hint"
         );
 
-        let user_raw = req.body_json["messages"][1]["content"].as_str().unwrap();
+        let user_raw = req.batch_payload_text();
         let payload: Value = serde_json::from_str(user_raw).unwrap();
         let mut items = Vec::new();
         for tg in payload["target_groups"].as_array().unwrap() {
@@ -755,7 +837,7 @@ async fn repair_fallback_heals_literal_newline_and_rejects_empty_assistant_conte
 
     // 第二部分：空的 assistant `content: ""` 隔离为 Tier 3 `rejected`，且 CLI 退出码为 `0`
     let empty_server = MockLlmServer::start_with_handler(Arc::new(|req| {
-        let user_msg = req.body_json["messages"][1]["content"].as_str().unwrap();
+        let user_msg = req.batch_payload_text();
         let json_part = user_msg.split("\n\n## 诊断反馈").next().unwrap();
         let payload: Value = serde_json::from_str(json_part).unwrap();
         let target_ids: Vec<i64> = payload["target_groups"][0]["units"]
@@ -844,16 +926,14 @@ async fn native_reasoning_effort_overrides_bare_url_v1_and_status_check_llm_with
             let effort = req.body_json["reasoning"]["effort"]
                 .as_str()
                 .unwrap_or_default();
-            return MockAction::responses_ok(&format!(r#"{{"think":"resp:{effort}","items":[]}}"#));
+            return MockAction::responses_tool_ok(&format!(r#"{{"think":"resp:{effort}","items":[]}}"#));
         }
-        let user = req.body_json["messages"][1]["content"]
-            .as_str()
-            .unwrap_or_default();
+        let user = req.batch_payload_text();
         if user.contains("scope_key") {
-            MockAction::chat_ok(r#"{"terms":[],"characters":[]}"#)
+            MockAction::chat_tool_ok(r#"{"terms":[],"characters":[]}"#)
         } else {
             let effort = req.body_json["reasoning_effort"].as_str().unwrap_or("none");
-            MockAction::chat_ok(&format!(r#"{{"think":"chat:{effort}","items":[]}}"#))
+            MockAction::chat_tool_ok(&format!(r#"{{"think":"chat:{effort}","items":[]}}"#))
         }
     }))
     .await;
@@ -1099,11 +1179,11 @@ fn dummy_block() -> att::kernel::batch::TaskBlock {
 
 #[tokio::test]
 async fn sse_streaming_chat_and_responses_with_split_utf8_and_finish_reason() {
-    // 1. Chat Completions SSE：在 3 字节中文字符中间强行切 chunk + keep-alive 注释 + finish_reason="stop" + [DONE]
+    // 1. Chat Completions SSE（submit_result tool_calls）：在 3 字节中文字符中间强行切 chunk + keep-alive + finish_reason="tool_calls" + [DONE]
     let chat_sse = concat!(
         ": keep-alive\n\n",
-        "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"think\\\":\\\"中文\"},\"finish_reason\":null}]}\n\n",
-        "data: {\"choices\":[{\"delta\":{\"content\":\"流式\\\",\\\"items\\\":[{\\\"unit_id\\\":1,\\\"translation\\\":\\\"早上好\\\"}]}\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"submit_result\",\"arguments\":\"{\\\"think\\\":\\\"中文\"}}]},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"流式\\\",\\\"items\\\":[{\\\"unit_id\\\":1,\\\"translation\\\":\\\"早上好\\\"}]}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
         "data: [DONE]\n\n"
     );
     let split_chunks: Vec<(Vec<u8>, Duration)> = chat_sse
@@ -1134,18 +1214,20 @@ async fn sse_streaming_chat_and_responses_with_split_utf8_and_finish_reason() {
     assert_eq!(chat_out.response.think, "中文流式");
     assert_eq!(chat_out.response.items.len(), 1);
     assert_eq!(chat_out.response.items[0].translation, "早上好");
-    assert_eq!(chat_out.finish_reason.as_deref(), Some("stop"));
+    assert_eq!(chat_out.finish_reason.as_deref(), Some("tool_calls"));
     let chat_reqs = chat_server.recorded_requests();
     assert_eq!(chat_reqs[0].body_json["stream"], true);
 
-    // 2. Responses API SSE：output_text.delta + output_text.done（不重复拼接）+ response.completed
+    // 2. Responses API SSE：function_call_arguments.delta + done（不重复拼接）+ response.completed
     let resp_sse = concat!(
-        "event: response.output_text.delta\n",
-        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"{\\\"think\\\":\\\"响应流\"}\n\n",
-        "event: response.output_text.delta\n",
-        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"\\\",\\\"items\\\":[{\\\"unit_id\\\":2,\\\"translation\\\":\\\"再见\\\"}]}\"}\n\n",
-        "event: response.output_text.done\n",
-        "data: {\"type\":\"response.output_text.done\",\"text\":\"{\\\"think\\\":\\\"响应流\\\",\\\"items\\\":[{\\\"unit_id\\\":2,\\\"translation\\\":\\\"再见\\\"}]}\"}\n\n",
+        "event: response.output_item.added\n",
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"fc_0\",\"type\":\"function_call\",\"name\":\"submit_result\"}}\n\n",
+        "event: response.function_call_arguments.delta\n",
+        "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"item_id\":\"fc_0\",\"delta\":\"{\\\"think\\\":\\\"响应流\"}\n\n",
+        "event: response.function_call_arguments.delta\n",
+        "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"item_id\":\"fc_0\",\"delta\":\"\\\",\\\"items\\\":[{\\\"unit_id\\\":2,\\\"translation\\\":\\\"再见\\\"}]}\"}\n\n",
+        "event: response.function_call_arguments.done\n",
+        "data: {\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"item_id\":\"fc_0\",\"arguments\":\"{\\\"think\\\":\\\"响应流\\\",\\\"items\\\":[{\\\"unit_id\\\":2,\\\"translation\\\":\\\"再见\\\"}]}\"}\n\n",
         "event: response.completed\n",
         "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
     );

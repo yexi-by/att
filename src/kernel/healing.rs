@@ -208,7 +208,13 @@ fn classify_finish_reason(finish_reason: Option<&str>) -> FinishReasonOutcome {
     let lower = raw.to_ascii_lowercase();
     if matches!(
         lower.as_str(),
-        "stop" | "completed" | "end_turn" | "stop_sequence"
+        "stop"
+            | "completed"
+            | "end_turn"
+            | "stop_sequence"
+            | "tool_calls"
+            | "tool_use"
+            | "function_call"
     ) {
         return FinishReasonOutcome::Normal;
     }
@@ -1170,8 +1176,15 @@ max_transport_retries = 0
             }],
         };
 
-        // 正常结束原因（None / stop / completed）无额外告警
-        for normal in [None, Some("stop"), Some("completed"), Some("end_turn")] {
+        // 正常结束原因（None / stop / completed / tool_calls 等）无额外告警
+        for normal in [
+            None,
+            Some("stop"),
+            Some("completed"),
+            Some("end_turn"),
+            Some("tool_calls"),
+            Some("tool_use"),
+        ] {
             let outcomes = validate_batch_response_with_finish_reason(
                 &project,
                 &[],

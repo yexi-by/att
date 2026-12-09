@@ -104,7 +104,7 @@ model = "gpt-4o-mini"
 protocol = "chat_completions"      # 或 "responses"
 url = "https://api.example.com/v1" # 仅填主机端口（如 http://127.0.0.1:8317）会自动补全 /v1
 api_key_env = "ATT_LLM_API_KEY"    # 推荐通过环境变量提供；也可改用 api_key = "replace-with-api-key"
-structured_outputs = "strict"      # 端点不支持原生 JSON Schema 时改为 "repair_fallback"
+structured_outputs = "strict"      # 端点不支持工具调用或严格 Schema 时改为 "repair_fallback"
 stream = true
 max_concurrent_requests = 16
 rpm_limit = 500
@@ -288,8 +288,8 @@ uv run --project <ATT_DIR> --no-dev python <ATT_DIR>\scripts\jsonl_tool.py valid
   无需重建数据库，在工作目录执行 `att init --update-source --source <新原版游戏目录>` 即可安全更新源路径。
 - **翻译中途断开、限流或超时怎么办？**  
   已提交批次已写入 `.att/att.db`，`att mine` 与 `att translate` 均支持直接原参数重跑续上（不要传 `--reset`）。频繁遇到 HTTP `429` 时，可调低 `att.toml` 中的 `max_concurrent_requests` 与 `rpm_limit`。
-- **模型接口报错不支持 `json_schema` 或 `prompt_cache_key`？**  
-  将对应 Profile 的 `structured_outputs` 改为 `"repair_fallback"`（启用降级修复）；若端点不识别 `prompt_cache_key`，可设 `send_prompt_cache_key = false`（遇 HTTP 400 时客户端也会自动禁用该字段并重试一次）。
+- **模型接口报错不支持工具调用（`tools`）或 `prompt_cache_key`？**  
+  默认模式会对 `submit_result` 声明 `strict: true`（遇 400 自动降级为标准工具 Schema）；若老旧端点完全不支持 `tools`，将对应 Profile 的 `structured_outputs` 改为 `"repair_fallback"`（遇 400 自动降级为纯文本 Schema 提示并启用修复）；若端点不识别 `prompt_cache_key`，可设 `send_prompt_cache_key = false`（遇 HTTP 400 时客户端也会自动禁用该字段并重试一次）。
 - **出现 `rejected` 或 `content_filtered` 需要中断重跑吗？**  
   不需要。遇到单条校验失败或上游模型内容审查空回/拒答时，`att translate` 会隔离记录并继续翻译其余条目（未传 `--fail-on-rejected` 时退出码仍为 `0`）。待全量跑完后，在 Phase 4 用 `att query --status rejected --all` 与 `--flag content_filtered` 统一导出并通过 `att patch` 人工补译，确认 `rejected` 归零后再执行 `write-back`。
 - **报错 `project_locked` 或退出码 `2` 是什么意思？**  
